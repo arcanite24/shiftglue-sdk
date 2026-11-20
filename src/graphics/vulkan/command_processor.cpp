@@ -322,6 +322,16 @@ REXCVAR_DEFINE_INT32(vulkan_memory_budget_log_seconds, 30, "GPU/Vulkan",
                      "the resident size, with their peaks, this often (0: never)")
     .range(0, 3600)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(occlusion_query_sample_scale, 1.0, "GPU/Vulkan",
+                      "Multiplies the sample counts host occlusion queries answer. FM3 sizes "
+                      "its sun glare from the raw count, and the host's count drew it far "
+                      "larger than the console (FM3-ReGPU matched 0.6 to console footage)")
+    .range(0.0, 4.0)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(occlusion_query_log, false, "GPU/Vulkan",
+                    "Log every host occlusion query's answer (diagnostics)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(texture_integer_fetch_rescale, true, "GPU/Vulkan",
                     "Return integer number format texture fetches (fetch constant num_format) "
                     "as the integer, not the normalized value, for 16-bit formats, by raising "
@@ -8471,10 +8481,17 @@ uint64_t VulkanCommandProcessor::NormalizeOcclusionSamples(uint64_t samples) con
   uint64_t scale_x = texture_cache_->draw_resolution_scale_x();
   uint64_t scale_y = texture_cache_->draw_resolution_scale_y();
   uint64_t scale = scale_x * scale_y;
-  if (scale <= 1) {
-    return samples;
+  if (scale > 1) {
+    samples = (samples + (scale >> 1)) / scale;
   }
-  return (samples + (scale >> 1)) / scale;
+  const double multiplier = REXCVAR_GET(occlusion_query_sample_scale);
+  if (multiplier != 1.0) {
+    samples = uint64_t(std::max(0.0, double(samples) * multiplier + 0.5));
+  }
+  if (REXCVAR_GET(occlusion_query_log)) {
+    REXGPU_INFO("Occlusion query: {} samples (guest resolution, x{:.2f})", samples, multiplier);
+  }
+  return samples;
 }
 
 void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_address,

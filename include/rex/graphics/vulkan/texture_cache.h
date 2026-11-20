@@ -45,6 +45,10 @@ class VulkanTextureCache final : public TextureCache {
       uint32_t mip_base_map : 1;            // 22
       // Outside the scene (kNoSceneFiltering): no player LOD bias.
       uint32_t no_lod_bias : 1;             // 23
+      // A mip chain that stops early (its smallest level still >= 64 texels)
+      // at a draw resolution scale above 1: the console's mip choice, the
+      // scale's log2 added to the LOD (texture_guest_lod_short_mips).
+      uint32_t guest_lod_short_mips : 1;    // 24
       // Maximum mip level is in the texture resource itself, but mip_base_map
       // can be used to limit fetching to mip_min_level.
     };
