@@ -6777,18 +6777,21 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
   texture_section_skip_allowed_ = unchanged_inputs;
   texture_section_verify_ = unchanged_verify;
   if (frame_dump_ && frame_dump_->recording()) {
-    // Frame dumps: the guest ranges the draw reads.
-    const bool guest_dma_indices = primitive_processing_result.index_buffer_type ==
-                                   PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA;
-    frame_dump_->RecordDrawInputs(
-        used_texture_mask, *vertex_shader,
-        guest_dma_indices ? primitive_processing_result.guest_index_base : 0,
+    // Frame dumps: the guest ranges the draw reads. Guest index buffers are
+    // recorded whatever the host does with them: strips with primitive reset
+    // and other converted index buffers read the same guest bytes.
+    const auto dump_initiator = register_file_->Get<reg::VGT_DRAW_INITIATOR>();
+    const bool guest_dma_indices =
+        dump_initiator.source_select == xenos::SourceSelect::kDMA;
+    const uint32_t index_base = guest_dma_indices ? primitive_processing_result.guest_index_base : 0;
+    const uint32_t index_size =
         guest_dma_indices
-            ? primitive_processing_result.host_draw_vertex_count *
-                  (primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16
+            ? primitive_processing_result.guest_draw_vertex_count *
+                  (dump_initiator.index_size == xenos::IndexFormat::kInt16
                        ? uint32_t(sizeof(uint16_t))
                        : uint32_t(sizeof(uint32_t)))
-            : 0);
+            : 0;
+    frame_dump_->RecordDrawInputs(used_texture_mask, *vertex_shader, index_base, index_size);
   }
 
   DrawCostMark(kCostTextures);
