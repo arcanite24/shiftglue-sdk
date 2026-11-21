@@ -592,6 +592,20 @@ class Fh1NativeExecutor {
   bool hud_snapshot_taken_ = false;
   bool hud_snapshot_ready_ = false;
   Surface hud_snapshot_;
+  // fh1_hud_pass fm3: the scene under the HUD. Pending while the HUD layer is
+  // copied and the frame not yet resolved; done once this frame's is written;
+  // ready for the swap that shows it.
+  Surface hud_unblend_;
+  bool hud_unblend_pending_ = false;
+  bool hud_unblend_done_ = false;
+  bool hud_unblend_ready_ = false;
+  // Per variant: single-sampled and multisampled inputs.
+  bool hud_unblend_failed_[2] = {};
+  VkDescriptorSetLayout hud_unblend_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout hud_unblend_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline hud_unblend_pipelines_[2] = {};
+  VkDescriptorPool hud_unblend_descriptor_pool_ = VK_NULL_HANDLE;
+  std::array<VkDescriptorSet, 4> hud_unblend_sets_ = {};
   struct SceneCopyTarget {
     VkImage image = VK_NULL_HANDLE;
     VkImageLayout* layout = nullptr;
@@ -607,6 +621,14 @@ class Fh1NativeExecutor {
   void CopySceneForHost(Surface& surface, const Rect& rect, VkImage dest, VkImageLayout& layout,
                         uint32_t dest_row);
   void DestroyHudSnapshot();
+  // The pre-HUD scene copy of a surface (fh1_hud_pass).
+  void SnapshotHudScene(Surface* surface);
+  // fh1_hud_pass fm3: the scene under FM3's HUD, from the frame and the HUD
+  // layer.
+  bool EnsureHudUnblendPipeline(bool multisampled);
+  void DestroyHudUnblendPipeline();
+  void DestroyHudUnblendImage();
+  void UnblendHudAtResolve();
 
   // UP-1.3 camera tracking (fh1_camera.cpp).
   struct CameraDraw {

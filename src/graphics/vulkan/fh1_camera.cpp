@@ -349,7 +349,7 @@ bool Fh1NativeExecutor::GetSceneJitter(float& x, float& y) const {
   // Only draws placed by the camera matrix: a screen-space pass in the
   // scene (a quad ending at the screen edge) would leave a strip of the
   // edge unwritten when moved, which showed as flickering stale colours.
-  if (!jitter_phases_ || !camera_scene_depth_valid_) return false;
+  if (!jitter_phases_ || !camera_scene_depth_valid_ || hud_draw_) return false;
   if (draw_is_scene_car_) {
     x = jitter_x_;
     y = jitter_y_;
