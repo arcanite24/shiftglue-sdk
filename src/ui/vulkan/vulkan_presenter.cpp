@@ -2440,6 +2440,25 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
 
+  paint_context_.display_refresh_hz = 0.0;
+#if REX_PLATFORM_WIN32
+  if (new_surface.GetType() == Surface::kTypeIndex_Win32Hwnd) {
+    // video_mode_refresh_rate is the guest's video mode (60 Hz by default),
+    // not the display's: frame generation at 120 Hz spaced by it waited two
+    // refreshes for one, and about 40 % of the intervals were 12-22 ms.
+    const HWND hwnd = static_cast<const Win32HwndSurface&>(new_surface).hwnd();
+    MONITORINFOEXW monitor_info = {};
+    monitor_info.cbSize = sizeof(monitor_info);
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor_info) &&
+        EnumDisplaySettingsW(monitor_info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+        mode.dmDisplayFrequency > 1) {
+      paint_context_.display_refresh_hz = double(mode.dmDisplayFrequency);
+    }
+  }
+#endif
+
   VkFormat new_swapchain_format;
 
   // ConnectOrReconnectToSurfaceFromUIThread may be called only for the
@@ -5126,7 +5145,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     // frame after the one before (half of it at 2x).
     const float step_ms = std::clamp(
         frame_generation_.interval_ms / float(generated_count + 1), 0.0f, 25.0f);
-    const double refresh_hz = REXCVAR_GET(video_mode_refresh_rate);
+    const double refresh_hz = paint_context_.display_refresh_hz > 1.0
+                                  ? paint_context_.display_refresh_hz
+                                  : REXCVAR_GET(video_mode_refresh_rate);
     const double refresh_ms = refresh_hz > 1.0 ? 1000.0 / refresh_hz : 0.0;
     const double refreshes =
         paint_context_.swapchain_is_fifo && refresh_ms > 0.0 ? std::floor(step_ms / refresh_ms + 0.5) : 0.0;

@@ -655,6 +655,9 @@ class VulkanPresenter final : public Presenter {
     VkSwapchainKHR reflex_swapchain = VK_NULL_HANDLE;
     VkExtent2D swapchain_extent = {};
     bool swapchain_is_fifo = false;
+    // The refresh rate of the display the surface is on, 0 if unknown.
+    // Frame generation spaces its presents by it under FIFO.
+    double display_refresh_hz = 0.0;
     // UP-4: the images can be copied to and from (present_frame_generation
     // was on when the swapchain was made) and there is one for a generated
     // frame besides the real one.
