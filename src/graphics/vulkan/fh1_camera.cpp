@@ -11,18 +11,45 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include <rex/cvar.h>
 #include <rex/graphics/vulkan/command_processor.h>
 #include <rex/graphics/vulkan/fh1_native_executor.h>
 #include <rex/logging.h>
 #include <rex/ui/vulkan/util.h>
 
+REXCVAR_DEFINE_STRING(fh1_object_motion_skip_vertex_shaders, "", "GPU",
+                      "UP-1.7: guest vertex shader hashes (hex, comma separated) whose draws get "
+                      "the camera's motion, not their own: shaders whose c0-c3 is not the draw's "
+                      "world-view-projection (FM3's crowd reads the camera's there and places "
+                      "each spectator with c6-c9). Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 namespace rex::graphics::vulkan {
 
 namespace {
+
+bool IsObjectMotionSkipped(uint64_t vertex_shader_hash) {
+  static const std::vector<uint64_t> hashes = [] {
+    std::vector<uint64_t> parsed;
+    const std::string list = REXCVAR_GET(fh1_object_motion_skip_vertex_shaders);
+    for (size_t start = 0; start < list.size();) {
+      const size_t end = std::min(list.find(',', start), list.size());
+      const std::string item = list.substr(start, end - start);
+      if (item.find_first_not_of(" ") != std::string::npos) {
+        parsed.push_back(std::strtoull(item.c_str(), nullptr, 16));
+      }
+      start = end + 1;
+    }
+    return parsed;
+  }();
+  return !hashes.empty() &&
+         std::find(hashes.begin(), hashes.end(), vertex_shader_hash) != hashes.end();
+}
 
 // The registers of the world-view-projection rows.
 constexpr uint32_t kCameraFirstRegister = 128;
@@ -164,7 +191,7 @@ void Fh1NativeExecutor::NoteCameraDraw(const Fh1DrawInfo& draw) {
     const bool taken = SceneObjectMatrixRegister(*draw.vertex_shader) == kObjectFirstRegister;
     if (!taken) return;
     draw_is_scene_car_ = true;
-    if (object_motion_enabled_) {
+    if (object_motion_enabled_ && !IsObjectMotionSkipped(draw.vertex_shader->ucode_data_hash())) {
       // By the shader alone: FH2's car meshes come from vertex buffers that
       // move between frames, so the shader-and-buffer key never met last
       // frame's and the player's car kept the world's motion (slot 0), a
