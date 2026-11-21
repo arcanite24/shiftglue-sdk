@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/latency.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/surface.h>
 #include <rex/ui/vulkan/device.h>
@@ -68,6 +70,9 @@ struct HdrOutputState {
   bool active = false;
 };
 HdrOutputState GetHdrOutputState();
+// The presenter offers NVIDIA Reflex (present_reflex), for menus. A function,
+// not an inline variable, so the title's module reads the runtime's value.
+bool ReflexAvailable();
 
 class VulkanPresenter final : public Presenter {
  public:
@@ -106,7 +111,9 @@ class VulkanPresenter final : public Presenter {
                                     GuestOutputImage* guest_output_image = nullptr,
                                     bool* hudless_written_out = nullptr,
                                     UpscalerCamera* camera_out = nullptr,
-                                    bool* camera_written_out = nullptr)
+                                    bool* camera_written_out = nullptr,
+                                    bool* hdr_scene_written_out = nullptr,
+                                    VkDescriptorSetLayout hdr_scene_set_layout = VK_NULL_HANDLE)
         : GuestOutputRefreshContext(is_8bpc_out_ref),
           image_(image),
           image_view_(image_view),
@@ -115,7 +122,9 @@ class VulkanPresenter final : public Presenter {
           guest_output_image_(guest_output_image),
           hudless_written_out_(hudless_written_out),
           camera_out_(camera_out),
-          camera_written_out_(camera_written_out) {}
+          camera_written_out_(camera_written_out),
+          hdr_scene_written_out_(hdr_scene_written_out),
+          hdr_scene_set_layout_(hdr_scene_set_layout) {}
 
     // The format is kGuestOutputFormat.
     // Supports usage as a color attachment and as a sampled image, as well as
@@ -147,8 +156,23 @@ class VulkanPresenter final : public Presenter {
     VkImageView depth_image_view() const;
     VkImage motion_image() const;
     VkImageView motion_image_view() const;
+    // SR-23: the reactive mask (kGuestOutputReactiveFormat, 0 to 1 in red),
+    // made, barriered and released with the depth and motion.
+    VkImage reactive_image() const;
+    VkImageView reactive_image_view() const;
     bool camera_ever_written_previously() const;
     void SetCameraWritten(const UpscalerCamera& camera);
+
+    // present_hdr (issue #5 SR-21): the scene's luminance at its exposure, in
+    // red (kGuestOutputHdrSceneFormat, the guest output's size), so the HDR
+    // output expands highlights by how bright the scene is. A transfer
+    // destination, left in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL for the
+    // fragment shader. Created on first use; after writing it the refresher
+    // calls SetHdrSceneWritten, or painting ignores it for this frame.
+    bool EnsureHdrSceneImage();
+    VkImage hdr_scene_image() const;
+    bool hdr_scene_ever_written_previously() const;
+    void SetHdrSceneWritten();
 
    private:
     VkImage image_;
@@ -159,7 +183,11 @@ class VulkanPresenter final : public Presenter {
     bool* hudless_written_out_;
     UpscalerCamera* camera_out_;
     bool* camera_written_out_;
+    bool* hdr_scene_written_out_;
+    VkDescriptorSetLayout hdr_scene_set_layout_;
   };
+
+  static constexpr VkFormat kGuestOutputHdrSceneFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
   static std::unique_ptr<VulkanPresenter> Create(HostGpuLossCallback host_gpu_loss_callback,
                                                  const VulkanDevice* vulkan_device,
@@ -196,13 +224,23 @@ class VulkanPresenter final : public Presenter {
   bool IsFrameGenerating() const override {
     return frame_generating_.load(std::memory_order_relaxed);
   }
+  uint32_t FrameGenerationMultiplier() const override {
+    return frame_generation_multiplier_.load(std::memory_order_relaxed);
+  }
+  // Generated frames per real one at most (4x).
+  static constexpr uint32_t kMaxGeneratedFrames = 3;
   PresentStats GetPresentStatsFromUIThread() const override;
   uint32_t GuestOutputJitterPhases() const override {
     return guest_output_jitter_phases_.load(std::memory_order_relaxed);
   }
+  // Once the paint shaders exist (they never change after).
+  bool SupportsGsr() const override {
+    return guest_output_paint_fs_[size_t(GuestOutputPaintEffect::kGsr)] != VK_NULL_HANDLE;
+  }
   // The formats of the guest output's camera images.
   static constexpr VkFormat kGuestOutputDepthFormat = VK_FORMAT_R32_SFLOAT;
   static constexpr VkFormat kGuestOutputMotionFormat = VK_FORMAT_R16G16_SFLOAT;
+  static constexpr VkFormat kGuestOutputReactiveFormat = VK_FORMAT_R32_SFLOAT;
 
   void AwaitUISubmissionCompletionFromUIThread(uint64_t submission_index) {
     ui_submission_tracker_.AwaitSubmissionCompletion(submission_index);
@@ -260,7 +298,16 @@ class VulkanPresenter final : public Presenter {
     VkImageView depth_view() const { return depth_view_; }
     VkImage motion_image() const { return motion_image_; }
     VkImageView motion_view() const { return motion_view_; }
+    VkImage reactive_image() const { return reactive_image_; }
+    VkImageView reactive_view() const { return reactive_view_; }
     bool camera_ever_written = false;
+    // The HDR scene luminance (VulkanGuestOutputRefreshContext::
+    // EnsureHdrSceneImage), with its own descriptor set in the guest output
+    // paint image layout, written once.
+    bool EnsureHdrScene(VkDescriptorSetLayout set_layout);
+    VkImage hdr_scene_image() const { return hdr_scene_image_; }
+    VkDescriptorSet hdr_scene_set() const { return hdr_scene_set_; }
+    bool hdr_scene_ever_written = false;
 
    private:
     GuestOutputImage(const VulkanDevice* const vulkan_device, const uint32_t width,
@@ -293,6 +340,14 @@ class VulkanPresenter final : public Presenter {
     VkImage motion_image_ = VK_NULL_HANDLE;
     VkDeviceMemory motion_memory_ = VK_NULL_HANDLE;
     VkImageView motion_view_ = VK_NULL_HANDLE;
+    VkImage reactive_image_ = VK_NULL_HANDLE;
+    VkDeviceMemory reactive_memory_ = VK_NULL_HANDLE;
+    VkImageView reactive_view_ = VK_NULL_HANDLE;
+    VkImage hdr_scene_image_ = VK_NULL_HANDLE;
+    VkDeviceMemory hdr_scene_memory_ = VK_NULL_HANDLE;
+    VkImageView hdr_scene_view_ = VK_NULL_HANDLE;
+    VkDescriptorPool hdr_scene_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet hdr_scene_set_ = VK_NULL_HANDLE;
   };
 
   struct GuestOutputImageInstance {
@@ -302,10 +357,18 @@ class VulkanPresenter final : public Presenter {
     uint64_t version = UINT64_MAX;
     // Which refresh wrote the image last (guest_output_refresh_serial_).
     uint64_t refresh_serial = 0;
+    // When that refresh was submitted, and when the title had last read
+    // its controller by then (rex/latency.h), for the latency measurement.
+    uint64_t refresh_us = 0;
+    uint64_t input_us = 0;
+    // Reflex: the guest frame (ReflexState::frame_id) this refresh shows, 0
+    // for none.
+    uint64_t reflex_frame = 0;
     // Whether that refresh also wrote the HUD-less copy, and the camera
     // images with this camera.
     bool hudless_valid = false;
     bool camera_valid = false;
+    bool hdr_scene_valid = false;
     UpscalerCamera camera;
     uint64_t last_refresher_submission = 0;
     // For choosing the barrier stage and access mask and layout depending on
@@ -320,6 +383,7 @@ class VulkanPresenter final : public Presenter {
       ever_successfully_refreshed = false;
       hudless_valid = false;
       camera_valid = false;
+      hdr_scene_valid = false;
     }
   };
 
@@ -348,6 +412,7 @@ class VulkanPresenter final : public Presenter {
     kGuestOutputPaintPipelineLayoutIndexFsrEasu,
     kGuestOutputPaintPipelineLayoutIndexFsrRcas,
 #endif
+    kGuestOutputPaintPipelineLayoutIndexGsr,
     // present_hdr's last pass (HdrOutputConstants).
     kGuestOutputPaintPipelineLayoutIndexHdr,
 
@@ -373,6 +438,8 @@ class VulkanPresenter final : public Presenter {
       case GuestOutputPaintEffect::kFsrRcasDither:
         return kGuestOutputPaintPipelineLayoutIndexFsrRcas;
 #endif
+      case GuestOutputPaintEffect::kGsr:
+        return kGuestOutputPaintPipelineLayoutIndexGsr;
       default:
         assert_unhandled_case(effect);
         return kGuestOutputPaintPipelineLayoutCount;
@@ -395,9 +462,9 @@ class VulkanPresenter final : public Presenter {
       ~Submission();
 
       VkSemaphore acquire_semaphore() const { return acquire_semaphore_; }
-      // The second image of a paint that presents a generated frame.
-      VkSemaphore frame_generation_acquire_semaphore() const {
-        return frame_generation_acquire_semaphore_;
+      // The images of a paint's generated frames.
+      VkSemaphore frame_generation_acquire_semaphore(uint32_t index = 0) const {
+        return frame_generation_acquire_semaphores_[index];
       }
       VkCommandPool draw_command_pool() const { return draw_command_pool_; }
       VkCommandBuffer draw_command_buffer() const { return draw_command_buffer_; }
@@ -409,7 +476,7 @@ class VulkanPresenter final : public Presenter {
 
       const VulkanDevice* vulkan_device_;
       VkSemaphore acquire_semaphore_ = VK_NULL_HANDLE;
-      VkSemaphore frame_generation_acquire_semaphore_ = VK_NULL_HANDLE;
+      std::array<VkSemaphore, kMaxGeneratedFrames> frame_generation_acquire_semaphores_ = {};
       VkCommandPool draw_command_pool_ = VK_NULL_HANDLE;
       VkCommandBuffer draw_command_buffer_ = VK_NULL_HANDLE;
     };
@@ -495,7 +562,8 @@ class VulkanPresenter final : public Presenter {
         const VulkanDevice* vulkan_device, VkSurfaceKHR surface, uint32_t width, uint32_t height,
         VkSwapchainKHR old_swapchain, uint32_t& present_queue_family_out,
         VkFormat& image_format_out, VkExtent2D& image_extent_out, bool& is_fifo_out,
-        bool& hdr_out, bool& ui_surface_unusable_out, bool& frame_generation_out);
+        bool& hdr_out, bool& ui_surface_unusable_out, bool& frame_generation_out,
+        uint32_t frame_generation_multiplier);
 
     // Destroys the swapchain and its derivatives, nulls `swapchain` and returns
     // the original swapchain object, if it existed, for use as oldSwapchain if
@@ -580,6 +648,11 @@ class VulkanPresenter final : public Presenter {
     // vulkan_present_wait: the last present ID given on `swapchain`, 0 for
     // none yet.
     uint64_t swapchain_last_present_id = 0;
+    // NVIDIA Reflex: `swapchain` while its latency sleep mode is on, for the
+    // guest threads that sleep and mark (rex/latency.h). Null before the
+    // swapchain is retired or destroyed, under reflex_mutex.
+    std::mutex reflex_mutex;
+    VkSwapchainKHR reflex_swapchain = VK_NULL_HANDLE;
     VkExtent2D swapchain_extent = {};
     bool swapchain_is_fifo = false;
     // UP-4: the images can be copied to and from (present_frame_generation
@@ -588,6 +661,8 @@ class VulkanPresenter final : public Presenter {
     bool swapchain_frame_generation = false;
     // present_frame_generation was on when the swapchain was made.
     bool swapchain_frame_generation_requested = false;
+    // Frames shown per real one the swapchain has images for.
+    uint32_t swapchain_frame_generation_multiplier = 0;
     std::vector<VkImage> swapchain_images;
     std::vector<SwapchainFramebuffer> swapchain_framebuffers;
     bool swapchain_hdr = false;
@@ -674,13 +749,18 @@ class VulkanPresenter final : public Presenter {
   // into the paint target of a second swapchain image
   // (generated_image_index_out). False when nothing was recorded: frame
   // generation off, unusable or skipped.
-  bool RecordFrameGeneration(VkCommandBuffer command_buffer, VkSemaphore acquire_semaphore,
+  // Acquires, fills and readies an image for each generated frame (indices
+  // in generated_image_indices_out, generated_count_out of them).
+  // present_frame_generation_multiplier, as far as the chosen provider goes.
+  uint32_t WantedFrameGenerationMultiplier() const;
+  bool RecordFrameGeneration(VkCommandBuffer command_buffer, const VkSemaphore* acquire_semaphores,
                              uint32_t swapchain_image_index,
                              const GuestOutputImage* guest_output_image,
                              uint64_t guest_output_refresh_serial,
                              const UpscalerCamera* camera, uint32_t render_width,
                              uint32_t render_height, uint64_t submission_index,
-                             uint32_t& generated_image_index_out);
+                             uint32_t* generated_image_indices_out,
+                             uint32_t& generated_count_out);
   // present_hdr: the last pass, from the stand-in of a swapchain image into
   // it.
   void RecordHdrOutput(VkCommandBuffer command_buffer, uint32_t swapchain_image_index,
@@ -707,6 +787,9 @@ class VulkanPresenter final : public Presenter {
   // main target (can be destroyed only after awaiting main target usage
   // completion).
   VkDescriptorSetLayout guest_output_paint_image_descriptor_set_layout_ = VK_NULL_HANDLE;
+  // The painted guest output's HDR scene luminance set for RecordHdrOutput,
+  // or null where this paint has none.
+  VkDescriptorSet hdr_scene_paint_set_ = VK_NULL_HANDLE;
   std::array<VkPipelineLayout, kGuestOutputPaintPipelineLayoutCount>
       guest_output_paint_pipeline_layouts_ = {};
   VkShaderModule guest_output_paint_vs_ = VK_NULL_HANDLE;
@@ -741,6 +824,10 @@ class VulkanPresenter final : public Presenter {
   // Advanced by every guest output refresh (refresher thread; the consumer
   // reads the copy in GuestOutputImageInstance).
   uint64_t guest_output_refresh_serial_ = 0;
+  // Mean time between guest output refreshes (the title's frame rate), for
+  // the pacing of generated frames. Written by the refresher.
+  uint64_t guest_output_last_refresh_us_ = 0;
+  std::atomic<float> guest_output_refresh_interval_ms_{0.0f};
 
   // Temporal upscaler providers (rex/ui/vulkan/upscaler.h) and the state of
   // the last temporal dispatch, used by painting only.
@@ -773,6 +860,10 @@ class VulkanPresenter final : public Presenter {
     // the HUD and the host UI), its output, and the finished real frame.
     FrameGenerationImage color;
     FrameGenerationImage output;
+    // The second and third generated frames (3x and 4x).
+    std::array<FrameGenerationImage, kMaxGeneratedFrames - 1> extra_outputs;
+    // Generated frames per real one the provider is set up for.
+    uint32_t generated_count = 1;
     FrameGenerationImage final;
     // present_frame_generation_capture 2: the previous finished real frame,
     // and the 2x2 picture the capture shows.
@@ -794,6 +885,8 @@ class VulkanPresenter final : public Presenter {
     // Counts since the last log line.
     uint64_t generated = 0;
     uint64_t skipped_no_camera = 0;
+    // Dispatches that dropped the provider's history (camera cut or restart).
+    uint64_t resets = 0;
     uint64_t skipped_no_image = 0;
     uint64_t skipped_repeat = 0;
     uint64_t skipped_no_size = 0;
@@ -818,11 +911,82 @@ class VulkanPresenter final : public Presenter {
     uint32_t render_height = 0;
   };
   FrameGenerationState frame_generation_;
+  // NVIDIA Reflex (VK_NV_low_latency2, present_reflex): the title's thread
+  // sleeps before its controller read until the driver says the frame should
+  // start, and each guest frame's stages are marked with the present ID its
+  // real image will have (frame_id * kReflexPresentIdStride).
+  static constexpr uint64_t kReflexPresentIdStride = 16;
+  struct ReflexState {
+    VkSemaphore semaphore = VK_NULL_HANDLE;  // timeline
+    uint64_t semaphore_value = 0;            // under reflex_mutex
+    // Applied to paint_context_.swapchain (paint thread).
+    bool sleep_mode = false;
+    bool boost = false;
+    bool logged = false;
+    std::atomic<bool> in_frame{false};
+    std::atomic<uint64_t> frame_id{0};
+    // Frame IDs at each VdSwap (0 when no frame was marked), taken by the
+    // guest output refreshes, which come later on the GPU thread.
+    std::mutex swapped_mutex;
+    std::array<uint64_t, 16> swapped = {};
+    size_t swapped_first = 0;
+    size_t swapped_count = 0;
+    // Over the latency window.
+    std::atomic<uint64_t> sleeps{0};
+    std::atomic<uint64_t> sleep_us{0};
+  };
+  ReflexState reflex_;
+  static std::atomic<VulkanPresenter*> reflex_presenter_;
+  static void ReflexFrameHook(rex::latency::FrameEvent event);
+  void ReflexFrameEvent(rex::latency::FrameEvent event);
+  // Marks a stage of a guest frame when Reflex is on.
+  void ReflexMark(VkLatencyMarkerNV marker, uint64_t frame_id);
+  // Paint thread: applies present_reflex to paint_context_.swapchain.
+  void ReflexUpdate();
+  void ReflexReport();
+  // Issue #1094: input to display, per real frame, in segments. The shown
+  // time is when vkWaitForPresentKHR returned for the frame, which runs at
+  // the next present: an upper bound, late by up to a frame.
+  struct LatencyFrame {
+    uint64_t present_id = 0;
+    uint64_t input_us = 0;
+    uint64_t refresh_us = 0;
+    uint64_t paint_us = 0;
+    uint64_t queued_us = 0;
+  };
+  struct LatencyState {
+    uint64_t measured_serial = 0;
+    // Real frames queued and not yet seen on screen, oldest first (FIFO
+    // keeps two or three in flight).
+    std::array<LatencyFrame, 8> pending = {};
+    size_t pending_first = 0;
+    size_t pending_count = 0;
+    // Sums over the current window, in microseconds.
+    uint64_t frames = 0;
+    uint64_t shown_frames = 0;
+    double input_to_refresh = 0.0;
+    double refresh_to_paint = 0.0;
+    double paint_to_queued = 0.0;
+    double queued_to_shown = 0.0;
+    double total_max = 0.0;
+    uint64_t window_start_us = 0;
+    uint64_t window_generated = 0;
+    // The last window's means, for the F3 overlay (0: none yet).
+    std::atomic<float> input_to_queued_ms{0.0f};
+    std::atomic<float> input_to_shown_ms{0.0f};
+  };
+  LatencyState latency_;
+  // Polls the queued real frames (timeout 0) and adds those now shown.
+  void PollLatencyShown();
+  void CloseLatencyWindow();
   // UP-4: frame_generation_compose.cs.glsl, in the layout of the upscale HUD
-  // composite, with two sets per paint submission.
+  // composite: per paint submission, one for the input's HUD and one for
+  // each generated frame.
   VkPipeline frame_generation_compose_pipeline_ = VK_NULL_HANDLE;
   VkDescriptorPool frame_generation_compose_pool_ = VK_NULL_HANDLE;
-  std::array<VkDescriptorSet, 2 * PaintContext::kSubmissionCount> frame_generation_compose_sets_ =
+  static constexpr uint32_t kComposeSetsPerSubmission = 1 + kMaxGeneratedFrames;
+  std::array<VkDescriptorSet, kComposeSetsPerSubmission * PaintContext::kSubmissionCount>
+      frame_generation_compose_sets_ =
       {};
   bool frame_generation_compose_failed_ = false;
   // UP-4: hdr_ui_mask.ps.glsl in an SDR swapchain_render_pass, and the pass
@@ -840,6 +1004,7 @@ class VulkanPresenter final : public Presenter {
   std::atomic<bool> guest_output_camera_wanted_ = false;
   // Set by painting: the last new guest frame got a generated one.
   std::atomic<bool> frame_generating_ = false;
+  std::atomic<uint32_t> frame_generation_multiplier_ = 2;
   // UP-1.5: the jitter sequence length it wants, 0 for none.
   std::atomic<uint32_t> guest_output_jitter_phases_ = 0;
   // UP-1.2: draws the HUD over the upscale of the HUD-less copy

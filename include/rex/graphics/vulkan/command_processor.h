@@ -149,6 +149,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
 
+  // The texture LOD bias the texture cache's samplers are created with:
+  // texture_mip_lod_bias and the upscaler's share, changed only between
+  // frames (RecreateSamplersIfMipLodBiasChanged).
+  double sampler_mip_lod_bias() const { return sampler_mip_lod_bias_; }
+
   // Fixed for the processor's lifetime; cached, since draws ask for it many
   // times and provider() is virtual.
   ui::vulkan::VulkanDevice* GetVulkanDevice() const {
@@ -292,6 +297,18 @@ class VulkanCommandProcessor : public CommandProcessor {
   // the submission if one was open (FH1 resolve read-backs).
   void Fh1AwaitAllQueueOperations();
   const VulkanTextureCache& texture_cache() const { return *texture_cache_; }
+  // SR-11 (midframe_hooks.cpp): host passes in the middle of a frame. Each
+  // hook runs once a frame, before the first draw with one of the guest
+  // pixel shaders vulkan_midframe_hook_pixel_shaders lists, outside any
+  // render pass, so it may record compute and barriers; the draw then binds
+  // its own state again.
+  struct MidframeHookContext {
+    uint64_t pixel_shader_hash;
+    uint64_t frame;
+    uint32_t draw_in_frame;
+  };
+  using MidframeHook = std::function<void(const MidframeHookContext&)>;
+  void AddMidframeHook(std::string name, MidframeHook hook);
   // fh1_frame_replay: replays a frame dump (recorded on D3D12) on Vulkan and
   // ends the process.
   void RunRequestedFrameReplay() override;
@@ -375,8 +392,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   // resolution scale cvars name another square scale from 1x to 4x, so the
   // scale changes without a restart (NP-4.7).
   void SwitchDrawResolutionScaleIfRequested();
-  // Between frames, destroys the samplers when texture_mip_lod_bias differs
-  // from the bias they were created with, so they are created again with it.
+  // Between frames, destroys the samplers when the texture LOD bias
+  // (texture_mip_lod_bias, plus the temporal upscaler's share with
+  // texture_mip_lod_bias_upscaler) differs from the bias they were created
+  // with, so they are created again with it.
   void RecreateSamplersIfMipLodBiasChanged();
   // Forgets the samplers and texture descriptors draws reuse. The GPU must be
   // done with every submission and none may be open.
@@ -1109,7 +1128,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   // A requested scale that cannot be switched to, so the request is reported
   // once.
   uint32_t declined_draw_resolution_scale_ = 0;
-  // texture_mip_lod_bias when the texture cache's samplers were last dropped.
+  // The texture LOD bias when the texture cache's samplers were last dropped.
   double sampler_mip_lod_bias_ = 0.0;
   // fh1_msaa_single_sample, fh1_msaa_2x and vulkan_texture_max_size when the
   // scaled components were last created; a change rebuilds them between
@@ -1233,6 +1252,129 @@ class VulkanCommandProcessor : public CommandProcessor {
   uint32_t object_slot_wanted_height_ = 0;
   bool object_slot_image_initialized_ = false;
   bool object_slot_set_binding_ = false;
+  // Issue #5 SR-23: the reactive marks ((depth << 8) | 1, the nearest
+  // marked fragment's), written by the pixel shaders in
+  // present_upscaler_reactive_shaders through kReactiveImageBinding, the
+  // object slot image's size, made, read and cleared with it.
+  VkImage reactive_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory reactive_image_memory_ = VK_NULL_HANDLE;
+  VkImageView reactive_image_view_ = VK_NULL_HANDLE;
+  uint32_t reactive_draws_ = 0;
+  // Whether listed draws write the marks: as object motion, once the image
+  // is the guest output's size and initialised by a camera pass (set at the
+  // swap; translations and programs follow it).
+  bool reactive_marks_enabled_ = false;
+  // SR-10 (shader_host_inputs.cpp): blue noise and the draw resolution scale
+  // at set 0 bindings 5 and 6 for replacement pixel shaders, only with
+  // vulkan_shader_override_host_inputs (read once, at start).
+  static bool ShaderHostInputsWanted();
+  bool CreateShaderHostInputs();
+  void WriteShaderHostInputConstants();
+  // Records the noise upload at the first submission.
+  void UploadShaderHostInputNoise();
+  void DestroyShaderHostInputs();
+  bool host_inputs_set_binding_ = false;
+  // SR-11 triggers (midframe_hooks.cpp).
+  void MaybeRunMidframeHooks(const VulkanShader* pixel_shader);
+  std::vector<std::pair<std::string, MidframeHook>> midframe_hooks_;
+  std::string midframe_hook_list_;
+  std::vector<uint64_t> midframe_hook_hashes_;
+  std::vector<uint64_t> midframe_hook_fired_;
+  uint64_t midframe_hook_frame_ = UINT64_MAX;
+  uint32_t midframe_hook_draws_ = 0;
+  uint32_t midframe_hook_logged_ = 0;
+  bool host_input_noise_upload_pending_ = false;
+  VkImage host_input_noise_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory host_input_noise_memory_ = VK_NULL_HANDLE;
+  VkImageView host_input_noise_view_ = VK_NULL_HANDLE;
+  VkSampler host_input_noise_sampler_ = VK_NULL_HANDLE;
+  VkBuffer host_input_constants_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory host_input_constants_memory_ = VK_NULL_HANDLE;
+  uint32_t host_input_constants_memory_type_ = 0;
+  VkDeviceSize host_input_constants_memory_size_ = 0;
+  void* host_input_constants_mapping_ = nullptr;
+  // SR-11's first user (scene_ambient_occlusion.cpp): the swap's ambient
+  // occlusion computed at a mid-frame hook and upsampled into host input
+  // binding 7, for a replacement composite to apply before tone mapping.
+  bool CreateSceneAoInput();
+  void RecordSceneAoClear();
+  void RunSceneAmbientOcclusion(const MidframeHookContext& context);
+  void DestroySceneAoInput();
+  VkImage scene_ao_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory scene_ao_memory_ = VK_NULL_HANDLE;
+  VkImageView scene_ao_view_ = VK_NULL_HANDLE;
+  VkSampler scene_ao_sampler_ = VK_NULL_HANDLE;
+  VkImageLayout scene_ao_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  uint32_t scene_ao_width_ = 0;
+  uint32_t scene_ao_height_ = 0;
+  // 1 everywhere (cleared), or holding a frame's occlusion.
+  bool scene_ao_clear_ = false;
+  // The frame whose occlusion the image holds; the swap skips its own AO
+  // for that frame.
+  uint64_t scene_ao_frame_ = UINT64_MAX;
+  // The guest output size of the last swap, the size the AO is computed at.
+  uint32_t scene_ao_output_width_ = 0;
+  uint32_t scene_ao_output_height_ = 0;
+  bool scene_ao_failed_ = false;
+  VkDescriptorSetLayout scene_ao_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout scene_ao_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline scene_ao_pipeline_ = VK_NULL_HANDLE;
+  VkDescriptorPool scene_ao_descriptor_pool_ = VK_NULL_HANDLE;
+  std::array<VkDescriptorSet, kMaxFramesInFlight> scene_ao_descriptor_sets_{};
+  // SR-12 (scene_host_copy.cpp): a 16-bit copy of the composite's scene at
+  // its resolve, host input binding 8.
+  bool CreateSceneCopyInput();
+  void RecordSceneCopyClear();
+  void RunSceneCopyHook(const MidframeHookContext& context);
+  bool IsSceneCopyPassHook(const MidframeHookContext& context) const;
+  void DestroySceneCopyInput();
+  VkImage scene_band_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory scene_band_memory_ = VK_NULL_HANDLE;
+  VkImageView scene_band_view_ = VK_NULL_HANDLE;
+  VkImageLayout scene_band_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  float scene_band_scale_ = 1.0f;
+  // What the full-size pass multiplies its texel by, from its hook.
+  float scene_pass_scale_ = 1.0f;
+  // SR-21's first step (scene_bloom.cpp): our bloom from the bands' copy,
+  // host input binding 10.
+  static constexpr uint32_t kSceneBloomLevels = 6;
+  // 0-5 the reductions, 6-10 the additions, 11 the 1x1 exposure meter, 12
+  // the scene's exposed luminance at full size for present_hdr.
+  static constexpr uint32_t kSceneBloomImages = kSceneBloomLevels * 2 + 1;
+  static constexpr uint32_t kSceneMeterImage = kSceneBloomLevels * 2 - 1;
+  static constexpr uint32_t kSceneHdrImage = kSceneBloomLevels * 2;
+  struct SceneBloomImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+  };
+  bool CreateSceneBloomInput();
+  void RecordSceneBloomClear();
+  bool EnsureSceneBloomPipeline();
+  void RunSceneBloom(const MidframeHookContext& context);
+  void DestroySceneBloomInput();
+  std::array<SceneBloomImage, kSceneBloomImages> scene_bloom_images_{};
+  bool scene_bloom_failed_ = false;
+  uint64_t scene_meter_last_ticks_ = 0;
+  // The HDR luminance image was written at this frame's composite hook.
+  bool scene_hdr_pending_ = false;
+  VkDescriptorSetLayout scene_bloom_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout scene_bloom_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline scene_bloom_pipeline_ = VK_NULL_HANDLE;
+  VkDescriptorPool scene_bloom_descriptor_pool_ = VK_NULL_HANDLE;
+  std::array<VkDescriptorSet, kSceneBloomImages> scene_bloom_sets_{};
+  VkImage scene_copy_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory scene_copy_memory_ = VK_NULL_HANDLE;
+  VkImageView scene_copy_view_ = VK_NULL_HANDLE;
+  VkImageLayout scene_copy_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  uint32_t scene_copy_width_ = 0;
+  uint32_t scene_copy_height_ = 0;
+  // The address the composite's fetch 0 read at the last hook; 0 for none.
+  uint32_t scene_copy_base_ = 0;
+  float scene_copy_scale_ = 1.0f;
   uint32_t object_slot_draws_ = 0;
   uint32_t object_slot_fallback_draws_ = 0;
   // Draws of the current frame recorded with a pipeline still being built
@@ -1273,6 +1415,27 @@ class VulkanCommandProcessor : public CommandProcessor {
   void DestroySwapAmbientOcclusion();
   void DestroySwapAmbientOcclusionImages();
   bool swap_ao_failed_ = false;
+  // Morphological antialiasing of the guest output (morphological_aa.cpp,
+  // swap_morphological_aa): edges, blend weights and the blend, in place.
+  bool EnsureSwapMorphologicalAa(uint32_t width, uint32_t height);
+  // frame and scene: the swap source and the pre-HUD snapshot, or
+  // VK_NULL_HANDLE for scene (then the HUD is not told apart).
+  void DispatchSwapMorphologicalAa(VkImage target, VkImageView target_view, VkImageView frame,
+                                   VkImageView scene, uint32_t width, uint32_t height,
+                                   uint32_t frame_index);
+  void DestroySwapMorphologicalAa();
+  void DestroySwapMorphologicalAaImages();
+  bool swap_mlaa_failed_ = false;
+  VkDescriptorSetLayout swap_mlaa_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout swap_mlaa_pipeline_layout_ = VK_NULL_HANDLE;
+  std::array<VkPipeline, 3> swap_mlaa_pipelines_{};
+  VkDescriptorPool swap_mlaa_descriptor_pool_ = VK_NULL_HANDLE;
+  std::array<VkDescriptorSet, kMaxFramesInFlight> swap_mlaa_descriptor_sets_{};
+  std::array<VkImage, 3> swap_mlaa_images_{};
+  std::array<VkDeviceMemory, 3> swap_mlaa_memory_{};
+  std::array<VkImageView, 3> swap_mlaa_views_{};
+  uint32_t swap_mlaa_width_ = 0;
+  uint32_t swap_mlaa_height_ = 0;
   VkDescriptorSetLayout swap_ao_set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout swap_ao_pipeline_layout_ = VK_NULL_HANDLE;
   VkPipeline swap_ao_pipeline_ = VK_NULL_HANDLE;
@@ -1552,6 +1715,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   // Shader modifications and translations by memo state.
   struct TranslationMemo {
     uint64_t state_epoch = 0;
+    bool reactive = false;
     const void* vertex_shader = nullptr;
     const void* pixel_shader = nullptr;
     uint32_t host_vertex_shader_type = 0;
@@ -1654,6 +1818,7 @@ class VulkanCommandProcessor : public CommandProcessor {
     double hud_squeeze = 0.0;
     double hud_scale = 0.0;
     bool object_motion = false;
+    bool reactive_marks = false;
     bool glow_depth_test = false;
   };
   // Key: the buffer (address << 32 | dwords) mixed with the state hash and

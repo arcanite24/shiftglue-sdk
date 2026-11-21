@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -52,12 +53,14 @@
 #include <rex/graphics/vulkan/pipeline_cache.h>
 #include <rex/graphics/vulkan/render_target_cache.h>
 #include <rex/graphics/vulkan/shader.h>
+#include <rex/graphics/vulkan/shader_override_files.h>
 #include <rex/graphics/vulkan/shared_memory.h>
 #include <rex/graphics/xenos.h>
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/types.h>
 #include <rex/memory/utils.h>
 #include <rex/ui/flags.h>
+#include <rex/ui/upscaler.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
@@ -88,7 +91,21 @@ REXCVAR_DEFINE_BOOL(present_upscaler_object_motion, true, "GPU",
                     "not only the camera's");
 
 REXCVAR_DEFINE_INT32(present_upscaler_object_debug, 0, "GPU",
-                     "UP-1.7 debug: 1 shows the object slots in the motion view (red: slot, green: its depth is the pixel's)");
+                     "UP-1.7 debug: 1 shows the object slots in the motion view (red: slot, green: "
+                     "its depth is the pixel's); 2 shows the reactive mask (SR-23) in red");
+
+REXCVAR_DEFINE_STRING(present_upscaler_reactive_shaders, "", "GPU",
+                      "Issue #5 SR-23: guest pixel shader hashes (hex, comma separated) whose "
+                      "pixels a temporal upscaler gets as reactive (glass, effects drawn over "
+                      "the scene), so it trusts the current frame there over its history. "
+                      "Host render targets only; read at start")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(present_upscaler_reactive_strength, 0.8, "GPU",
+                      "SR-23: the reactive mask's value on marked pixels (0 to 1)")
+    .range(0.0, 1.0);
+REXCVAR_DEFINE_BOOL(present_upscaler_reactive_depth_test, true, "GPU",
+                    "SR-23: a marked pixel is reactive only where the mark is in front of the "
+                    "scene depth (or on it), so glass behind an opaque surface is not");
 
 REXCVAR_DEFINE_BOOL(fh1_untile_predicated_tiling, REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "GPU",
                     "Render FH1's predicated tiling passes once: the first tile draws every "
@@ -234,6 +251,8 @@ REXCVAR_DECLARE(bool, fh1_msaa_single_sample);
 REXCVAR_DECLARE(bool, fh1_msaa_2x);
 REXCVAR_DECLARE(uint32_t, vulkan_texture_max_size);
 REXCVAR_DECLARE(bool, spirv_specialize_texture_signs);
+// morphological_aa.cpp.
+REXCVAR_DECLARE(bool, swap_morphological_aa);
 #if REX_HAS_D3D12
 REXCVAR_DECLARE(double, fh1_hud_squeeze);
 #else
@@ -303,11 +322,28 @@ REXCVAR_DEFINE_BOOL(gpu_draw_unchanged_inputs_verify, false, "GPU/Vulkan",
                     "With gpu_draw_unchanged_inputs, derive every stage in full anyway and "
                     "count the draws whose skipped stage would have differed")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(gpu_log_pixel_constants, "", "GPU/Vulkan",
+                      "Diagnostics for shader replacements: comma-separated guest pixel shader "
+                      "hashes (16 hex digits) whose draws log the float constants the shader "
+                      "uses (by register) and fetch constant slots 0-15, up to "
+                      "gpu_log_pixel_constants_count draws in all")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(gpu_log_pixel_constants_count, 8, "GPU/Vulkan",
+                     "How many draws gpu_log_pixel_constants logs")
+    .range(1, 1000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(gpu_constant_census, false, "GPU/Vulkan",
                     "Count constant buffer uploads by buffer, their bytes and repeats, logged "
                     "every 600 frames (RECORDER_REPLAY_BACKLOG RR-2.1); apart from the draw "
                     "cost model because its copies and compares inflate the uploads step")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+namespace rex::graphics::vulkan {
+namespace {
+// gpu_log_pixel_constants (defined below).
+void LogPixelConstants(const RegisterFile& regs, const VulkanShader& shader);
+}  // namespace
+}  // namespace rex::graphics::vulkan
+
 REXCVAR_DEFINE_BOOL(gpu_draw_cost_model, false, "GPU/Vulkan",
                     "Diagnostics (RR-0.1): time one draw in 16 step by step on the recorder, "
                     "and every draw and register run whole, and log the cost by draw band "
@@ -881,6 +917,22 @@ bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
     return false;
   }
   return true;
+}
+
+// texture_mip_lod_bias and, under a temporal upscaler that renders below its
+// output size, log2(render width / output width): the mip a texture would get
+// at the output size, the base of FSR's and DLSS's mip bias (their further -1
+// is left to texture_mip_lod_bias). In eighths, so a resized window does not
+// rebuild the samplers for a sliver.
+double TextureMipLodBias() {
+  double bias = REXCVAR_GET(texture_mip_lod_bias);
+  if (REXCVAR_GET(texture_mip_lod_bias_upscaler) && ui::IsTemporalUpscalerActive()) {
+    const float scale = ui::GetTemporalUpscalerRenderScale();
+    if (scale > 0.0f && scale < 1.0f) {
+      bias += std::round(std::log2(double(scale)) * 8.0) / 8.0;
+    }
+  }
+  return std::clamp(bias, -3.0, 3.0);
 }
 
 }  // namespace
@@ -1721,7 +1773,7 @@ bool VulkanCommandProcessor::SetupContext() {
     }
     REXGPU_INFO("Shared memory reads use one texel buffer");
   }
-  VkDescriptorSetLayoutBinding shared_memory_and_edram_descriptor_set_layout_bindings[4];
+  VkDescriptorSetLayoutBinding shared_memory_and_edram_descriptor_set_layout_bindings[12];
   shared_memory_and_edram_descriptor_set_layout_bindings[0].binding = 0;
   shared_memory_and_edram_descriptor_set_layout_bindings[0].descriptorType =
       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1771,6 +1823,56 @@ bool VulkanCommandProcessor::SetupContext() {
     object_slot_binding.descriptorCount = 1;
     object_slot_binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     object_slot_binding.pImmutableSamplers = nullptr;
+    // SR-23: the reactive marks beside it.
+    VkDescriptorSetLayoutBinding& reactive_binding =
+        shared_memory_and_edram_descriptor_set_layout_bindings
+            [shared_memory_and_edram_descriptor_set_layout_create_info.bindingCount++];
+    reactive_binding = object_slot_binding;
+    reactive_binding.binding = SpirvShaderTranslator::kReactiveImageBinding;
+  }
+  // SR-10: replacement pixel shaders' host inputs. Without the cvar the
+  // layout is the same as before.
+  host_inputs_set_binding_ = ShaderHostInputsWanted();
+  if (host_inputs_set_binding_) {
+    VkDescriptorSetLayoutBinding& noise_binding =
+        shared_memory_and_edram_descriptor_set_layout_bindings
+            [shared_memory_and_edram_descriptor_set_layout_create_info.bindingCount++];
+    noise_binding.binding = kHostInputBlueNoiseBinding;
+    noise_binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    noise_binding.descriptorCount = 1;
+    noise_binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    noise_binding.pImmutableSamplers = nullptr;
+    VkDescriptorSetLayoutBinding& constants_binding =
+        shared_memory_and_edram_descriptor_set_layout_bindings
+            [shared_memory_and_edram_descriptor_set_layout_create_info.bindingCount++];
+    constants_binding.binding = kHostInputConstantsBinding;
+    constants_binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    constants_binding.descriptorCount = 1;
+    constants_binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    constants_binding.pImmutableSamplers = nullptr;
+    VkDescriptorSetLayoutBinding& scene_ao_binding =
+        shared_memory_and_edram_descriptor_set_layout_bindings
+            [shared_memory_and_edram_descriptor_set_layout_create_info.bindingCount++];
+    scene_ao_binding.binding = kHostInputSceneAoBinding;
+    scene_ao_binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    scene_ao_binding.descriptorCount = 1;
+    scene_ao_binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    scene_ao_binding.pImmutableSamplers = nullptr;
+    VkDescriptorSetLayoutBinding& scene_copy_binding =
+        shared_memory_and_edram_descriptor_set_layout_bindings
+            [shared_memory_and_edram_descriptor_set_layout_create_info.bindingCount++];
+    scene_copy_binding = scene_ao_binding;
+    scene_copy_binding.binding = kHostInputSceneCopyBinding;
+    VkDescriptorSetLayoutBinding& scene_band_binding =
+        shared_memory_and_edram_descriptor_set_layout_bindings
+            [shared_memory_and_edram_descriptor_set_layout_create_info.bindingCount++];
+    scene_band_binding = scene_ao_binding;
+    scene_band_binding.binding = kHostInputSceneBandBinding;
+    VkDescriptorSetLayoutBinding& scene_bloom_binding =
+        shared_memory_and_edram_descriptor_set_layout_bindings
+            [shared_memory_and_edram_descriptor_set_layout_create_info.bindingCount++];
+    scene_bloom_binding = scene_ao_binding;
+    scene_bloom_binding.binding = kHostInputSceneBloomBinding;
   }
   if (dfn.vkCreateDescriptorSetLayout(
           device, &shared_memory_and_edram_descriptor_set_layout_create_info, nullptr,
@@ -1782,7 +1884,7 @@ bool VulkanCommandProcessor::SetupContext() {
   }
 
   // Shared memory and EDRAM common bindings.
-  VkDescriptorPoolSize descriptor_pool_sizes[3];
+  VkDescriptorPoolSize descriptor_pool_sizes[5];
   uint32_t descriptor_pool_size_count = 1;
   descriptor_pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   descriptor_pool_sizes[0].descriptorCount =
@@ -1794,6 +1896,13 @@ bool VulkanCommandProcessor::SetupContext() {
   }
   if (object_slot_set_binding_) {
     descriptor_pool_sizes[descriptor_pool_size_count].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    descriptor_pool_sizes[descriptor_pool_size_count++].descriptorCount = 2;
+  }
+  if (host_inputs_set_binding_) {
+    descriptor_pool_sizes[descriptor_pool_size_count].type =
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    descriptor_pool_sizes[descriptor_pool_size_count++].descriptorCount = 5;
+    descriptor_pool_sizes[descriptor_pool_size_count].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     descriptor_pool_sizes[descriptor_pool_size_count++].descriptorCount = 1;
   }
   VkDescriptorPoolCreateInfo descriptor_pool_create_info;
@@ -1826,6 +1935,19 @@ bool VulkanCommandProcessor::SetupContext() {
   // A placeholder until the swap knows the guest output size.
   if (!CreateObjectSlotImage(1, 1)) {
     return false;
+  }
+  if (host_inputs_set_binding_ &&
+      (!CreateShaderHostInputs() || !CreateSceneAoInput() || !CreateSceneCopyInput() ||
+       !CreateSceneBloomInput())) {
+    return false;
+  }
+  if (host_inputs_set_binding_) {
+    AddMidframeHook("scene ambient occlusion",
+                    [this](const MidframeHookContext& context) { RunSceneAmbientOcclusion(context); });
+    AddMidframeHook("scene host copy",
+                    [this](const MidframeHookContext& context) { RunSceneCopyHook(context); });
+    AddMidframeHook("scene bloom",
+                    [this](const MidframeHookContext& context) { RunSceneBloom(context); });
   }
   WriteSharedMemoryAndEdramDescriptorSet();
 
@@ -2676,7 +2798,7 @@ bool VulkanCommandProcessor::CreateScaledComponents(uint32_t draw_resolution_sca
     return false;
   }
   // A new texture cache has no samplers yet.
-  sampler_mip_lod_bias_ = REXCVAR_GET(texture_mip_lod_bias);
+  sampler_mip_lod_bias_ = TextureMipLodBias();
   built_texture_max_size_ = REXCVAR_GET(vulkan_texture_max_size);
 
   CreateNativeExecutor();
@@ -2742,7 +2864,7 @@ void VulkanCommandProcessor::WriteSharedMemoryAndEdramDescriptorSet() {
     shared_memory_descriptor_buffer_info.offset = shared_memory_binding_range * i;
     shared_memory_descriptor_buffer_info.range = shared_memory_binding_range;
   }
-  VkWriteDescriptorSet write_descriptor_sets[4];
+  VkWriteDescriptorSet write_descriptor_sets[12];
   uint32_t write_descriptor_set_count = 1;
   VkWriteDescriptorSet& write_descriptor_set_shared_memory = write_descriptor_sets[0];
   write_descriptor_set_shared_memory.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -2800,6 +2922,97 @@ void VulkanCommandProcessor::WriteSharedMemoryAndEdramDescriptorSet() {
     write_descriptor_set_object_slots.descriptorCount = 1;
     write_descriptor_set_object_slots.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     write_descriptor_set_object_slots.pImageInfo = &object_slot_image_info;
+  }
+  VkDescriptorImageInfo reactive_image_info = {VK_NULL_HANDLE, reactive_image_view_,
+                                               VK_IMAGE_LAYOUT_GENERAL};
+  if (object_slot_set_binding_ && reactive_image_view_ != VK_NULL_HANDLE) {
+    VkWriteDescriptorSet& write_descriptor_set_reactive =
+        write_descriptor_sets[write_descriptor_set_count++];
+    write_descriptor_set_reactive = {};
+    write_descriptor_set_reactive.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write_descriptor_set_reactive.dstSet = shared_memory_and_edram_descriptor_set_;
+    write_descriptor_set_reactive.dstBinding = SpirvShaderTranslator::kReactiveImageBinding;
+    write_descriptor_set_reactive.descriptorCount = 1;
+    write_descriptor_set_reactive.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    write_descriptor_set_reactive.pImageInfo = &reactive_image_info;
+  }
+  // SR-10 host inputs; every caller has nothing using set 0, so the
+  // constants (the draw resolution scale) are rewritten here too.
+  VkDescriptorImageInfo host_input_noise_info = {
+      host_input_noise_sampler_, host_input_noise_view_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkDescriptorBufferInfo host_input_constants_info = {host_input_constants_buffer_, 0,
+                                                      sizeof(HostInputConstants)};
+  if (host_inputs_set_binding_ && host_input_noise_view_ != VK_NULL_HANDLE &&
+      host_input_constants_buffer_ != VK_NULL_HANDLE) {
+    WriteShaderHostInputConstants();
+    VkWriteDescriptorSet& write_noise = write_descriptor_sets[write_descriptor_set_count++];
+    write_noise = {};
+    write_noise.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write_noise.dstSet = shared_memory_and_edram_descriptor_set_;
+    write_noise.dstBinding = kHostInputBlueNoiseBinding;
+    write_noise.descriptorCount = 1;
+    write_noise.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write_noise.pImageInfo = &host_input_noise_info;
+    VkWriteDescriptorSet& write_constants = write_descriptor_sets[write_descriptor_set_count++];
+    write_constants = {};
+    write_constants.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write_constants.dstSet = shared_memory_and_edram_descriptor_set_;
+    write_constants.dstBinding = kHostInputConstantsBinding;
+    write_constants.descriptorCount = 1;
+    write_constants.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    write_constants.pBufferInfo = &host_input_constants_info;
+  }
+  VkDescriptorImageInfo scene_ao_info = {scene_ao_sampler_, scene_ao_view_,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  if (host_inputs_set_binding_ && scene_ao_view_ != VK_NULL_HANDLE) {
+    VkWriteDescriptorSet& write_scene_ao = write_descriptor_sets[write_descriptor_set_count++];
+    write_scene_ao = {};
+    write_scene_ao.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write_scene_ao.dstSet = shared_memory_and_edram_descriptor_set_;
+    write_scene_ao.dstBinding = kHostInputSceneAoBinding;
+    write_scene_ao.descriptorCount = 1;
+    write_scene_ao.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write_scene_ao.pImageInfo = &scene_ao_info;
+  }
+  VkDescriptorImageInfo scene_copy_info = {scene_ao_sampler_, scene_copy_view_,
+                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  if (host_inputs_set_binding_ && scene_copy_view_ != VK_NULL_HANDLE &&
+      scene_ao_sampler_ != VK_NULL_HANDLE) {
+    VkWriteDescriptorSet& write_scene_copy = write_descriptor_sets[write_descriptor_set_count++];
+    write_scene_copy = {};
+    write_scene_copy.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write_scene_copy.dstSet = shared_memory_and_edram_descriptor_set_;
+    write_scene_copy.dstBinding = kHostInputSceneCopyBinding;
+    write_scene_copy.descriptorCount = 1;
+    write_scene_copy.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write_scene_copy.pImageInfo = &scene_copy_info;
+  }
+  VkDescriptorImageInfo scene_band_info = {scene_ao_sampler_, scene_band_view_,
+                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  if (host_inputs_set_binding_ && scene_band_view_ != VK_NULL_HANDLE &&
+      scene_ao_sampler_ != VK_NULL_HANDLE) {
+    VkWriteDescriptorSet& write_scene_band = write_descriptor_sets[write_descriptor_set_count++];
+    write_scene_band = {};
+    write_scene_band.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write_scene_band.dstSet = shared_memory_and_edram_descriptor_set_;
+    write_scene_band.dstBinding = kHostInputSceneBandBinding;
+    write_scene_band.descriptorCount = 1;
+    write_scene_band.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write_scene_band.pImageInfo = &scene_band_info;
+  }
+  const VkImageView scene_bloom_view = scene_bloom_images_[kSceneBloomLevels].view;
+  VkDescriptorImageInfo scene_bloom_info = {scene_ao_sampler_, scene_bloom_view,
+                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  if (host_inputs_set_binding_ && scene_bloom_view != VK_NULL_HANDLE &&
+      scene_ao_sampler_ != VK_NULL_HANDLE) {
+    VkWriteDescriptorSet& write_scene_bloom = write_descriptor_sets[write_descriptor_set_count++];
+    write_scene_bloom = {};
+    write_scene_bloom.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write_scene_bloom.dstSet = shared_memory_and_edram_descriptor_set_;
+    write_scene_bloom.dstBinding = kHostInputSceneBloomBinding;
+    write_scene_bloom.descriptorCount = 1;
+    write_scene_bloom.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write_scene_bloom.pImageInfo = &scene_bloom_info;
   }
   vulkan_device->functions().vkUpdateDescriptorSets(
       vulkan_device->device(), write_descriptor_set_count, write_descriptor_sets, 0, nullptr);
@@ -3000,7 +3213,7 @@ void VulkanCommandProcessor::SwitchDrawResolutionScaleIfRequested() {
 }
 
 void VulkanCommandProcessor::RecreateSamplersIfMipLodBiasChanged() {
-  const double mip_lod_bias = REXCVAR_GET(texture_mip_lod_bias);
+  const double mip_lod_bias = TextureMipLodBias();
   if (mip_lod_bias == sampler_mip_lod_bias_ || device_lost_ || frame_open_) {
     return;
   }
@@ -3181,6 +3394,7 @@ void VulkanCommandProcessor::ShutdownContext() {
   // Into the destroy queues, emptied below.
   DestroySceneLut();
   DestroySwapAmbientOcclusion();
+  DestroySwapMorphologicalAa();
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, swap_scene_post_pipeline_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
                                          swap_scene_post_pipeline_layout_);
@@ -3251,6 +3465,10 @@ void VulkanCommandProcessor::ShutdownContext() {
                                          shared_memory_and_edram_descriptor_pool_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBufferView, device,
                                          shared_memory_texel_buffer_view_);
+  DestroySceneBloomInput();
+  DestroySceneCopyInput();
+  DestroySceneAoInput();
+  DestroyShaderHostInputs();
 
   frame_dump_.reset();
   fh1_native_executor_.reset();
@@ -3769,6 +3987,8 @@ layout(push_constant) uniform SwapCameraConstants {
   // slot depth (host) to the source depth's scale.
   uint object_count;
   float object_depth_scale;
+  // SR-23: the reactive mask's value on marked pixels.
+  float reactive_strength;
 } c;
 layout(set = 0, binding = 0) uniform texture2D source_depth;
 layout(set = 0, binding = 1, r32f) writeonly uniform image2D depth;
@@ -3777,6 +3997,18 @@ layout(set = 0, binding = 3, r32ui) readonly uniform uimage2D object_slots;
 layout(set = 0, binding = 4, std430) readonly buffer ObjectReprojections {
   layout(row_major) mat4 object_reprojections[];
 };
+// SR-23: the reactive marks the listed shaders wrote, and the mask.
+layout(set = 0, binding = 5, r32ui) readonly uniform uimage2D reactive_marks;
+layout(set = 0, binding = 6, r32f) writeonly uniform image2D reactive;
+// Whether an object slot's depth (the fragment's, at the pixel centre) is
+// the surface the scene depth holds (sample 0 of a multisampled surface). On
+// a slope the two differ by the depth's change over a fraction of a pixel,
+// which near the camera is far above a fixed 1/65536: FH2's road and its
+// player's car failed it and lost their own motion. Within 1 % of the
+// reversed depth (1 % of the distance) or 1/65536.
+bool SameSurface(float slot_z, float stored_z) {
+  return abs(slot_z - stored_z) < max(1.0 / 65536.0, 0.01 * max(slot_z, stored_z));
+}
 void main() {
   ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
   if (any(greaterThanEqual(uvec2(pixel), c.size))) {
@@ -3785,12 +4017,29 @@ void main() {
   // FH1 draws the scene turned 180 degrees in clip space (the post pass
   // turns it back), so the scene depth of a screen pixel is at the opposite
   // one, and its clip x and y are the screen's negated.
-  // Its depth is reversed (1 near) by the viewport, not the matrix: the
-  // matrix's clip z is the usual D3D depth, 1 minus the stored one, which is
-  // also what the providers take.
+  // Both titles store the depth reversed (1 near), and the providers take
+  // 1 minus it (0 near). FH1 reverses it in the viewport, so its matrix's
+  // clip z is that 1 minus the stored one; FH2's matrix is reversed itself
+  // (bit 17), so its clip z is the stored depth, as in ambient occlusion.
   ivec2 scene_pixel = ivec2(c.size) - 1 - pixel;
   float stored_z = texelFetch(source_depth, scene_pixel, 0).r;
   float z = 1.0 - stored_z;
+  float matrix_z = ((c.object_count >> 17u) & 1u) != 0u ? stored_z : z;
+  // SR-23: reactive where a mark is the nearest surface (in front of the
+  // scene depth or on it), or anywhere marked without the depth test (bit
+  // 18).
+  uint mark = all(lessThan(scene_pixel, imageSize(reactive_marks)))
+                  ? imageLoad(reactive_marks, scene_pixel).r : 0u;
+  float mark_z = float(mark >> 8u) * (c.object_depth_scale / 16777215.0);
+  bool marked = mark != 0u && (((c.object_count >> 18u) & 1u) != 0u || mark_z >= stored_z ||
+                               SameSurface(mark_z, stored_z));
+  float reactive_value = marked ? c.reactive_strength : 0.0;
+  imageStore(reactive, pixel, vec4(reactive_value, 0.0, 0.0, 0.0));
+  if (((c.object_count >> 19u) & 1u) != 0u) {
+    imageStore(depth, pixel, vec4(z, 0.0, 0.0, 0.0));
+    imageStore(motion, pixel, vec4(marked ? 0.2 : 0.0, mark != 0u ? 0.05 : 0.0, 0.0, 0.0));
+    return;
+  }
   // UP-1.7: the nearest scene object drawn at the pixel, if it is what the
   // depth holds (not something drawn over it without a slot), moves with
   // its own reprojection.
@@ -3799,8 +4048,7 @@ void main() {
   if (((c.object_count >> 16u) & 1u) != 0u) {
     uint key = all(lessThan(scene_pixel, imageSize(object_slots)))
                    ? imageLoad(object_slots, scene_pixel).r : 0u;
-    bool match = abs(float(key >> 8u) * (c.object_depth_scale / 16777215.0) - stored_z) <
-                 (1.0 / 65536.0);
+    bool match = SameSurface(float(key >> 8u) * (c.object_depth_scale / 16777215.0), stored_z);
     imageStore(depth, pixel, vec4(z, 0.0, 0.0, 0.0));
     imageStore(motion, pixel,
                vec4(key != 0u ? vec2(float(key & 0xFFu) / 255.0 * 0.2, match ? 0.1 : -0.1)
@@ -3812,14 +4060,13 @@ void main() {
     uint key = imageLoad(object_slots, scene_pixel).r;
     uint slot = key & 0xFFu;
     if (slot != 0u && slot < object_count &&
-        abs(float(key >> 8u) * (c.object_depth_scale / 16777215.0) - stored_z) <
-            (1.0 / 65536.0)) {
+        SameSurface(float(key >> 8u) * (c.object_depth_scale / 16777215.0), stored_z)) {
       reprojection = object_reprojections[slot];
     }
   }
   vec2 uv = (vec2(pixel) + 0.5) * c.size_inv;
   vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-  vec4 previous = reprojection * vec4(-ndc, z, 1.0);
+  vec4 previous = reprojection * vec4(-ndc, matrix_z, 1.0);
   vec2 motion_uv = vec2(0.0);
   if (previous.w > 1.0e-6) {
     vec2 previous_ndc = -previous.xy / previous.w;
@@ -3832,6 +4079,33 @@ void main() {
 
 }  // namespace
 
+namespace {
+
+// SR-23: present_upscaler_reactive_shaders, parsed once (it needs a restart).
+bool IsReactivePixelShader(uint64_t ucode_hash) {
+  static const std::vector<uint64_t> hashes = [] {
+    std::vector<uint64_t> parsed;
+    const std::string list = REXCVAR_GET(present_upscaler_reactive_shaders);
+    for (size_t start = 0; start < list.size();) {
+      const size_t end = std::min(list.find(',', start), list.size());
+      const std::string item = list.substr(start, end - start);
+      if (item.find_first_not_of(" ") != std::string::npos) {
+        parsed.push_back(std::strtoull(item.c_str(), nullptr, 16));
+      }
+      start = end + 1;
+    }
+    return parsed;
+  }();
+  return std::find(hashes.begin(), hashes.end(), ucode_hash) != hashes.end();
+}
+
+bool ReactiveShadersListed() {
+  static const bool listed = !REXCVAR_GET(present_upscaler_reactive_shaders).empty();
+  return listed;
+}
+
+}  // namespace
+
 bool VulkanCommandProcessor::EnsureSwapCamera() {
   if (swap_camera_pipeline_ != VK_NULL_HANDLE) return true;
   if (swap_camera_failed_) return false;
@@ -3839,8 +4113,8 @@ bool VulkanCommandProcessor::EnsureSwapCamera() {
   const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
-  VkDescriptorSetLayoutBinding bindings[5] = {};
-  for (uint32_t i = 0; i < 5; ++i) {
+  VkDescriptorSetLayoutBinding bindings[7] = {};
+  for (uint32_t i = 0; i < 7; ++i) {
     bindings[i].binding = i;
     bindings[i].descriptorType = i == 4 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
                                  : i    ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
@@ -3850,7 +4124,7 @@ bool VulkanCommandProcessor::EnsureSwapCamera() {
   }
   VkDescriptorSetLayoutCreateInfo set_layout_info = {};
   set_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-  set_layout_info.bindingCount = 5;
+  set_layout_info.bindingCount = 7;
   set_layout_info.pBindings = bindings;
   if (dfn.vkCreateDescriptorSetLayout(device, &set_layout_info, nullptr,
                                       &swap_camera_set_layout_) != VK_SUCCESS) {
@@ -3858,7 +4132,7 @@ bool VulkanCommandProcessor::EnsureSwapCamera() {
     return false;
   }
   VkPushConstantRange push_constant_range = {VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                             sizeof(float) * 16 + sizeof(uint32_t) * 6};
+                                             sizeof(float) * 16 + sizeof(uint32_t) * 7};
   VkPipelineLayoutCreateInfo pipeline_layout_info = {};
   pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
   pipeline_layout_info.setLayoutCount = 1;
@@ -3872,7 +4146,7 @@ bool VulkanCommandProcessor::EnsureSwapCamera() {
   }
   VkDescriptorPoolSize pool_sizes[3] = {
       {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxFramesInFlight},
-      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * kMaxFramesInFlight},
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5 * kMaxFramesInFlight},
       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxFramesInFlight},
   };
   VkDescriptorPoolCreateInfo pool_info = {};
@@ -4226,19 +4500,27 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
     // between frames, IssueSwap) and initialised by a camera pass.
     const bool object_motion_wanted =
         camera_wanted && object_slot_set_binding_ && REXCVAR_GET(present_upscaler_object_motion);
-    object_slot_wanted_width_ = object_motion_wanted ? guest_output_width : 0;
-    object_slot_wanted_height_ = object_motion_wanted ? guest_output_height : 0;
-    fh1_native_executor_->SetObjectMotionEnabled(
-        object_motion_wanted && object_slot_image_initialized_ &&
-        object_slot_image_width_ == guest_output_width &&
-        object_slot_image_height_ == guest_output_height);
+    // SR-23: the reactive marks are made at the same size.
+    const bool reactive_wanted =
+        camera_wanted && object_slot_set_binding_ && ReactiveShadersListed();
+    object_slot_wanted_width_ = object_motion_wanted || reactive_wanted ? guest_output_width : 0;
+    object_slot_wanted_height_ = object_motion_wanted || reactive_wanted ? guest_output_height : 0;
+    const bool object_slot_image_ready = object_slot_image_initialized_ &&
+                                         object_slot_image_width_ == guest_output_width &&
+                                         object_slot_image_height_ == guest_output_height;
+    fh1_native_executor_->SetObjectMotionEnabled(object_motion_wanted && object_slot_image_ready);
+    reactive_marks_enabled_ = reactive_wanted && object_slot_image_ready;
     fh1_native_executor_->SetJitterPhases(camera_wanted ? presenter->GuestOutputJitterPhases()
                                                         : 0u);
+    scene_ao_output_width_ = guest_output_width;
+    scene_ao_output_height_ = guest_output_height;
     if (camera_wanted || ambient_occlusion) {
       VkImageView depth_view =
           fh1_native_executor_->TakeCameraFrame(guest_output_width, guest_output_height, camera);
       if (camera_wanted) camera_depth_view = depth_view;
-      if (ambient_occlusion && camera.depth_b != 0.0f) {
+      // With swap_ambient_occlusion_in_scene the hook computed it for this
+      // frame already (scene_ambient_occlusion.cpp).
+      if (ambient_occlusion && camera.depth_b != 0.0f && scene_ao_frame_ != frame_current_) {
         ao_depth_view = depth_view;
       }
     }
@@ -4685,6 +4967,16 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
             }
           }
 
+          // Off by default; after FXAA or the scene-only post, before the
+          // HUD mask reads the image.
+          if (REXCVAR_GET(swap_morphological_aa) &&
+              EnsureSwapMorphologicalAa(guest_output_width, guest_output_height)) {
+            DispatchSwapMorphologicalAa(
+                vulkan_context.image(), vulkan_context.image_view(), swap_texture_view,
+                REXCVAR_GET(swap_post_effect_scene_only) ? hud_snapshot_view : VK_NULL_HANDLE,
+                guest_output_width, guest_output_height, swap_frame_index);
+          }
+
           if ((hdr_active || hud_mask_wanted) && hud_snapshot_view != VK_NULL_HANDLE &&
               EnsureSwapHudMask()) {
             PushImageMemoryBarrier(vulkan_context.image(), guest_output_subresource_range,
@@ -4819,11 +5111,67 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
             vulkan_context.SetHudlessWritten();
           }
 
+          // present_hdr_scene (SR-21): the scene's exposed luminance from
+          // this frame's composite hook (scene_bloom.cpp), for the HDR
+          // output's highlights, where it is the guest output's size.
+          const SceneBloomImage& scene_hdr = scene_bloom_images_[kSceneHdrImage];
+          if (hdr_active && scene_hdr_pending_) {
+            // Once, so a game log says whether the HDR output has the scene.
+            static bool logged = false;
+            if (!logged) {
+              logged = true;
+              if (scene_hdr.width == guest_output_width && scene_hdr.height == guest_output_height)
+                REXGPU_INFO("present_hdr_scene: engaged at {}x{}", scene_hdr.width,
+                            scene_hdr.height);
+              else
+                REXGPU_INFO("present_hdr_scene: skipped, scene {}x{} vs guest output {}x{}",
+                            scene_hdr.width, scene_hdr.height, guest_output_width,
+                            guest_output_height);
+            }
+          }
+          if (hdr_active && scene_hdr_pending_ && scene_hdr.image != VK_NULL_HANDLE &&
+              scene_hdr.width == guest_output_width && scene_hdr.height == guest_output_height &&
+              vulkan_context.EnsureHdrSceneImage()) {
+            const VkImage dest = vulkan_context.hdr_scene_image();
+            const VkImageSubresourceRange range = ui::vulkan::util::InitializeSubresourceRange();
+            PushImageMemoryBarrier(scene_hdr.image, range, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                                   VK_ACCESS_TRANSFER_READ_BIT,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            // Earlier paints may still read the previous contents.
+            PushImageMemoryBarrier(dest, range, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            SubmitBarriers(true);
+            VkImageCopy region = {};
+            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.dstSubresource = region.srcSubresource;
+            region.extent = {scene_hdr.width, scene_hdr.height, 1};
+            deferred_command_buffer_.CmdVkCopyImage(scene_hdr.image,
+                                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dest,
+                                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
+            PushImageMemoryBarrier(scene_hdr.image, range, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            PushImageMemoryBarrier(
+                dest, range, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            SubmitBarriers(true);
+            vulkan_context.SetHdrSceneWritten();
+          }
+          scene_hdr_pending_ = false;
+
           // UP-1.3 and UP-1.4: the depth and camera motion beside it.
           if (camera_depth_view != VK_NULL_HANDLE && EnsureSwapCamera() &&
               vulkan_context.EnsureCameraImages()) {
             const bool camera_written_before = vulkan_context.camera_ever_written_previously();
-            for (VkImage image : {vulkan_context.depth_image(), vulkan_context.motion_image()}) {
+            for (VkImage image : {vulkan_context.depth_image(), vulkan_context.motion_image(),
+                                  vulkan_context.reactive_image()}) {
               PushImageMemoryBarrier(
                   image, guest_output_subresource_range,
                   camera_written_before ? ui::vulkan::VulkanPresenter::kGuestOutputInternalStageMask
@@ -4840,20 +5188,20 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
             const VkImageSubresourceRange object_slot_range =
                 ui::vulkan::util::InitializeSubresourceRange();
             const bool object_slots_readable = object_slot_image_initialized_;
-            if (object_slots_readable) {
-              PushImageMemoryBarrier(object_slot_image_, object_slot_range,
-                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                                     VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                                     VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED,
-                                     VK_QUEUE_FAMILY_IGNORED, false);
-            } else {
-              PushImageMemoryBarrier(object_slot_image_, object_slot_range,
-                                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                                     VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                                     VK_IMAGE_LAYOUT_GENERAL);
+            for (VkImage slot_image : {object_slot_image_, reactive_image_}) {
+              if (object_slots_readable) {
+                PushImageMemoryBarrier(
+                    slot_image, object_slot_range, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+              } else {
+                PushImageMemoryBarrier(
+                    slot_image, object_slot_range, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, VK_ACCESS_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+              }
             }
             SubmitBarriers(true);
             const std::vector<std::array<float, 16>>& object_table =
@@ -4870,16 +5218,19 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
                   GetVulkanDevice(), swap_object_table_memories_[swap_frame_index],
                   swap_object_table_memory_types_[swap_frame_index]);
             }
-            VkDescriptorImageInfo camera_infos[4] = {
+            VkDescriptorImageInfo camera_infos[7] = {
                 {VK_NULL_HANDLE, camera_depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                 {VK_NULL_HANDLE, vulkan_context.depth_image_view(), VK_IMAGE_LAYOUT_GENERAL},
                 {VK_NULL_HANDLE, vulkan_context.motion_image_view(), VK_IMAGE_LAYOUT_GENERAL},
                 {VK_NULL_HANDLE, object_slot_image_view_, VK_IMAGE_LAYOUT_GENERAL},
+                {},
+                {VK_NULL_HANDLE, reactive_image_view_, VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, vulkan_context.reactive_image_view(), VK_IMAGE_LAYOUT_GENERAL},
             };
             const VkDescriptorBufferInfo object_table_info = {
                 swap_object_table_buffers_[swap_frame_index], 0, VK_WHOLE_SIZE};
-            VkWriteDescriptorSet camera_writes[5] = {};
-            for (uint32_t i = 0; i < 5; ++i) {
+            VkWriteDescriptorSet camera_writes[7] = {};
+            for (uint32_t i = 0; i < 7; ++i) {
               camera_writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
               camera_writes[i].dstSet = camera_set;
               camera_writes[i].dstBinding = i;
@@ -4893,7 +5244,7 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
                 camera_writes[i].pImageInfo = &camera_infos[i];
               }
             }
-            dfn.vkUpdateDescriptorSets(device, 5, camera_writes, 0, nullptr);
+            dfn.vkUpdateDescriptorSets(device, 7, camera_writes, 0, nullptr);
             deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
                                                              swap_camera_pipeline_layout_, 0, 1,
                                                              &camera_set, 0, nullptr);
@@ -4903,6 +5254,7 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
               float size_inv[2];
               uint32_t object_count;
               float object_depth_scale;
+              float reactive_strength;
             } camera_constants;
             std::memcpy(camera_constants.reprojection, camera.reprojection,
                         sizeof(camera_constants.reprojection));
@@ -4911,11 +5263,25 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
             camera_constants.size_inv[0] = 1.0f / float(guest_output_width);
             camera_constants.size_inv[1] = 1.0f / float(guest_output_height);
             camera_constants.object_count =
-                object_count | uint32_t(REXCVAR_GET(present_upscaler_object_debug)) << 16;
+                object_count | uint32_t(REXCVAR_GET(present_upscaler_object_debug) == 1) << 16 |
+                uint32_t(!camera.depth_matrix_flipped && camera.depth_b > 0.0f) << 17 |
+                uint32_t(!REXCVAR_GET(present_upscaler_reactive_depth_test)) << 18 |
+                uint32_t(REXCVAR_GET(present_upscaler_object_debug) == 2) << 19;
+            // SR-23: the mask is given to the upscaler only with listed
+            // shaders, so without them it sees what it did before.
+            const bool reactive_listed = ReactiveShadersListed();
+            camera_constants.reactive_strength =
+                reactive_listed && object_slots_readable
+                    ? float(REXCVAR_GET(present_upscaler_reactive_strength))
+                    : 0.0f;
             if ((frame_current_ % 600) == 0) {
               REXGPU_INFO("Object motion: {} slots, {} slot draws, {} without the variant",
                           object_count, object_slot_draws_, object_slot_fallback_draws_);
+              if (reactive_listed) {
+                REXGPU_INFO("Reactive mask: {} marked draws", reactive_draws_);
+              }
             }
+            reactive_draws_ = 0;
             camera_constants.object_depth_scale = fh1_native_executor_->camera_depth_scale();
             object_slot_draws_ = 0;
             object_slot_fallback_draws_ = 0;
@@ -4926,27 +5292,28 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
             BindExternalComputePipeline(swap_camera_pipeline_);
             deferred_command_buffer_.CmdVkDispatch((guest_output_width + 7) / 8,
                                                    (guest_output_height + 7) / 8, 1);
-            // Cleared for the next frame's scene.
-            PushImageMemoryBarrier(object_slot_image_, object_slot_range,
-                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                                   VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED,
-                                   VK_QUEUE_FAMILY_IGNORED, false);
+            // Cleared for the next frame's scene (and its reactive marks).
+            for (VkImage slot_image : {object_slot_image_, reactive_image_}) {
+              PushImageMemoryBarrier(
+                  slot_image, object_slot_range, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                  VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+            }
             SubmitBarriers(true);
             const VkClearColorValue object_slot_clear = {};
-            deferred_command_buffer_.CmdVkClearColorImage(
-                object_slot_image_, VK_IMAGE_LAYOUT_GENERAL, &object_slot_clear, 1,
-                &object_slot_range);
-            PushImageMemoryBarrier(object_slot_image_, object_slot_range,
-                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                   VK_ACCESS_TRANSFER_WRITE_BIT,
-                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                                   VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                                   VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+            for (VkImage slot_image : {object_slot_image_, reactive_image_}) {
+              deferred_command_buffer_.CmdVkClearColorImage(
+                  slot_image, VK_IMAGE_LAYOUT_GENERAL, &object_slot_clear, 1, &object_slot_range);
+              PushImageMemoryBarrier(
+                  slot_image, object_slot_range, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                  VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+            }
             object_slot_image_initialized_ = true;
-            for (VkImage image : {vulkan_context.depth_image(), vulkan_context.motion_image()}) {
+            for (VkImage image : {vulkan_context.depth_image(), vulkan_context.motion_image(),
+                                  vulkan_context.reactive_image()}) {
               PushImageMemoryBarrier(image, guest_output_subresource_range,
                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                      ui::vulkan::VulkanPresenter::kGuestOutputInternalStageMask,
@@ -4962,6 +5329,7 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
             upscaler_camera.cut = camera.cut;
             upscaler_camera.jitter_x = camera.jitter_x;
             upscaler_camera.jitter_y = camera.jitter_y;
+            upscaler_camera.reactive = reactive_listed && object_slots_readable;
             vulkan_context.SetCameraWritten(upscaler_camera);
           }
 
@@ -6579,6 +6947,10 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
                                          : pixel_shader && fh1_native_executor_ &&
                                                fh1_native_executor_->IsSceneObjectDraw(*vertex_shader);
     object_slot_draws_ += uint32_t(object_slot && !i);
+    // SR-23: listed shaders mark their pixels reactive.
+    const bool reactive = reactive_marks_enabled_ && pixel_shader &&
+                          IsReactivePixelShader(pixel_shader->ucode_data_hash());
+    reactive_draws_ += uint32_t(reactive && !i);
     if (program_hit) {
       // NA-2.4: the recorded modifications and translations (ready when
       // recorded, and translations are never dropped).
@@ -6600,7 +6972,7 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
           translation_memo.interpolator_mask == interpolator_mask &&
           translation_memo.ps_param_gen_pos == ps_param_gen_pos &&
           translation_memo.depth_control == normalized_depth_control.value &&
-          translation_memo.object_slot == object_slot) {
+          translation_memo.object_slot == object_slot && translation_memo.reactive == reactive) {
         vertex_shader_modification = translation_memo.vertex_modification;
         pixel_shader_modification = translation_memo.pixel_modification;
         vertex_shader_translation = translation_memo.vertex_translation;
@@ -6616,6 +6988,9 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
                          : SpirvShaderTranslator::Modification(0);
         if (object_slot) {
           pixel_shader_modification.pixel.object_slot_output = 1;
+        }
+        if (reactive) {
+          pixel_shader_modification.pixel.reactive_output = 1;
         }
 
         // Translate the shaders now to obtain the sampler bindings.
@@ -6654,6 +7029,7 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
         }
         translation_memo.state_epoch = memo_translation ? memo_state : 0;
         translation_memo.object_slot = object_slot;
+        translation_memo.reactive = reactive;
         translation_memo.vertex_shader = vertex_shader;
         translation_memo.pixel_shader = pixel_shader;
         translation_memo.host_vertex_shader_type =
@@ -6961,6 +7337,8 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
     fh1_draw.pixel_shader = pixel_shader;
     fh1_draw.state_epoch = unchanged_inputs ? memo_state : state_epoch_;
     fh1_draw.state_is_hash = unchanged_inputs;
+    MaybeRunMidframeHooks(pixel_shader);
+    if (pixel_shader) LogPixelConstants(*register_file_, *pixel_shader);
     fh1_native_executor_->MaybeSnapshotBeforeHud(fh1_draw);
     fh1_native_executor_->PrepareTargets(fh1_draw);
     if (!fh1_native_executor_->BindTargets(fh1_render_pass_key)) {
@@ -8753,6 +9131,13 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     primitive_processor_->BeginSubmission();
 
     texture_cache_->BeginSubmission(GetCurrentSubmission());
+
+    if (host_inputs_set_binding_) {
+      UploadShaderHostInputNoise();
+      if (!scene_ao_clear_ && scene_ao_frame_ + 1 < frame_current_) RecordSceneAoClear();
+      RecordSceneCopyClear();
+      RecordSceneBloomClear();
+    }
   }
 
   if (is_opening_frame) {
@@ -9724,6 +10109,21 @@ bool VulkanCommandProcessor::CreateObjectSlotImage(uint32_t width, uint32_t heig
     DestroyObjectSlotImage();
     return false;
   }
+  // SR-23: the reactive marks, the same format and size.
+  if (!ui::vulkan::util::CreateDedicatedAllocationImage(
+          vulkan_device, image_create_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal,
+          reactive_image_, reactive_image_memory_)) {
+    REXGPU_ERROR("Failed to create the reactive image");
+    DestroyObjectSlotImage();
+    return false;
+  }
+  image_view_create_info.image = reactive_image_;
+  if (dfn.vkCreateImageView(device, &image_view_create_info, nullptr, &reactive_image_view_) !=
+      VK_SUCCESS) {
+    REXGPU_ERROR("Failed to create the reactive image view");
+    DestroyObjectSlotImage();
+    return false;
+  }
   object_slot_image_width_ = width;
   object_slot_image_height_ = height;
   object_slot_image_initialized_ = false;
@@ -9737,6 +10137,9 @@ void VulkanCommandProcessor::DestroyObjectSlotImage() {
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, object_slot_image_view_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImage, device, object_slot_image_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, object_slot_image_memory_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, reactive_image_view_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImage, device, reactive_image_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, reactive_image_memory_);
   object_slot_image_width_ = 0;
   object_slot_image_height_ = 0;
   object_slot_image_initialized_ = false;
@@ -10657,6 +11060,52 @@ void GatherFloatConstants(uint8_t* out, const uint64_t (&bitmap)[4], const uint3
   }
 }
 
+}  // namespace
+
+namespace {
+// gpu_log_pixel_constants: one draw's constants, for writing a replacement
+// against the values the game sets.
+void LogPixelConstants(const RegisterFile& regs, const VulkanShader& shader) {
+  const std::string list = REXCVAR_GET(gpu_log_pixel_constants);
+  if (list.empty())
+    return;
+  static uint32_t logged = 0;
+  if (logged >= uint32_t(REXCVAR_GET(gpu_log_pixel_constants_count)))
+    return;
+  const std::string hash = fmt::format("{:016X}", shader.ucode_data_hash());
+  std::string upper = list;
+  for (char& c : upper)
+    c = char(std::toupper(static_cast<unsigned char>(c)));
+  if (upper.find(hash) == std::string::npos)
+    return;
+  ++logged;
+  const Shader::ConstantRegisterMap& map = shader.constant_register_map();
+  std::string text;
+  for (uint32_t r = 0; r < 256; ++r) {
+    if (!(map.float_bitmap[r >> 6] & (uint64_t(1) << (r & 63))))
+      continue;
+    float c[4];
+    std::memcpy(c, &regs.values[XE_GPU_REG_SHADER_CONSTANT_256_X + r * 4], sizeof(c));
+    text += fmt::format(" c{}=({:g},{:g},{:g},{:g})", r, c[0], c[1], c[2], c[3]);
+  }
+  REXGPU_INFO("Pixel constants {} (draw {}):{}", hash, logged, text);
+  std::string bools;
+  for (uint32_t r = 0; r < 256; ++r) {
+    if (!(map.bool_bitmap[r >> 5] & (uint32_t(1) << (r & 31))))
+      continue;
+    const uint32_t word = regs.values[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 + (r >> 5)];
+    bools += fmt::format(" b{}={}", r, (word >> (r & 31)) & 1);
+  }
+  if (!bools.empty())
+    REXGPU_INFO("  bools:{}", bools);
+  for (uint32_t slot = 0; slot < 16; ++slot) {
+    const uint32_t* w = &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6];
+    if (!(w[0] | w[1] | w[2] | w[3] | w[4] | w[5]))
+      continue;
+    REXGPU_INFO("  fetch {}: {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}", slot, w[0], w[1], w[2],
+                w[3], w[4], w[5]);
+  }
+}
 }  // namespace
 
 void VulkanCommandProcessor::CountConstantUpload(uint32_t buffer, const void* data, size_t size) {

@@ -32,6 +32,8 @@ REXCVAR_DECLARE(int32_t, query_occlusion_fake_sample_count);
 REXCVAR_DECLARE(bool, depth_float24_round);
 REXCVAR_DECLARE(bool, depth_float24_convert_in_pixel_shader);
 REXCVAR_DECLARE(bool, gamma_render_target_as_unorm16);
+REXCVAR_DECLARE(bool, unorm10_render_target_as_unorm16);
+REXCVAR_DECLARE(bool, scene_host_copy);
 REXCVAR_DECLARE(bool, native_2x_msaa);
 REXCVAR_DECLARE(bool, snorm16_render_target_full_range);
 
@@ -41,6 +43,7 @@ REXCVAR_DECLARE(bool, gpu_3d_to_2d_texture);
 REXCVAR_DECLARE(int32_t, anisotropic_override);
 REXCVAR_DECLARE(bool, force_trilinear_filtering);
 REXCVAR_DECLARE(double, texture_mip_lod_bias);
+REXCVAR_DECLARE(bool, texture_mip_lod_bias_upscaler);
 REXCVAR_DECLARE(bool, fh1_native_gpu_profile);
 REXCVAR_DECLARE(int32_t, texture_cache_memory_limit_render_to_texture);
 REXCVAR_DECLARE(int32_t, texture_cache_memory_limit_soft);
@@ -69,6 +72,7 @@ REXCVAR_DECLARE(bool, swap_ambient_occlusion);
 REXCVAR_DECLARE(int32_t, swap_ambient_occlusion_strength);
 REXCVAR_DECLARE(double, swap_ambient_occlusion_radius);
 REXCVAR_DECLARE(bool, swap_ambient_occlusion_debug);
+REXCVAR_DECLARE(bool, swap_ambient_occlusion_gtao);
 
 // Guest shader translation cvars (dxbc_switch, dxbc_source_map,
 // use_fuzzy_alpha_epsilon, draw_resolution_scaled_texture_offsets) are

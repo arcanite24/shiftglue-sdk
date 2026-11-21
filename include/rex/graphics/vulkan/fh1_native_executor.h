@@ -186,6 +186,24 @@ class Fh1NativeExecutor {
   // readable from compute shaders) and camera, if the depth covers width x
   // height; null otherwise.
   VkImageView TakeCameraFrame(uint32_t width, uint32_t height, Camera& camera_out);
+  // SR-11, from a mid-frame hook before the swap: this frame's depth if every
+  // band is copied (untiled, copied now) and the last swap's camera. Unlike
+  // TakeCameraFrame it leaves the frame's copy for the swap.
+  VkImageView PeekCameraFrame(uint32_t width, uint32_t height, Camera& camera_out);
+  // SR-12: a colour resolve to `base` from a 16-bit unorm surface is also
+  // copied as it is into `image` (RGBA16 unorm), and the resolves of
+  // RGBA16 float surfaces into rows of the same texture (the scene's bands)
+  // into `band_image` (RGBA16 float) at those rows. Both stay in
+  // shader-read layout, their layouts in *layout and *band_layout. base 0
+  // or no images stops it.
+  void SetSceneCopyTarget(VkImage image, VkImageLayout* layout, VkImage band_image,
+                          VkImageLayout* band_layout, uint32_t width, uint32_t height,
+                          uint32_t base) {
+    scene_copy_ = {image, layout, band_image, band_layout, width, height, base};
+  }
+  // The exponent biases of the last resolves copied there.
+  int32_t scene_copy_exp_bias() const { return scene_copy_exp_bias_; }
+  int32_t scene_band_exp_bias() const { return scene_band_exp_bias_; }
   // UP-1.5: jitter the scene with a Halton(2, 3) sequence of this length
   // from the next frame (0: none).
   void SetJitterPhases(uint32_t phases) { jitter_phases_ = phases; }
@@ -574,6 +592,20 @@ class Fh1NativeExecutor {
   bool hud_snapshot_taken_ = false;
   bool hud_snapshot_ready_ = false;
   Surface hud_snapshot_;
+  struct SceneCopyTarget {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageLayout* layout = nullptr;
+    VkImage band_image = VK_NULL_HANDLE;
+    VkImageLayout* band_layout = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t base = 0;
+  };
+  SceneCopyTarget scene_copy_;
+  int32_t scene_copy_exp_bias_ = 0;
+  int32_t scene_band_exp_bias_ = 0;
+  void CopySceneForHost(Surface& surface, const Rect& rect, VkImage dest, VkImageLayout& layout,
+                        uint32_t dest_row);
   void DestroyHudSnapshot();
 
   // UP-1.3 camera tracking (fh1_camera.cpp).
@@ -618,11 +650,11 @@ class Fh1NativeExecutor {
   uint32_t current_object_slot_ = 0;
   std::vector<std::array<float, 16>> object_reprojections_;
   std::unordered_map<uint64_t, uint32_t> object_slot_by_matrix_;
-  // Draws of each mesh so far this frame, and each draw's matrix by mesh
-  // and order this frame and the last.
+  // Draws of each mesh so far this frame, and the matrices of each mesh's
+  // draws this frame and the last, in draw order.
   std::unordered_map<uint64_t, uint32_t> object_occurrences_;
-  std::unordered_map<uint64_t, std::array<float, 16>> object_current_wvp_;
-  std::unordered_map<uint64_t, std::array<float, 16>> object_previous_wvp_;
+  std::unordered_map<uint64_t, std::vector<std::array<float, 16>>> object_current_wvp_;
+  std::unordered_map<uint64_t, std::vector<std::array<float, 16>>> object_previous_wvp_;
   std::vector<std::array<float, 16>> object_reprojections_ready_;
   uint32_t AssignObjectSlot(uint64_t object, const std::array<float, 16>& wvp);
   // The first register of the draw's world-view-projection (c128 the

@@ -1418,12 +1418,14 @@ VkSampler VulkanTextureCache::UseSampler(SamplerParameters parameters, bool& has
     sampler_create_info.mipLodBias =
         parameters.no_lod_bias
             ? 0.0f
-            : std::clamp(float(REXCVAR_GET(texture_mip_lod_bias)), -max_bias, max_bias);
+            : std::clamp(float(command_processor_.sampler_mip_lod_bias()), -max_bias, max_bias);
     if (parameters.guest_lod_short_mips) {
+      // The guest's own mip choice: the player's offset, without a temporal
+      // upscaler's output-size bias (these are render targets, not detail).
       const float scale_bias = std::log2(
           float(std::min(draw_resolution_scale_x(), draw_resolution_scale_y())));
       sampler_create_info.mipLodBias =
-          std::clamp(sampler_create_info.mipLodBias + scale_bias, -max_bias, max_bias);
+          std::clamp(float(REXCVAR_GET(texture_mip_lod_bias)) + scale_bias, -max_bias, max_bias);
     }
   }
   if (parameters.aniso_filter != xenos::AnisoFilter::kDisabled) {
