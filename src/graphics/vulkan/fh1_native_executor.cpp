@@ -86,6 +86,15 @@ REXCVAR_DEFINE_INT32(fh1_native_stats_frames, 600, "GPU",
 REXCVAR_DEFINE_BOOL(fh1_shared_depth_alias, true, "GPU",
                     "Share the base-0 half-pitch 4x depth image when draw inputs allow it")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(fh1_surface_format_list, true, "GPU",
+                    "Chain VkImageFormatListCreateInfo onto mutable color render targets so "
+                    "RADV DCC and Adreno UBWC stay active when a uint alias view is needed")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(fh1_uniform_stencil_fast_clear, true, "GPU",
+                    "On GPUs without shader stencil export, replace 8 per-bit stencil transfer "
+                    "passes with one vkCmdClearAttachments when the source surface holds a "
+                    "known uniform stencil value")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(fh1_visibility_census, 0, "GPU",
                      "Diagnostics: every N frames, an occlusion query around each draw, logging "
                      "by rendering how many draws pass no samples (FH1 native executor, Vulkan); "
@@ -644,6 +653,7 @@ void Fh1NativeExecutor::Shutdown() {
   for (auto& [packed, surface] : surfaces_) DestroySurface(surface);
   surfaces_.clear();
   DestroyHudSnapshot();
+  DestroyHudTransmittance();
   DestroyCamera();
   DestroyOcclusion();
   for (auto& [key, pipeline] : transfer_pipelines_) dfn.vkDestroyPipeline(device, pipeline, nullptr);
@@ -933,6 +943,16 @@ bool Fh1NativeExecutor::CreateSurfaceImage(Surface& surface) {
   image_info.flags = surface.uint_format != VK_FORMAT_UNDEFINED
                          ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
                          : 0;
+  VkFormat format_list[2] = {surface.format, surface.uint_format};
+  VkImageFormatListCreateInfo format_list_info = {};
+  if (surface.uint_format != VK_FORMAT_UNDEFINED && REXCVAR_GET(fh1_surface_format_list) &&
+      vulkan_device->extensions().ext_1_2_KHR_image_format_list) {
+    format_list_info.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+    format_list_info.pNext = nullptr;
+    format_list_info.viewFormatCount = surface.uint_format != surface.format ? 2u : 1u;
+    format_list_info.pViewFormats = format_list;
+    image_info.pNext = &format_list_info;
+  }
   image_info.imageType = VK_IMAGE_TYPE_2D;
   image_info.format = surface.format;
   image_info.extent = {surface.width * scale_, surface.image_height * scale_, 1};
@@ -1646,14 +1666,31 @@ void Fh1NativeExecutor::TransferRects(Surface& dest, uint32_t previous_owner, co
   }
   Count("transfer");
   ++transfer_count_;
+  const bool source_uniform_stencil =
+      source->key.is_depth && source->stencil_uniform &&
+      REXCVAR_GET(fh1_uniform_stencil_fast_clear);
+  const uint8_t source_uniform_value = source_uniform_stencil ? source->stencil_uniform_value : 0;
   const bool source_stencil =
-      source->key.is_depth ? source->stencil_nonzero && tiles_stencil : true;
+      source->key.is_depth
+          ? (source->stencil_nonzero && tiles_stencil &&
+             !(source_uniform_stencil && source_uniform_value == 0))
+          : true;
+  const bool fast_uniform_stencil = source_stencil && source_uniform_stencil;
   uint32_t pass_count = 1;
   if (dest.key.is_depth) {
     if (!EnsureTransferWords(dest)) return Skip("transfer_words_buffer");
     dest.stencil_nonzero |= source_stencil;
-    pass_count = source_stencil ? 9 : 1;
+    if (source_stencil) {
+      if (!fast_uniform_stencil ||
+          (dest.stencil_uniform && dest.stencil_uniform_value != source_uniform_value)) {
+        dest.stencil_uniform = false;
+      }
+    } else if (dest.stencil_uniform && dest.stencil_uniform_value != 0) {
+      dest.stencil_uniform = false;
+    }
+    pass_count = (source_stencil && !fast_uniform_stencil) ? 9 : 1;
     if (!source_stencil) Count("transfer_stencil_skipped");
+    if (fast_uniform_stencil) Count("transfer_stencil_uniform_cleared");
   }
   counters_.Count("transfer_tile_passes", uint64_t(tile_count) * pass_count);
   if (gpu_query_pool_ != VK_NULL_HANDLE) {
@@ -1661,7 +1698,8 @@ void Fh1NativeExecutor::TransferRects(Surface& dest, uint32_t previous_owner, co
         uint64_t(tile_count) * pass_count;
   }
   for (uint32_t i = 0; i < rect_count; ++i) {
-    pending_transfers_.push_back({dest.key.Pack(), previous_owner, rects[i], source_stencil});
+    pending_transfers_.push_back({dest.key.Pack(), previous_owner, rects[i], source_stencil,
+                                  fast_uniform_stencil, source_uniform_value});
   }
 }
 
@@ -1914,8 +1952,17 @@ void Fh1NativeExecutor::FlushDepthTransfers(Surface& dest, size_t first, size_t 
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
       VK_ACCESS_SHADER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
   command_processor_.SubmitBarriers(true);
-  bool any_stencil = false;
-  for (size_t i = first; i < end; ++i) any_stencil |= pending_transfers_[i].stencil;
+  bool any_bitwise_stencil = false;
+  bool any_uniform_stencil = false;
+  for (size_t i = first; i < end; ++i) {
+    if (pending_transfers_[i].stencil) {
+      if (pending_transfers_[i].uniform_stencil) {
+        any_uniform_stencil = true;
+      } else {
+        any_bitwise_stencil = true;
+      }
+    }
+  }
   for (size_t i = first; i < end;) {
     size_t source_end = i;
     while (source_end < end &&
@@ -2002,7 +2049,7 @@ void Fh1NativeExecutor::FlushDepthTransfers(Surface& dest, size_t first, size_t 
       dest.key.msaa == uint32_t(xenos::MsaaSamples::k2X) && dest.samples == 4 ? 0b1001u
                                                                              : UINT32_MAX;
   bool set_bound = false;
-  const bool stencil_passes = any_stencil && !REXCVAR_GET(fh1_debug_skip_stencil_transfers);
+  const bool stencil_passes = any_bitwise_stencil && !REXCVAR_GET(fh1_debug_skip_stencil_transfers);
   for (uint32_t pass = 0; pass < (stencil_passes ? 9u : 1u); ++pass) {
     TransferPipelineKey key;
     key.dest_kind = pass ? 1 + pass : 1;
@@ -2030,7 +2077,9 @@ void Fh1NativeExecutor::FlushDepthTransfers(Surface& dest, size_t first, size_t 
                                       sizeof(constants), constants);
     command_buffer.CmdVkSetStencilReference(VK_STENCIL_FACE_FRONT_AND_BACK, pass ? 0xFF : 0);
     for (size_t i = first; i < end; ++i) {
-      if (pass && !pending_transfers_[i].stencil) continue;
+      if (pass && (!pending_transfers_[i].stencil || pending_transfers_[i].uniform_stencil)) {
+        continue;
+      }
       const Rect& rect = pending_transfers_[i].rect;
       command_processor_.SetViewport({float(rect.left), float(rect.top),
                                       float(rect.right - rect.left),
@@ -2039,6 +2088,20 @@ void Fh1NativeExecutor::FlushDepthTransfers(Surface& dest, size_t first, size_t 
           {{rect.left, rect.top},
            {uint32_t(rect.right - rect.left), uint32_t(rect.bottom - rect.top)}});
       command_buffer.CmdVkDraw(3, 1, 0, 0);
+    }
+  }
+  if (any_uniform_stencil && !REXCVAR_GET(fh1_debug_skip_stencil_transfers)) {
+    for (size_t i = first; i < end; ++i) {
+      if (!pending_transfers_[i].uniform_stencil) continue;
+      const Rect& rect = pending_transfers_[i].rect;
+      VkClearAttachment clear = {};
+      clear.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+      clear.clearValue.depthStencil.stencil = pending_transfers_[i].uniform_stencil_value;
+      VkClearRect vk_rect = {};
+      vk_rect.rect = {{rect.left, rect.top},
+                      {uint32_t(rect.right - rect.left), uint32_t(rect.bottom - rect.top)}};
+      vk_rect.layerCount = 1;
+      command_buffer.CmdVkClearAttachments(1, &clear, 1, &vk_rect);
     }
   }
   Count("transfer_batch");
@@ -2194,8 +2257,58 @@ void Fh1NativeExecutor::ClaimOverwrittenDepthTiles(const SurfaceKey& key,
   Count("depth_overwrite_claim");
 }
 
+bool Fh1NativeExecutor::ShouldSkipDrawForNative3dBypass(bool memexport, bool rasterization_done,
+                                                        bool occlusion_query_active) const {
+  if (!initialized_ || (!native_3d_bypass_frame_ && !native_full_bypass_frame_)) return false;
+  if (memexport || occlusion_query_active) return false;
+  if (native_full_bypass_frame_) return true;
+  if (!rasterization_done) return true;
+  const auto color_info =
+      register_file_.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
+  const auto mode_control = register_file_.Get<reg::RB_MODECONTROL>();
+  const auto depth_ctrl = register_file_.Get<reg::RB_DEPTHCONTROL>();
+  const uint32_t rt0_mask = register_file_.values[XE_GPU_REG_RB_COLOR_MASK] & 0xFu;
+  const bool allow_mode = mode_control.edram_mode == xenos::EdramMode::kColorDepth ||
+                          (mode_control.edram_mode == xenos::EdramMode::kDepthOnly &&
+                           depth_ctrl.stencil_enable);
+  if (color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10) {
+    if (!allow_mode) return true;
+    if (rt0_mask == 0u && !depth_ctrl.stencil_enable && !depth_ctrl.z_write_enable) {
+      return true;  // Zero-effect HUD/state draw; avoids pointless PrepareTargets/BindTargets.
+    }
+    return false;  // Main HUD overlay pass (captured into Transmittance-Alpha RT).
+  }
+  const bool is_rgba8 =
+      color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
+      color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+  if (is_rgba8 && allow_mode &&
+      (rt0_mask != 0u || depth_ctrl.stencil_enable || depth_ctrl.z_write_enable)) {
+    return false;  // Keep UI4 custom renderer RTTs (circular minimap & badges).
+  }
+  return true;
+}
+
 void Fh1NativeExecutor::PrepareTargets(const Fh1DrawInfo& draw) {
   if (!initialized_) return;
+  native_3d_skip_draw_ = false;
+  native_hud_transmittance_draw_ = false;
+  if (native_3d_bypass_frame_) {
+    if (ShouldSkipDrawForNative3dBypass(draw.memexport, draw.rasterization_done,
+                                        draw.occlusion_query_active)) {
+      native_3d_skip_draw_ = true;
+      pending_targets_valid_ = false;
+      Count("native_3d_bypass_skip_draw");
+      return;
+    }
+    const auto color_info =
+        register_file_.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
+    const bool is_hud_rt =
+        color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10;
+    if (!draw.memexport && is_hud_rt) {
+      native_hud_transmittance_draw_ = true;
+      hud_draw_ = true;
+    }
+  }
   const bool enabled = REXCVAR_GET(fh1_shared_depth_alias);
   if (enabled != shared_depth_alias_enabled_) {
     shared_depth_alias_enabled_ = enabled;
@@ -2365,7 +2478,10 @@ void Fh1NativeExecutor::PrepareTargetsImpl(const Fh1DrawInfo& draw) {
   }
   pending_used_bits_ = used_bits;
   if (depth_stencil_written && (used_bits & 1)) {
-    FindSurface(keys[0].Pack())->stencil_nonzero = true;
+    if (Surface* depth_surface = FindSurface(keys[0].Pack())) {
+      depth_surface->stencil_nonzero = true;
+      depth_surface->stencil_uniform = false;
+    }
   }
   std::vector<std::pair<uint32_t, uint32_t>> bases;
   for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
@@ -2414,14 +2530,25 @@ bool Fh1NativeExecutor::BindTargets(VulkanRenderTargetCache::RenderPassKey& key_
   key_out = VulkanRenderTargetCache::RenderPassKey();
   bound_bits_ = 0;
   attachment_barriers_skipped_ = false;
-  if (!initialized_) return false;
+  if (!initialized_ || native_3d_skip_draw_) return false;
   if (!pending_targets_valid_) {
     Skip("draw_targets_not_prepared");
     return false;
   }
   const uint32_t used_bits = pending_used_bits_;
   const SurfaceKey* keys = pending_keys_;
-  const uint64_t rendering_id = DrawRenderingId(used_bits);
+  uint64_t rendering_id = DrawRenderingId(used_bits);
+  if (native_hud_transmittance_draw_ && (used_bits & 0b10)) {
+    Surface* rt0 = FindSurface(keys[1].Pack());
+    const uint32_t hw = rt0 ? rt0->width * scale_ : 1280u * scale_;
+    const uint32_t hh = rt0 ? rt0->image_height * scale_ : 720u * scale_;
+    if (!EnsureHudTransmittance(hw, hh)) {
+      native_hud_transmittance_draw_ = false;
+    } else {
+      rendering_id ^= 0x5A5A5A5A5A5A5A5Aull;
+      rendering_id |= 1ull;
+    }
+  }
   key_out.msaa_samples = single_sample_msaa_ || shared_depth_alias_draw_
                              ? xenos::MsaaSamples::k1X
                              : register_file_.Get<reg::RB_SURFACE_INFO>().msaa_samples;
@@ -2430,6 +2557,12 @@ bool Fh1NativeExecutor::BindTargets(VulkanRenderTargetCache::RenderPassKey& key_
   }
   for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
     if (!(used_bits & (1u << i))) continue;
+    if (i == 1 && native_hud_transmittance_draw_) {
+      TransitionForAttachment(hud_transmittance_, rendering_id);
+      key_out.color_0_view_format = xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT;
+      bound_bits_ |= 1u << i;
+      continue;
+    }
     Surface* surface = FindSurface(keys[i].Pack());
     if (!surface) {
       Skip("draw_surface_create");
@@ -2693,6 +2826,26 @@ void Fh1NativeExecutor::BeginDrawRendering() {
   uint32_t width = UINT32_MAX, height = UINT32_MAX;
   for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
     if (!(bound_bits_ & (1u << i))) continue;
+    if (i == 1 && native_hud_transmittance_draw_ && hud_transmittance_.view != VK_NULL_HANDLE) {
+      VkRenderingAttachmentInfo& attachment = colors[0];
+      attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+      attachment.imageView = hud_transmittance_.view;
+      attachment.imageLayout = hud_transmittance_.layout;
+      attachment.resolveMode = VK_RESOLVE_MODE_NONE;
+      if (!hud_transmittance_cleared_) {
+        attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        attachment.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+        hud_transmittance_cleared_ = true;
+      } else {
+        attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      }
+      hud_transmittance_has_draws_ = true;
+      attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      color_count = 1;
+      width = std::min(width, hud_transmittance_.width);
+      height = std::min(height, hud_transmittance_.height);
+      continue;
+    }
     Surface* surface = FindSurface(pending_keys_[i].Pack());
     if (!surface) continue;
     VkRenderingAttachmentInfo& attachment = i ? colors[i - 1] : depth;
@@ -2732,6 +2885,10 @@ void Fh1NativeExecutor::BeginDrawRendering() {
       Count("draw_attachment_barrier_late");
       for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
         if (!(bound_bits_ & (1u << i))) continue;
+        if (i == 1 && native_hud_transmittance_draw_ && hud_transmittance_.image != VK_NULL_HANDLE) {
+          TransitionForAttachment(hud_transmittance_);
+          continue;
+        }
         if (Surface* surface = FindSurface(pending_keys_[i].Pack())) {
           TransitionForAttachment(*surface);
         }
@@ -2803,8 +2960,22 @@ void Fh1NativeExecutor::ClearSurfaceRect(Surface& surface, const Rect& guest_rec
                 xenos::DepthRenderTargetFormat::kD24FS8
             ? xenos::Float20e4To32(depth_bits) * 0.5f
             : xenos::UNorm24To32(depth_bits);
-    clear.clearValue.depthStencil.stencil = clear_value & 0xFF;
-    surface.stencil_nonzero |= (clear_value & 0xFF) != 0;
+    const uint8_t clear_stencil = uint8_t(clear_value & 0xFF);
+    clear.clearValue.depthStencil.stencil = clear_stencil;
+    const bool full_clear =
+        guest_rect.left <= 0 && guest_rect.top <= 0 &&
+        guest_rect.right >= int32_t(surface.width) &&
+        guest_rect.bottom >= int32_t(surface.image_height);
+    if (full_clear) {
+      surface.stencil_uniform = true;
+      surface.stencil_uniform_value = clear_stencil;
+      surface.stencil_nonzero = clear_stencil != 0;
+    } else {
+      surface.stencil_nonzero |= clear_stencil != 0;
+      if (surface.stencil_uniform && surface.stencil_uniform_value != clear_stencil) {
+        surface.stencil_uniform = false;
+      }
+    }
   } else {
     clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     float* color = clear.clearValue.color.float32;
@@ -3132,7 +3303,32 @@ bool Fh1NativeExecutor::NativeResolve(uint32_t& written_address, uint32_t& writt
   written_address = 0;
   written_length = 0;
   if (!initialized_) return false;
-  if (!Resolve(&written_address, &written_length)) return false;
+  if (native_full_bypass_frame_) {
+    Count("native_full_bypass_skip_resolve");
+    return true;
+  }
+  if (native_3d_bypass_frame_) {
+    // Allow RGBA8 UI4 custom renderer RTT color resolves (circular minimap) and
+    // HUD/small-RTT depth/stencil clears; skip all 3D scene and shadow resolves.
+    const auto color_info =
+        register_file_.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
+    const auto copy_control = register_file_.Get<reg::RB_COPY_CONTROL>();
+    const bool is_rgba8 =
+        color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
+        color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+    const bool is_ui_rtt_color = is_rgba8 && copy_control.copy_src_select <= 3u;
+    const bool is_hud_depth_clear =
+        copy_control.depth_clear_enable &&
+        (color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10 ||
+         is_rgba8);
+    if (!is_ui_rtt_color && !is_hud_depth_clear) {
+      Count("native_3d_bypass_skip_resolve");
+      return true;
+    }
+  }
+  if (!Resolve(&written_address, &written_length)) {
+    return native_3d_bypass_frame_;
+  }
   // At scale the resolve reads one-off captures back itself.
   if (scale_ == 1 && written_length && IsOneOffResolve(written_address, written_length)) {
     QueueResolveReadback(written_address, written_length);
@@ -3613,6 +3809,8 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
         extent_length <= kUnscaledCopyMaxLength &&
         plan.info.copy_dest_info.copy_dest_format == xenos::ColorFormat::k_32_FLOAT &&
         REXCVAR_GET(fh1_readback_small_float_resolves)) {
+      luminance_readback_guest_addr_.store(extent_start, std::memory_order_relaxed);
+      luminance_readback_length_.store(extent_length, std::memory_order_relaxed);
       QueueDeferredReadback(extent_start, extent_length);
     }
     // Invalidates textures over the range (and marks it scaled at scale).
@@ -3736,6 +3934,21 @@ void Fh1NativeExecutor::OnSwap(uint64_t frame) {
   hud_snapshot_ready_ = hud_snapshot_taken_;
   hud_snapshot_taken_ = false;
   hud_scene_base_ = UINT32_MAX;
+  hud_transmittance_ready_ = hud_transmittance_has_draws_;
+  hud_transmittance_has_draws_ = false;
+  hud_transmittance_cleared_ = false;
+  native_3d_bypass_frame_ = native_3d_bypass_requested_.load(std::memory_order_acquire);
+  native_full_bypass_frame_ =
+      native_3d_bypass_frame_ && native_full_bypass_requested_.load(std::memory_order_acquire);
+  if (native_3d_bypass_frame_) {
+    if (++native_bypass_idle_frames_ == 120u) {
+      TrimIdle3dSurfaces();
+    }
+  } else {
+    native_bypass_idle_frames_ = 0;
+  }
+  native_3d_skip_draw_ = false;
+  native_hud_transmittance_draw_ = false;
   camera_depth_rows_ready_ = camera_depth_rows_;
   camera_depth_rows_ = 0;
   FinishCameraFrame();
@@ -3894,6 +4107,141 @@ void Fh1NativeExecutor::DestroyHudSnapshot() {
   if (hud_snapshot_.memory) dfn.vkFreeMemory(device, hud_snapshot_.memory, nullptr);
   hud_snapshot_ = Surface();
   hud_snapshot_ready_ = false;
+}
+
+bool Fh1NativeExecutor::EnsureHudTransmittance(uint32_t width, uint32_t height) {
+  if (width == 0 || height == 0) return false;
+  if (hud_transmittance_.image != VK_NULL_HANDLE &&
+      hud_transmittance_.width == width && hud_transmittance_.height == height) {
+    return true;
+  }
+  const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+  const auto& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (hud_transmittance_.image != VK_NULL_HANDLE) {
+    command_processor_.EndRenderPass();
+    command_processor_.Fh1AwaitAllQueueOperations();
+    DestroyHudTransmittance();
+  }
+  VkImageCreateInfo image_info = {};
+  image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+  image_info.imageType = VK_IMAGE_TYPE_2D;
+  image_info.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+  image_info.extent = {width, height, 1};
+  image_info.mipLevels = 1;
+  image_info.arrayLayers = 1;
+  image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+  image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+  image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  if (!ui::vulkan::util::CreateDedicatedAllocationImage(
+          vulkan_device, image_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal,
+          hud_transmittance_.image, hud_transmittance_.memory)) {
+    return false;
+  }
+  VkImageViewCreateInfo view_info = {};
+  view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  view_info.image = hud_transmittance_.image;
+  view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view_info.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+  view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  if (dfn.vkCreateImageView(device, &view_info, nullptr, &hud_transmittance_.view) != VK_SUCCESS) {
+    DestroyHudTransmittance();
+    return false;
+  }
+  hud_transmittance_.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+  hud_transmittance_.width = width;
+  hud_transmittance_.height = height;
+  hud_transmittance_.image_height = height;
+  hud_transmittance_.samples = 1;
+  hud_transmittance_.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  return true;
+}
+
+void Fh1NativeExecutor::DestroyHudTransmittance() {
+  const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+  const auto& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (hud_transmittance_.view) dfn.vkDestroyImageView(device, hud_transmittance_.view, nullptr);
+  if (hud_transmittance_.image) dfn.vkDestroyImage(device, hud_transmittance_.image, nullptr);
+  if (hud_transmittance_.memory) dfn.vkFreeMemory(device, hud_transmittance_.memory, nullptr);
+  hud_transmittance_ = Surface();
+  hud_transmittance_ready_ = false;
+  hud_transmittance_cleared_ = false;
+  hud_transmittance_has_draws_ = false;
+}
+
+VkImageView Fh1NativeExecutor::TakeHudTransmittance(uint32_t width, uint32_t height) {
+  const bool ready = hud_transmittance_ready_;
+  hud_transmittance_ready_ = false;
+  if (native_full_bypass_frame_ || !ready || hud_transmittance_.view == VK_NULL_HANDLE ||
+      hud_transmittance_.width < width || hud_transmittance_.height < height) {
+    return VK_NULL_HANDLE;
+  }
+  TransitionForSampling(hud_transmittance_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  return hud_transmittance_.view;
+}
+
+void Fh1NativeExecutor::TrimIdle3dSurfaces() {
+  if (!initialized_ || surfaces_.empty()) return;
+  uint64_t freed_bytes = 0;
+  uint32_t freed_count = 0;
+  const uint64_t sub = command_processor_.GetCurrentSubmission();
+  for (auto it = surfaces_.begin(); it != surfaces_.end();) {
+    Surface& surface = it->second;
+    const bool keep =
+        surface.key.is_depth ||
+        (!surface.key.is_depth &&
+         (surface.key.format == uint32_t(xenos::ColorRenderTargetFormat::k_8_8_8_8) ||
+          surface.key.format == uint32_t(xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA) ||
+          surface.key.format ==
+              uint32_t(xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10)));
+    if (keep) {
+      ++it;
+      continue;
+    }
+    tiles_.ReleaseOwner(it->first);
+    for (SurfaceFront& front : surface_front_) {
+      front = SurfaceFront();
+    }
+    if (!surface.pending_clears.empty()) --pending_clear_surfaces_;
+    surface_bytes_ -= surface.bytes;
+    freed_bytes += surface.bytes;
+    ++freed_count;
+    RetiredImage retired;
+    retired.submission = sub;
+    retired.image = surface.image;
+    retired.memory = surface.memory;
+    retired.views[0] = surface.view;
+    retired.views[1] = surface.uint_view;
+    retired.views[2] =
+        surface.sampled_view != surface.view && surface.sampled_view != surface.uint_view
+            ? surface.sampled_view
+            : VK_NULL_HANDLE;
+    retired.views[3] = surface.stencil_view;
+    retired_images_.push_back(retired);
+    it = surfaces_.erase(it);
+  }
+  if (freed_count > 0) {
+    REXGPU_INFO(
+        "Native 3D bypass trimmed {} idle Xenos 3D EDRAM surfaces ({:.1f} MB) after 120 frames",
+        freed_count, double(freed_bytes) / (1024.0 * 1024.0));
+  }
+}
+
+void Fh1NativeExecutor::WriteWarmLuminance(float adapted_luminance) {
+  const uint32_t addr = luminance_readback_guest_addr_.load(std::memory_order_relaxed);
+  const uint32_t len = luminance_readback_length_.load(std::memory_order_relaxed);
+  if (!addr || len < 4 || len > 4096) return;
+  auto* dst = memory_.TranslatePhysical<uint32_t*>(addr);
+  if (!dst) return;
+  uint32_t bits = 0;
+  std::memcpy(&bits, &adapted_luminance, sizeof(bits));
+  const uint32_t be_bits = rex::byte_swap(bits);
+  const uint32_t count = len >> 2;
+  for (uint32_t i = 0; i < count; ++i) dst[i] = be_bits;
 }
 
 void Fh1NativeExecutor::LogStats(uint64_t frame) {

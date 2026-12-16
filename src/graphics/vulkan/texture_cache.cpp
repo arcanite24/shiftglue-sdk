@@ -1849,18 +1849,27 @@ VkResult VulkanTextureCache::CreateTextureImageForKey(TextureKey key, uint32_t s
       }
     }
   }
-  VkFormat view_formats[4] = {formats[0], formats[1], VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
-  uint32_t view_format_count = formats[1] != VK_FORMAT_UNDEFINED ? 2 : 1;
+  VkFormat view_formats[4] = {formats[0], VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED,
+                              VK_FORMAT_UNDEFINED};
+  uint32_t view_format_count = 1;
+  auto add_view_format = [&](VkFormat candidate) {
+    if (candidate == VK_FORMAT_UNDEFINED) return;
+    for (uint32_t i = 0; i < view_format_count; ++i) {
+      if (view_formats[i] == candidate) return;
+    }
+    if (view_format_count < 4) view_formats[view_format_count++] = candidate;
+  };
+  add_view_format(formats[1]);
   // Gamma textures may be sampled through an sRGB view of the same image.
   if (IsHostGammaSupported(key) && GetSrgbHostFormat(formats[0]) != VK_FORMAT_UNDEFINED) {
     image_create_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-    view_formats[view_format_count++] = GetSrgbHostFormat(formats[0]);
+    add_view_format(GetSrgbHostFormat(formats[0]));
   }
   if (copy_words) {
     image_create_info.flags |=
         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
     image_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-    view_formats[view_format_count++] = copy_format;
+    add_view_format(copy_format);
   }
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;

@@ -2815,6 +2815,31 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
           (normalized_color_mask >> (color_rt_index * 4)) & 0b1111,
           description_out.render_targets[color_rt_index]);
     }
+    // Phase 4: Fixed-function Transmittance-Alpha (T = 1 - opacity) HUD capture
+    // into RGBA16F cleared to (0, 0, 0, T=1.0). Solves standard over, additive
+    // glows (zero black-box occlusion), and src.a==0 opaque plaques with zero
+    // shader edits while preserving stencil-only (color_write_mask==0) clip draws.
+    if (command_processor_.IsFh1NativeHudTransmittanceDraw() &&
+        (description_out.render_pass_key.depth_and_color_used & 0b10)) {
+      PipelineRenderTarget& target = description_out.render_targets[0];
+      if (target.color_write_mask & 0x7) {
+        const bool is_opaque = target.src_color_blend_factor == PipelineBlendFactor::kOne &&
+                               target.dst_color_blend_factor == PipelineBlendFactor::kZero &&
+                               target.color_blend_op == xenos::BlendOp::kAdd;
+        const bool is_additive = target.dst_color_blend_factor == PipelineBlendFactor::kOne &&
+                                 target.color_blend_op == xenos::BlendOp::kAdd;
+        target.src_alpha_blend_factor = PipelineBlendFactor::kZero;
+        target.alpha_blend_op = xenos::BlendOp::kAdd;
+        if (is_opaque) {
+          target.dst_alpha_blend_factor = PipelineBlendFactor::kZero;
+        } else if (is_additive) {
+          target.dst_alpha_blend_factor = PipelineBlendFactor::kOne;
+        } else {
+          target.dst_alpha_blend_factor = PipelineBlendFactor::kOneMinusSrcAlpha;
+        }
+        target.color_write_mask = 0xF;
+      }
+    }
   }
 
   const auto inspection = command_processor_.inspection_view();

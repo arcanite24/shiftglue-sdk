@@ -40,8 +40,9 @@
 #include <rex/ui/window.h>
 #include <rex/ui/windowed_app_context.h>
 
-REXCVAR_DEFINE_STRING(swap_post_effect, "none", "GPU", "Swap post effect: none, fxaa, fxaa_extreme")
-    .allowed({"none", "fxaa", "fxaa_extreme"});
+REXCVAR_DEFINE_STRING(swap_post_effect, "none", "GPU",
+                      "Swap post effect: none, fxaa, fxaa_extreme, smaa")
+    .allowed({"none", "fxaa", "fxaa_extreme", "smaa"});
 REXCVAR_DEFINE_BOOL(swap_post_effect_scene_only, true, "GPU",
                     "Vulkan: apply the swap post effect to the scene only, not to the HUD drawn "
                     "over it (no effect where the frame has no scene)");
@@ -106,6 +107,9 @@ rex::graphics::CommandProcessor::SwapPostEffect ParseSwapPostEffect(
   }
   if (lowered == "fxaa_extreme" || lowered == "extreme") {
     return rex::graphics::CommandProcessor::SwapPostEffect::kFxaaExtreme;
+  }
+  if (lowered == "smaa" || lowered == "smaa_1x") {
+    return rex::graphics::CommandProcessor::SwapPostEffect::kSmaa;
   }
   return rex::graphics::CommandProcessor::SwapPostEffect::kNone;
 }
@@ -209,6 +213,9 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
   // Create command processor. This will spin up a thread to process all
   // incoming ringbuffer packets.
   command_processor_ = CreateCommandProcessor();
+  if (has_native_scene_bridge_) {
+    command_processor_->SetNativeSceneBridge(&native_scene_bridge_);
+  }
   if (!command_processor_->Initialize()) {
     REXGPU_ERROR("Unable to initialize command processor");
     return X_STATUS_UNSUCCESSFUL;
@@ -573,6 +580,40 @@ void GraphicsSystem::set_fh1_scene_size(uint32_t width, uint32_t height) {
     return;
   }
   command_processor_->set_fh1_scene_size(width, height);
+}
+
+void GraphicsSystem::SetNativeSceneBridge(const system::NativeSceneBridge* bridge) {
+  if (bridge) {
+    native_scene_bridge_ = *bridge;
+    has_native_scene_bridge_ = true;
+  } else {
+    native_scene_bridge_ = {};
+    has_native_scene_bridge_ = false;
+  }
+  if (command_processor_) {
+    command_processor_->SetNativeSceneBridge(has_native_scene_bridge_ ? &native_scene_bridge_
+                                                                      : nullptr);
+  }
+}
+
+void GraphicsSystem::SetNative3dBypassActive(bool active) {
+  if (command_processor_) command_processor_->SetNative3dBypassActive(active);
+}
+
+bool GraphicsSystem::IsNative3dBypassActive() const {
+  return command_processor_ && command_processor_->IsNative3dBypassActive();
+}
+
+void GraphicsSystem::SetNativeFullBypassActive(bool active) {
+  if (command_processor_) command_processor_->SetNativeFullBypassActive(active);
+}
+
+bool GraphicsSystem::IsNativeFullBypassActive() const {
+  return command_processor_ && command_processor_->IsNativeFullBypassActive();
+}
+
+void GraphicsSystem::WriteFh1WarmLuminance(float adapted_luminance) {
+  if (command_processor_) command_processor_->WriteFh1WarmLuminance(adapted_luminance);
 }
 
 void GraphicsSystem::InitializeShaderStorage(const std::filesystem::path& cache_root,

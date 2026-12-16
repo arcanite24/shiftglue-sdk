@@ -18,6 +18,8 @@
 #include <imgui.h>
 #include <algorithm>
 #include <mutex>
+#include <utility>
+#include <vector>
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
 #include <rex/perf/counter.h>
 #include <cinttypes>
@@ -33,6 +35,8 @@ namespace rex::ui {
 namespace {
 std::mutex build_label_mutex;
 std::string build_label;
+std::mutex extra_sections_mutex;
+std::vector<std::pair<std::string, DebugOverlaySectionDrawer>> extra_sections;
 }  // namespace
 
 void SetBuildLabel(std::string label) {
@@ -43,6 +47,23 @@ void SetBuildLabel(std::string label) {
 std::string GetBuildLabel() {
   std::lock_guard lock(build_label_mutex);
   return build_label.empty() ? std::string(REXGLUE_BUILD_STAMP) : build_label;
+}
+
+void RegisterDebugOverlaySection(std::string id, DebugOverlaySectionDrawer drawer) {
+  if (id.empty() || !drawer) return;
+  std::lock_guard lock(extra_sections_mutex);
+  for (auto& entry : extra_sections) {
+    if (entry.first == id) {
+      entry.second = std::move(drawer);
+      return;
+    }
+  }
+  extra_sections.emplace_back(std::move(id), std::move(drawer));
+}
+
+void UnregisterDebugOverlaySection(const std::string& id) {
+  std::lock_guard lock(extra_sections_mutex);
+  std::erase_if(extra_sections, [&](const auto& entry) { return entry.first == id; });
 }
 
 DebugOverlayDialog::DebugOverlayDialog(ImGuiDrawer* imgui_drawer, FrameStatsProvider stats_provider)
@@ -214,6 +235,17 @@ void DebugOverlayDialog::OnDraw(ImGuiIO& io) {
     ImGui::Text("TexCache: %" PRId64 "/%" PRId64 "  PipeCache: %" PRId64 "/%" PRId64, tex_h,
                 tex_h + tex_m, pip_h, pip_h + pip_m);
 #endif
+    std::vector<DebugOverlaySectionDrawer> drawers;
+    {
+      std::lock_guard lock(extra_sections_mutex);
+      drawers.reserve(extra_sections.size());
+      for (const auto& entry : extra_sections) {
+        if (entry.second) drawers.push_back(entry.second);
+      }
+    }
+    for (const auto& drawer : drawers) {
+      drawer();
+    }
   }
   ImGui::End();
 

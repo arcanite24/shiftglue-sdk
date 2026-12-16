@@ -42,7 +42,7 @@ REXCVAR_DEFINE_BOOL(vulkan_image_compression_report, false, "UI/Vulkan",
                     "Diagnostics: log once per kind of texture and render target whether the "
                     "driver compresses it (VK_EXT_image_compression_control, Arm AFBC)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_BOOL(vulkan_fragment_shading_rate, REX_PLATFORM_LINUX, "UI/Vulkan",
+REXCVAR_DEFINE_BOOL(vulkan_fragment_shading_rate, true, "UI/Vulkan",
                     "Enable VK_KHR_fragment_shading_rate where the device has it, so chosen "
                     "passes may be shaded once per 2x2 pixels (fh1_coarse_shading)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -812,8 +812,14 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     device->queue_family_sparse_binding_ = first_queue_family_sparse_binding;
   }
 
+  const size_t wanted_gc_queues =
+      (with_gpu_emulation &&
+       queue_families[device->queue_family_graphics_compute_].queueCount >= 2)
+          ? 2
+          : 1;
   device->queue_families_[device->queue_family_graphics_compute_].queues.resize(std::max(
-      size_t(1), device->queue_families_[device->queue_family_graphics_compute_].queues.size()));
+      wanted_gc_queues,
+      device->queue_families_[device->queue_family_graphics_compute_].queues.size()));
   if (device->queue_family_sparse_binding_ != UINT32_MAX) {
     device->queue_families_[device->queue_family_sparse_binding_].queues.resize(std::max(
         size_t(1), device->queue_families_[device->queue_family_sparse_binding_].queues.size()));
@@ -985,6 +991,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     // without a declared format.
     XE_UI_VULKAN_FEATURE(shaderStorageImageReadWithoutFormat)
     XE_UI_VULKAN_FEATURE(shaderStorageImageWriteWithoutFormat)
+    XE_UI_VULKAN_FEATURE(multiDrawIndirect)
+    XE_UI_VULKAN_FEATURE(drawIndirectFirstInstance)
+    XE_UI_VULKAN_FEATURE(textureCompressionBC)
   }
 
   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
@@ -998,6 +1007,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       XE_UI_VULKAN_FEATURE_2(features_1_2, uniformBufferStandardLayout);
       XE_UI_VULKAN_FEATURE_2(features_1_2, scalarBlockLayout);
       XE_UI_VULKAN_FEATURE_2(features_1_2, runtimeDescriptorArray);
+      XE_UI_VULKAN_FEATURE_2(features_1_2, shaderSampledImageArrayNonUniformIndexing);
+      XE_UI_VULKAN_FEATURE_2(features_1_2, drawIndirectCount);
       XE_UI_VULKAN_FEATURE_2(features_1_2, descriptorBindingSampledImageUpdateAfterBind);
       XE_UI_VULKAN_FEATURE_2(features_1_2, descriptorBindingPartiallyBound);
       XE_UI_VULKAN_FEATURE_2(features_1_2, descriptorBindingUpdateUnusedWhilePending);
@@ -1020,6 +1031,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (with_gpu_emulation) {
       XE_UI_VULKAN_FEATURE_2(features_1_3, shaderDemoteToHelperInvocation);
       XE_UI_VULKAN_FEATURE_2(features_1_3, dynamicRendering);
+      XE_UI_VULKAN_FEATURE_2(features_1_3, synchronization2);
     }
   } else {
     if (device->extensions_.ext_1_3_KHR_dynamic_rendering) {
