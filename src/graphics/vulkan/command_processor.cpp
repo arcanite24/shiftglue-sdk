@@ -1314,6 +1314,10 @@ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path
   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
 }
 
+uint64_t VulkanCommandProcessor::WaitForShaderStoragePrewarm() {
+  return pipeline_cache_ ? pipeline_cache_->WaitForBackgroundPrewarm() : 0;
+}
+
 bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
                                                                 uint32_t packet, uint32_t count) {
   if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_) {

@@ -310,6 +310,10 @@ class IGraphicsSystem {
     (void)title_id;
     (void)blocking;
   }
+  // Wait for any background shader/AOT pipeline prewarm to finish and flush the
+  // compiled driver pipeline cache to disk. Returns the number of prewarmed
+  // pipelines awaited (0 if none were active).
+  virtual uint64_t WaitForShaderStoragePrewarm() { return 0; }
 
   // One-shot convenience for callers that don't care about the split.
   X_STATUS Setup(runtime::FunctionDispatcher* function_dispatcher, KernelState* kernel_state,

@@ -1127,6 +1127,22 @@ void VulkanPipelineCache::StopBackgroundPrewarm() {
   background_prewarm_.reset();
 }
 
+uint64_t VulkanPipelineCache::WaitForBackgroundPrewarm() {
+  uint64_t completed = 0;
+  if (background_prewarm_) {
+    completed = static_cast<uint64_t>(background_prewarm_->creations.size());
+    for (const auto& thread : background_prewarm_->threads) {
+      rex::thread::Wait(thread.get(), false);
+    }
+    background_prewarm_.reset();
+  }
+  // Flush the compiled GPU driver pipeline cache to disk immediately so
+  // headless AOT precompilation persists even when the process exits without
+  // reaching normal shutdown.
+  SaveVkPipelineCache();
+  return completed;
+}
+
 void VulkanPipelineCache::ShutdownShaderStorage() {
   StopBackgroundPrewarm();
   if (storage_write_thread_) {

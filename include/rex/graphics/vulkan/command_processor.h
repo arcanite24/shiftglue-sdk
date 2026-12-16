@@ -148,6 +148,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   void InvalidateGpuMemory() override;
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
+  uint64_t WaitForShaderStoragePrewarm() override;
 
   // Fixed for the processor's lifetime; cached, since draws ask for it many
   // times and provider() is virtual.

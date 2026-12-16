@@ -649,6 +649,23 @@ void GraphicsSystem::InitializeShaderStorage(const std::filesystem::path& cache_
   }
 }
 
+uint64_t GraphicsSystem::WaitForShaderStoragePrewarm() {
+  if (!command_processor_) {
+    return 0;
+  }
+  if (command_processor_->is_paused()) {
+    return command_processor_->WaitForShaderStoragePrewarm();
+  }
+  uint64_t completed = 0;
+  rex::thread::Fence fence;
+  command_processor_->CallInThread([this, &completed, &fence]() {
+    completed = command_processor_->WaitForShaderStoragePrewarm();
+    fence.Signal();
+  });
+  fence.Wait();
+  return completed;
+}
+
 void GraphicsSystem::Pause() {
   paused_ = true;
   command_processor_->Pause();
