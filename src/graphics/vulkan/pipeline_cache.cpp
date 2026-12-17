@@ -2844,11 +2844,19 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
                                target.color_blend_op == xenos::BlendOp::kAdd;
         const bool is_additive = target.dst_color_blend_factor == PipelineBlendFactor::kOne &&
                                  target.color_blend_op == xenos::BlendOp::kAdd;
+        const bool is_multiplicative =
+            target.color_blend_op == xenos::BlendOp::kAdd &&
+            ((target.src_color_blend_factor == PipelineBlendFactor::kZero &&
+              target.dst_color_blend_factor == PipelineBlendFactor::kSrcColor) ||
+             (target.src_color_blend_factor == PipelineBlendFactor::kDstColor &&
+              target.dst_color_blend_factor == PipelineBlendFactor::kZero) ||
+             (target.src_color_blend_factor == PipelineBlendFactor::kZero &&
+              target.dst_color_blend_factor == PipelineBlendFactor::kOneMinusSrcAlpha));
         target.src_alpha_blend_factor = PipelineBlendFactor::kZero;
         target.alpha_blend_op = xenos::BlendOp::kAdd;
         if (is_opaque) {
           target.dst_alpha_blend_factor = PipelineBlendFactor::kZero;
-        } else if (is_additive) {
+        } else if (is_additive || is_multiplicative) {
           target.dst_alpha_blend_factor = PipelineBlendFactor::kOne;
         } else {
           target.dst_alpha_blend_factor = PipelineBlendFactor::kOneMinusSrcAlpha;

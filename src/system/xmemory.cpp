@@ -2029,7 +2029,13 @@ rex::memory::PageAccess BaseHeap::QueryRangeAccess(uint32_t low_address, uint32_
   {
     std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
     for (uint32_t i = low_page_number; i <= high_page_number; ++i) {
-      uint32_t page_protect = page_table_[i].current_protect;
+      const auto& page_entry = page_table_[i];
+      if (!(page_entry.state & memory::kMemoryAllocationCommit)) {
+        all_readable = false;
+        all_writable = false;
+        break;
+      }
+      uint32_t page_protect = page_entry.current_protect;
       if (!(page_protect & memory::kMemoryProtectRead)) {
         all_readable = false;
       }

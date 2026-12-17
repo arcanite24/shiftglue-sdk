@@ -596,6 +596,20 @@ void main() {
   }
   vec3 scene_rgb = texelFetch(u_scene, ivec2(p), 0).rgb;
   vec4 hud = texelFetch(u_hud, ivec2(p), 0);
+  if (pc.compare_mode == 4u) {
+    if (pc.split_x <= 4u) {
+      float diff = clamp(length(abs(scene_rgb - hud.rgb)) * 3.0, 0.0, 1.0);
+      vec3 bg = mix(vec3(0.04, 0.05, 0.07), max(hud.rgb, scene_rgb), 0.35);
+      imageStore(u_out, ivec2(p), vec4(mix(bg, vec3(1.0, 0.12, 0.55), diff), 1.0));
+      return;
+    }
+    if (p.x == pc.split_x || p.x == pc.split_x + 1u) {
+      imageStore(u_out, ivec2(p), vec4(0.95, 0.95, 0.95, 1.0));
+      return;
+    }
+    imageStore(u_out, ivec2(p), vec4(p.x < pc.split_x ? hud.rgb : scene_rgb, 1.0));
+    return;
+  }
   if (pc.compare_mode != 0u) {
     if (p.x == pc.split_x || p.x == pc.split_x + 1u) {
       imageStore(u_out, ivec2(p), vec4(0.95, 0.95, 0.95, 1.0));
@@ -2789,6 +2803,9 @@ void VulkanCommandProcessor::NotifyNativeSceneDeviceReady() {
   }
   if (p.pipelineFragmentShadingRate) feat |= 1u << 5;
   info.enabled_feature_bits = feat;
+  // Pre-compile native HUD composite compute pipeline during device setup so Frame 1 never
+  // stalls the Command Processor thread in glslang/CreateComputePipeline.
+  (void)EnsureNativeHudComposite(0u, 0u);
   bridge.on_device_ready(bridge.user, info);
 }
 
@@ -2866,6 +2883,7 @@ bool VulkanCommandProcessor::EnsureNativeHudComposite(uint32_t width, uint32_t h
       return false;
     }
   }
+  if (width == 0u || height == 0u) return true;
   if (native_composited_image_ != VK_NULL_HANDLE &&
       (native_composited_width_ != width || native_composited_height_ != height)) {
     AwaitAllQueueOperationsCompletion();
@@ -4643,19 +4661,44 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
     if (active_bridge.on_prepare_swap(active_bridge.user, req, native_res) && native_res.active &&
         native_res.record_callback && native_res.color_view != 0) {
       SubmitBarriers(true);
+      bool bracket_native_gpu = false;
+      uint32_t native_query_base = 0u;
+      if (frame_timing_query_pool_ != VK_NULL_HANDLE) {
+        FrameTimingSlot& ts_slot = frame_timing_slots_[frame_current_ % kMaxFramesInFlight];
+        if (ts_slot.started && !ts_slot.submission) {
+          native_query_base =
+              uint32_t(frame_current_ % kMaxFramesInFlight) * kFrameTimingQueriesPerFrame;
+          deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                                       frame_timing_query_pool_,
+                                                       native_query_base + 2u);
+          ts_slot.native_scene_timed = true;
+          bracket_native_gpu = true;
+        }
+      }
       deferred_command_buffer_.CmdExternalCallback(
           reinterpret_cast<void (*)(VkCommandBuffer, void*)>(native_res.record_callback),
           native_res.record_user);
+      if (bracket_native_gpu) {
+        deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                                     frame_timing_query_pool_,
+                                                     native_query_base + 3u);
+        deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                                     frame_timing_query_pool_,
+                                                     native_query_base + 4u);
+        frame_timing_slots_[frame_current_ % kMaxFramesInFlight].present_timed = true;
+      }
       if (native_res.adapted_luminance > 0.0f && fh1_native_executor_) {
         fh1_native_executor_->WriteWarmLuminance(native_res.adapted_luminance);
       }
       const uint32_t swap_idx = uint32_t(frame_current_ % kMaxFramesInFlight);
       const VkImageView native_scene_view = reinterpret_cast<VkImageView>(native_res.color_view);
-      native_compare_hudless_wanted_ = (native_res.compare_mode >= 2u);
+      native_compare_hudless_wanted_ = (native_res.compare_mode == 2u || native_res.compare_mode == 3u);
       const VkImageView compare_xenos_view =
-          (native_res.compare_mode >= 2u && hud_snapshot_view != VK_NULL_HANDLE)
-              ? hud_snapshot_view
-              : swap_texture_view;
+          (native_res.compare_mode == 4u)
+              ? hud_trans_view
+              : ((native_res.compare_mode >= 2u && hud_snapshot_view != VK_NULL_HANDLE)
+                     ? hud_snapshot_view
+                     : swap_texture_view);
       if (native_res.compare_mode == 3u && compare_xenos_view != VK_NULL_HANDLE &&
           EnsureNativeHudComposite(guest_output_width * 2u, guest_output_height)) {
         const uint32_t sbs_w = guest_output_width * 2u;
@@ -4666,9 +4709,12 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
         display_width = display_width * 2u;
       } else if (native_res.compare_mode != 0u && compare_xenos_view != VK_NULL_HANDLE &&
                  EnsureNativeHudComposite(guest_output_width, guest_output_height)) {
-        const uint32_t split_px = std::clamp(
-            uint32_t(float(guest_output_width) * native_res.compare_split), 2u,
-            guest_output_width > 4u ? guest_output_width - 2u : 2u);
+        const uint32_t split_px =
+            (native_res.compare_mode == 4u && native_res.compare_split <= 0.06f)
+                ? 0u
+                : std::clamp(
+                      uint32_t(float(guest_output_width) * native_res.compare_split), 2u,
+                      guest_output_width > 4u ? guest_output_width - 2u : 2u);
         DispatchNativeHudComposite(native_scene_view, compare_xenos_view, guest_output_width,
                                    guest_output_height, swap_idx, native_res.compare_mode,
                                    split_px);
@@ -5630,6 +5676,16 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
                                  ui::vulkan::VulkanPresenter::kGuestOutputInternalLayout);
         }
 
+        // Close Present/Composite GPU timing bracket before submission.
+        if (frame_timing_query_pool_ != VK_NULL_HANDLE) {
+          FrameTimingSlot& pslot = frame_timing_slots_[frame_current_ % kMaxFramesInFlight];
+          if (pslot.started && pslot.present_timed && !pslot.submission) {
+            const uint32_t pbase =
+                uint32_t(frame_current_ % kMaxFramesInFlight) * kFrameTimingQueriesPerFrame;
+            deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                                         frame_timing_query_pool_, pbase + 5u);
+          }
+        }
         // Need to submit all the commands before giving the image back to the
         // presenter so it can submit its own commands for displaying it to the
         // queue, and also need to submit the release barrier.
@@ -9214,6 +9270,20 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     primitive_processor_->BeginSubmission();
 
     texture_cache_->BeginSubmission(GetCurrentSubmission());
+    if (!is_opening_frame && frame_open_ && frame_timing_query_pool_ != VK_NULL_HANDLE) {
+      FrameTimingSlot& slot = frame_timing_slots_[frame_current_ % kMaxFramesInFlight];
+      if (slot.started && !slot.submission && !slot.sub_open &&
+          slot.submission_count < kMaxTimedSubmissionsPerFrame) {
+        const uint32_t query_base =
+            uint32_t(frame_current_ % kMaxFramesInFlight) * kFrameTimingQueriesPerFrame;
+        const uint32_t q_start =
+            (slot.submission_count == 0u) ? 0u : (6u + (slot.submission_count - 1u) * 2u);
+        deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                                     frame_timing_query_pool_,
+                                                     query_base + q_start);
+        slot.sub_open = true;
+      }
+    }
   }
 
   if (is_opening_frame) {
@@ -9371,8 +9441,31 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       active_occlusion_query_ = {};
     }
 
-    if (is_closing_frame) {
-      EndFrameGpuTiming();
+    if (frame_open_ && frame_timing_query_pool_ != VK_NULL_HANDLE) {
+      FrameTimingSlot& slot = frame_timing_slots_[frame_current_ % kMaxFramesInFlight];
+      if (slot.started && !slot.submission) {
+        const uint32_t query_base =
+            uint32_t(frame_current_ % kMaxFramesInFlight) * kFrameTimingQueriesPerFrame;
+        if (slot.sub_open && slot.submission_count < kMaxTimedSubmissionsPerFrame) {
+          const uint32_t q_end =
+              (slot.submission_count == 0u) ? 1u : (6u + (slot.submission_count - 1u) * 2u + 1u);
+          deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                                       frame_timing_query_pool_,
+                                                       query_base + q_end);
+          slot.sub_open = false;
+          ++slot.submission_count;
+        } else if (is_closing_frame && slot.submission_count > 0u) {
+          // Exceeded per-frame submission timing cap: extend the final slot's end timestamp.
+          const uint32_t last_idx = slot.submission_count - 1u;
+          const uint32_t q_end = (last_idx == 0u) ? 1u : (6u + (last_idx - 1u) * 2u + 1u);
+          deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                                       frame_timing_query_pool_,
+                                                       query_base + q_end);
+        }
+        if (is_closing_frame) {
+          slot.submission = GetCurrentSubmission();
+        }
+      }
     }
 
     pipeline_cache_->EndSubmission();
@@ -9956,6 +10049,8 @@ void VulkanCommandProcessor::BeginFrameGpuTiming() {
   deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                                frame_timing_query_pool_, query_base);
   slot.started = true;
+  slot.sub_open = true;
+  slot.submission_count = 0;
 }
 
 void VulkanCommandProcessor::EndFrameGpuTiming() {
@@ -9970,6 +10065,8 @@ void VulkanCommandProcessor::EndFrameGpuTiming() {
       uint32_t(frame_current_ % kMaxFramesInFlight) * kFrameTimingQueriesPerFrame;
   deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                                frame_timing_query_pool_, query_base + 1);
+  slot.sub_open = false;
+  if (slot.submission_count == 0u) slot.submission_count = 1u;
   slot.submission = GetCurrentSubmission();
 }
 
@@ -9984,14 +10081,38 @@ void VulkanCommandProcessor::ReadFrameGpuTiming() {
     if (!slot.submission || slot.submission > submission_completed_) {
       continue;
     }
-    uint64_t ticks[kFrameTimingQueriesPerFrame];
+    uint64_t ticks[kFrameTimingQueriesPerFrame]{};
+    uint32_t query_count = slot.present_timed ? 6u : (slot.native_scene_timed ? 4u : 2u);
+    if (slot.submission_count > 1u) {
+      query_count = std::max(query_count, 6u + (slot.submission_count - 1u) * 2u);
+    }
     if (vulkan_device->functions().vkGetQueryPoolResults(
             vulkan_device->device(), frame_timing_query_pool_,
-            slot_index * kFrameTimingQueriesPerFrame, kFrameTimingQueriesPerFrame, sizeof(ticks),
-            ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
-        ticks[1] >= ticks[0]) {
-      PROFILE_GUEST_FRAME_GPU_TIME_NS(int64_t(double(ticks[1] - ticks[0]) * tick_ns));
-      PROFILE_GUEST_FRAME_GPU_TIMING_SAMPLE();
+            slot_index * kFrameTimingQueriesPerFrame, query_count, sizeof(ticks),
+            ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+      uint64_t active_ticks = 0u;
+      bool valid_frame = false;
+      const uint32_t sub_cnt = std::min(slot.submission_count, kMaxTimedSubmissionsPerFrame);
+      for (uint32_t s = 0u; s < sub_cnt; ++s) {
+        const uint32_t qs = (s == 0u) ? 0u : (6u + (s - 1u) * 2u);
+        const uint32_t qe = qs + 1u;
+        if (qe < query_count && ticks[qe] >= ticks[qs]) {
+          active_ticks += (ticks[qe] - ticks[qs]);
+          valid_frame = true;
+        }
+      }
+      if (valid_frame) {
+        PROFILE_GUEST_FRAME_GPU_TIME_NS(int64_t(double(active_ticks) * tick_ns));
+        PROFILE_GUEST_FRAME_GPU_TIMING_SAMPLE();
+        if (slot.native_scene_timed && ticks[3] >= ticks[2]) {
+          PROFILE_NATIVE_SCENE_GPU_TIME_NS(int64_t(double(ticks[3] - ticks[2]) * tick_ns));
+        }
+        if (slot.present_timed && ticks[5] >= ticks[4]) {
+          PROFILE_NATIVE_PRESENT_GPU_TIME_NS(int64_t(double(ticks[5] - ticks[4]) * tick_ns));
+        }
+      } else {
+        PROFILE_NATIVE_GPU_TIMING_DROP();
+      }
     } else {
       PROFILE_NATIVE_GPU_TIMING_DROP();
     }

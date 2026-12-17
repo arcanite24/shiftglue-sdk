@@ -1395,12 +1395,17 @@ class VulkanCommandProcessor : public CommandProcessor {
   uint32_t occlusion_query_cursor_ = 0;
   bool occlusion_query_resources_available_ = false;
 
-  static constexpr uint32_t kFrameTimingQueriesPerFrame = 2;
+  static constexpr uint32_t kMaxTimedSubmissionsPerFrame = 8;
+  // Query layout per frame: [0,1]=sub0, [2,3]=native_scene, [4,5]=present, [6..19]=sub1..7.
+  static constexpr uint32_t kFrameTimingQueriesPerFrame = 6 + (kMaxTimedSubmissionsPerFrame - 1) * 2;
   VkQueryPool frame_timing_query_pool_ = VK_NULL_HANDLE;
   struct FrameTimingSlot {
     bool started = false;
-    // The submission whose completion makes both timestamps readable; zero
-    // while the frame is still open.
+    bool sub_open = false;
+    bool native_scene_timed = false;
+    bool present_timed = false;
+    uint32_t submission_count = 0;
+    // The submission whose completion makes timestamps readable; zero while open.
     uint64_t submission = 0;
   };
   FrameTimingSlot frame_timing_slots_[kMaxFramesInFlight] = {};

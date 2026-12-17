@@ -294,6 +294,10 @@ enum class CounterId : uint16_t {
   // The title's LZX archive decompression (Pinyon Shift's native decoder).
   kTitleLzxCalls,
   kTitleLzxNs,
+  // External native renderer callback GPU time (bracketed around CmdExternalCallback).
+  kNativeSceneGpuTimeNs,
+  // Present / HUD composite / swap gamma GPU time (bracketed around RefreshGuestOutput).
+  kNativePresentGpuTimeNs,
 
   kCount  // sentinel -- must be last
 };
@@ -305,6 +309,14 @@ const char* CounterName(CounterId id);
 // on (a slot whose prefix the name starts with). `tid` is the kernel thread
 // id; ignored where per-thread CPU clocks are not readable by id.
 void NoteNamedThread(int64_t tid, std::string_view name);
+
+struct NamedThreadCpuSample {
+  char name[48];
+  int64_t tid;
+  int64_t frame_cpu_ns;
+};
+void SetAllThreadCpuTracking(bool enabled);
+size_t GetNamedThreadCpuSnapshot(NamedThreadCpuSample* out, size_t max_count);
 
 // Set a counter to an absolute value
 void SetCounter(CounterId id, int64_t value);
@@ -449,6 +461,8 @@ class ScopedCounterNs {
 #define PROFILE_VERTICES(n) PERF_counter_add(kVerticesProcessed, n)
 #define PROFILE_CMD_BUFFER_STALL() PERF_counter_inc(kCommandBufferStalls)
 #define PROFILE_GUEST_FRAME_GPU_TIME_NS(n) PERF_counter_add(kGuestFrameGpuTimeNs, n)
+#define PROFILE_NATIVE_SCENE_GPU_TIME_NS(n) PERF_counter_add(kNativeSceneGpuTimeNs, n)
+#define PROFILE_NATIVE_PRESENT_GPU_TIME_NS(n) PERF_counter_add(kNativePresentGpuTimeNs, n)
 #define PROFILE_NATIVE_COMPOSITION_GPU_TIME_NS(n) \
   PERF_counter_add(kNativeCompositionGpuTimeNs, n)
 #define PROFILE_NATIVE_SELECTION_GPU_TIME_NS(n) \
@@ -512,6 +526,8 @@ class ScopedCounterNs {
 #define PROFILE_VERTICES(n)
 #define PROFILE_CMD_BUFFER_STALL()
 #define PROFILE_GUEST_FRAME_GPU_TIME_NS(n)
+#define PROFILE_NATIVE_SCENE_GPU_TIME_NS(n)
+#define PROFILE_NATIVE_PRESENT_GPU_TIME_NS(n)
 #define PROFILE_NATIVE_COMPOSITION_GPU_TIME_NS(n)
 #define PROFILE_NATIVE_SELECTION_GPU_TIME_NS(n)
 #define PROFILE_GUEST_FRAME_GPU_TIMING_SAMPLE()

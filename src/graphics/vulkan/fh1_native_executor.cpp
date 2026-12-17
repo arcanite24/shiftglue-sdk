@@ -2503,6 +2503,10 @@ void Fh1NativeExecutor::PrepareTargetsImpl(const Fh1DrawInfo& draw) {
         ClaimDepthOverwriteTiles(key, length, stencil_overwritten, depth_stencil_written)) {
       continue;
     }
+    if (native_hud_transmittance_draw_ && !key.is_depth) {
+      // Main HUD draws target hud_transmittance_image_, never EDRAM color RT0.
+      continue;
+    }
     ClaimTiles(key.base_tiles, length, key.Pack());
     if (!key.is_depth || depth_stencil_written) MarkTileStencil(key.base_tiles, length, true);
   }
@@ -3603,6 +3607,22 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
     return false;
   }
   bool succeeded = true;
+  if (native_3d_bypass_frame_ && plan.copy) {
+    // Stage 3 Native 3D bypass only needs RGBA8 UI4 custom RTT copies (minimap/badges)
+    // and HUD depth/stencil clears; skip 3D depth resolves and 2_10_10_10 backbuffer
+    // ResolveToMemory copies (main HUD is already captured into hud_transmittance_image_).
+    const bool is_main_hud_rt =
+        plan.color_info.color_format ==
+        xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10;
+    if (plan.copying_depth || is_main_hud_rt) {
+      plan.copy = false;
+      Count("native_3d_bypass_skip_resolve");
+      const auto copy_ctrl = regs.Get<reg::RB_COPY_CONTROL>();
+      if (!copy_ctrl.color_clear_enable && !copy_ctrl.depth_clear_enable) {
+        return true;
+      }
+    }
+  }
   if (inspection_ && plan.copy) InspectResolve(plan, untile_band);
   const int32_t x0 = plan.x0, y0 = plan.y0, x1 = plan.x1, y1 = plan.y1;
   const Rect rect = {x0, y0, x1, y1};
@@ -4232,6 +4252,8 @@ void Fh1NativeExecutor::TrimIdle3dSurfaces() {
 }
 
 void Fh1NativeExecutor::WriteWarmLuminance(float adapted_luminance) {
+  if (!std::isfinite(adapted_luminance)) return;
+  adapted_luminance = std::clamp(adapted_luminance, 0.01f, 8.0f);
   const uint32_t addr = luminance_readback_guest_addr_.load(std::memory_order_relaxed);
   const uint32_t len = luminance_readback_length_.load(std::memory_order_relaxed);
   if (!addr || len < 4 || len > 4096) return;
