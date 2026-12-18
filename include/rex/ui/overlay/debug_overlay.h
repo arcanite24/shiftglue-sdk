@@ -24,6 +24,13 @@ namespace rex::ui {
 void SetBuildLabel(std::string label);
 std::string GetBuildLabel();
 
+// Optional extra sections rendered inside the F3 debug overlay (e.g., an
+// embedded Shift Engine native renderer telemetry panel). Thread-safe to
+// register/unregister from any host or bridge module.
+using DebugOverlaySectionDrawer = std::function<void()>;
+void RegisterDebugOverlaySection(std::string id, DebugOverlaySectionDrawer drawer);
+void UnregisterDebugOverlaySection(const std::string& id);
+
 struct FrameStats {
   double frame_time_ms = 0;
   double fps = 0;

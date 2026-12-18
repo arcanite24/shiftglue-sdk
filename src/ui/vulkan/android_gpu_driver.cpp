@@ -53,6 +53,11 @@ REXCVAR_DEFINE_BOOL(android_gpu_driver_no_preamble, true, "UI/Vulkan",
                     "(IR3_SHADER_DEBUG=nopreamble), unless android_gpu_driver_env or the "
                     "environment sets IR3_SHADER_DEBUG")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(android_gpu_driver_sysmem, true, "UI/Vulkan",
+                    "Have a custom Mesa Turnip driver render multi-pass graphs straight to "
+                    "system memory (TU_DEBUG=sysmem), unless TU_DEBUG is already set in "
+                    "android_gpu_driver_env or the environment")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(android_gpu_turbo, false, "UI/Vulkan",
                     "Run the Adreno GPU at its highest clocks while the game is shown (thermal "
                     "limits still apply); restored in the background and at exit")
@@ -359,11 +364,27 @@ void* OpenAndroidCustomVulkanDriver(const std::filesystem::path& drivers_root) {
     return nullptr;
   }
   // Settings the driver reads from the environment when it loads.
-  if (REXCVAR_GET(android_gpu_driver_no_preamble) && !getenv("IR3_SHADER_DEBUG")) {
+  const std::string driver_env = REXCVAR_GET(android_gpu_driver_env);
+  if (REXCVAR_GET(android_gpu_driver_no_preamble) && !getenv("IR3_SHADER_DEBUG") &&
+      driver_env.find("IR3_SHADER_DEBUG=") == std::string::npos) {
     setenv("IR3_SHADER_DEBUG", "nopreamble", 0);
     REXLOG_INFO("Custom GPU driver {}: IR3_SHADER_DEBUG=nopreamble", name);
   }
-  std::stringstream pairs(REXCVAR_GET(android_gpu_driver_env));
+  const bool is_turnip = name.find("turnip") != std::string::npos ||
+                         library.find("freedreno") != std::string::npos;
+  if (is_turnip && REXCVAR_GET(android_gpu_driver_sysmem) && !getenv("TU_DEBUG") &&
+      driver_env.find("TU_DEBUG=") == std::string::npos) {
+    setenv("TU_DEBUG", "sysmem", 0);
+    REXLOG_INFO("Custom GPU driver {}: TU_DEBUG=sysmem", name);
+  }
+  if (is_turnip) {
+    const std::filesystem::path mesa_cache = std::filesystem::path(internal) / "mesa_shader_cache";
+    std::filesystem::create_directories(mesa_cache, error);
+    setenv("MESA_SHADER_CACHE_DIR", mesa_cache.c_str(), 0);
+    setenv("MESA_DISK_CACHE_SINGLE_FILE", "1", 0);
+    setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
+  }
+  std::stringstream pairs(driver_env);
   for (std::string pair; std::getline(pairs, pair, ';');) {
     const size_t equals = pair.find('=');
     if (equals != std::string::npos && equals > 0) {

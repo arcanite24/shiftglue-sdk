@@ -420,10 +420,21 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
   // We identify this by setting wait_list_flink to a magic value. When set,
   // wait_list_blink will hold a handle to our object.
 
+  auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
+
+  // Fast path (R2.6): StashHandle publishes wait_list_blink before wait_list_flink
+  // with a release fence, so already-initialized kernel objects can be looked up
+  // through ObjectTable's shared reader lock without touching global_critical_region_.
+  if (header->wait_list_flink == kXObjSignature) {
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint32_t handle = header->wait_list_blink;
+    if (auto object = kernel_state->object_table()->LookupObject<XObject>(handle)) {
+      return object;
+    }
+  }
+
   auto global_lock =
       rex::thread::global_critical_region::AcquireDirect(rex::thread::LockSource::kNativeObject);
-
-  auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
 
   if (as_type == -1) {
     as_type = header->type;
@@ -484,11 +495,14 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
         return NULL;
     }
 
-    // Stash pointer in struct.
+    // Stash pointer in struct. Publish guest_object_ptr_ before StashHandle's
+    // release fence so lock-free readers always observe the initialized object.
     // FIXME: This assumes the object contains a dispatch header (some don't!)
+    if (trace) {
+      object->guest_object_ptr_ = uint32_t(reinterpret_cast<uint8_t*>(native_ptr) -
+                                           kernel_state->memory()->virtual_membase());
+    }
     StashHandle(header, object->handle());
-    if (trace) object->guest_object_ptr_ = uint32_t(reinterpret_cast<uint8_t*>(native_ptr) -
-        kernel_state->memory()->virtual_membase());
 
     return object_ref<XObject>(object);
   }

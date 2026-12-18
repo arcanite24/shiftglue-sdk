@@ -76,6 +76,11 @@ REXCVAR_DEFINE_INT32(android_present_divisor, 0, "UI/Presenter",
                      "output at the render scale; 1 is the display's size")
     .range(0, 8)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_UINT32(vulkan_android_swapchain_images, 4, "UI/Presenter",
+                      "Android: minimum FIFO swapchain images requested (clamped to the "
+                      "surface's min/max) to avoid SurfaceFlinger acquire stalls at 60-120 Hz")
+    .range(2, 8)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 #endif
 REXCVAR_DEFINE_BOOL(present_upscaler_profile, false, "UI/Presenter",
                     "Time the temporal upscaler on the GPU and log the mean of every 300 "
@@ -682,6 +687,9 @@ VulkanUpscaler* VulkanPresenter::GetTemporalUpscaler(const GuestOutputPaintConfi
       break;
     case GuestOutputPaintConfig::Effect::kDlss:
       id = "dlss";
+      break;
+    case GuestOutputPaintConfig::Effect::kTaa:
+      id = "taa";
       break;
     default:
       return nullptr;
@@ -3329,9 +3337,13 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
       REXCVAR_GET(present_frame_generation) != "off" &&
       (surface_capabilities.supportedUsageFlags & frame_generation_usage) ==
           frame_generation_usage;
+  uint32_t requested_images =
+      kSubmissionCount + (frame_generation ? frame_generation_multiplier : 0u);
+#if REX_PLATFORM_ANDROID
+  requested_images = std::max(requested_images, REXCVAR_GET(vulkan_android_swapchain_images));
+#endif
   swapchain_create_info.minImageCount =
-      std::max(kSubmissionCount + (frame_generation ? frame_generation_multiplier : 0u),
-               surface_capabilities.minImageCount);
+      std::max(requested_images, surface_capabilities.minImageCount);
   if (surface_capabilities.maxImageCount) {
     swapchain_create_info.minImageCount =
         std::min(swapchain_create_info.minImageCount, surface_capabilities.maxImageCount);

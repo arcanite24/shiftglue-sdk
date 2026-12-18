@@ -147,6 +147,21 @@ class Fh1NativeExecutor {
   // After OnSwap: the swapped frame's snapshot, made readable from compute
   // shaders, if it covers width x height; null otherwise.
   VkImageView TakeHudSnapshot(uint32_t width, uint32_t height);
+  // Phase 4: Native 3D bypass + fixed-function Transmittance-Alpha HUD capture
+  // into an RGBA16F surface cleared to (0, 0, 0, T=1.0).
+  void SetNative3dBypassActive(bool active) {
+    native_3d_bypass_requested_.store(active, std::memory_order_release);
+  }
+  bool IsNative3dBypassActive() const { return native_3d_bypass_frame_; }
+  void SetNativeFullBypassActive(bool active) {
+    native_full_bypass_requested_.store(active, std::memory_order_release);
+  }
+  bool IsNativeFullBypassActive() const { return native_full_bypass_frame_; }
+  bool IsNativeHudTransmittanceDraw() const { return native_hud_transmittance_draw_; }
+  bool ShouldSkipDrawForNative3dBypass(bool memexport, bool rasterization_done,
+                                       bool occlusion_query_active) const;
+  VkImageView TakeHudTransmittance(uint32_t width, uint32_t height);
+  void WriteWarmLuminance(float adapted_luminance);
 
   // UP-1.3: the camera and depth a temporal upscaler needs (fh1_camera.cpp).
   // While enabled, every scene draw's world-view-projection (vertex float
@@ -298,6 +313,8 @@ class Fh1NativeExecutor {
     VkAccessFlags access = 0;
     SurfaceKey key;
     bool stencil_nonzero = false;
+    bool stencil_uniform = true;
+    uint8_t stencil_uniform_value = 0;
     uint32_t samples = 1;
     uint32_t width = 0;
     // The EDRAM addressing period's height; the image may be taller
@@ -371,6 +388,8 @@ class Fh1NativeExecutor {
     uint32_t source;
     Rect rect;
     bool stencil;
+    bool uniform_stencil = false;
+    uint8_t uniform_stencil_value = 0;
   };
   struct PendingReadback {
     uint32_t address;
@@ -934,6 +953,24 @@ class Fh1NativeExecutor {
   uint64_t resolves_ = 0;
   // Tile passes per source -> destination surface pair while profiling.
   std::map<std::string, uint64_t> transfer_volume_;
+
+  // Phase 4: Native 3D bypass + HUD Transmittance-Alpha capture + warm luminance.
+  bool EnsureHudTransmittance(uint32_t width, uint32_t height);
+  void DestroyHudTransmittance();
+  void TrimIdle3dSurfaces();
+  std::atomic<bool> native_3d_bypass_requested_{false};
+  bool native_3d_bypass_frame_ = false;
+  std::atomic<bool> native_full_bypass_requested_{false};
+  bool native_full_bypass_frame_ = false;
+  bool native_3d_skip_draw_ = false;
+  bool native_hud_transmittance_draw_ = false;
+  bool hud_transmittance_cleared_ = false;
+  bool hud_transmittance_has_draws_ = false;
+  bool hud_transmittance_ready_ = false;
+  uint32_t native_bypass_idle_frames_ = 0;
+  Surface hud_transmittance_;
+  std::atomic<uint32_t> luminance_readback_guest_addr_{0};
+  std::atomic<uint32_t> luminance_readback_length_{0};
 };
 
 }  // namespace rex::graphics::vulkan

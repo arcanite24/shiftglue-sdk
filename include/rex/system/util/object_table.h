@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -85,7 +86,9 @@ class ObjectTable {
     XObject* object = nullptr;
   };
 
-  ObjectTableEntry* LookupTable(X_HANDLE handle);
+  ObjectTableEntry* LookupTableLocked(X_HANDLE handle);
+  void RemoveHandleLocked(X_HANDLE handle, ObjectTableEntry* entry, XObject*& out_to_release,
+                          std::string& out_name_to_remove);
   XObject* LookupObject(X_HANDLE handle, bool already_locked);
   void GetObjectsByType(XObject::Type type, std::vector<object_ref<XObject>>* results);
 
@@ -96,7 +99,10 @@ class ObjectTable {
   X_STATUS FindFreeSlot(uint32_t* out_slot);
   bool Resize(uint32_t new_capacity);
 
-  rex::thread::global_critical_region global_critical_region_;
+  // Leaf reader-writer lock protecting table_, table_capacity_, last_free_entry_,
+  // session_slots_, and per-object handle lists. Never acquire name_mutex_,
+  // global_critical_region_, or invoke XObject::Release() while holding this lock.
+  std::shared_mutex table_mutex_;
   std::mutex name_mutex_;
   uint32_t table_capacity_ = 0;
   ObjectTableEntry* table_ = nullptr;

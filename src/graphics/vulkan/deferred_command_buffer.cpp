@@ -413,6 +413,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
                                  rex::align(sizeof(ArgsVkSetViewport), alignof(VkViewport))));
       } break;
 
+      case Command::kExternalCallback: {
+        auto& args = *reinterpret_cast<const ArgsExternalCallback*>(stream);
+        if (args.callback) args.callback(command_buffer, args.user);
+      } break;
+
       default:
         assert_unhandled_case(header.command);
         break;

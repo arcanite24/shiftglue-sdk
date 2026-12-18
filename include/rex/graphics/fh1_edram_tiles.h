@@ -32,6 +32,18 @@ class Fh1EdramTiles {
     last_claims_.clear();
   }
 
+  void ReleaseOwner(uint32_t key) {
+    bool changed = false;
+    for (uint32_t& owner : owners_) {
+      if (owner == key) {
+        owner = kNoOwner;
+        changed = true;
+      }
+    }
+    if (changed) ++generation_;
+    last_claims_.erase(key);
+  }
+
   uint32_t Owner(uint32_t tile) const { return owners_[tile & kTileMask]; }
   bool StencilNonzero(uint32_t tile) const { return stencil_nonzero_[tile & kTileMask] != 0; }
   // Bumped whenever ownership or stencil state changes.

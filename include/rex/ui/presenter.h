@@ -231,6 +231,8 @@ class Presenter {
       kFsr3,
       // NVIDIA DLSS Super Resolution through NGX (FSR 1 without it).
       kDlss,
+      // Lightweight built-in Karis-weighted TAA / TAA-U (available on every Vulkan GPU).
+      kTaa,
 #endif
       // Snapdragon Game Super Resolution 1 (one spatial pass) where the
       // presenter has it (SupportsGsr), bilinear elsewhere.
@@ -240,7 +242,8 @@ class Presenter {
 #if defined(REX_HAS_FIDELITYFX_SDK)
     // The effects fed to a temporal upscaler provider.
     static constexpr bool IsTemporalEffect(Effect effect) {
-      return effect == Effect::kFsr2 || effect == Effect::kFsr3 || effect == Effect::kDlss;
+      return effect == Effect::kFsr2 || effect == Effect::kFsr3 || effect == Effect::kDlss ||
+             effect == Effect::kTaa;
     }
 #endif
 

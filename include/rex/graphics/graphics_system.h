@@ -89,6 +89,12 @@ class GraphicsSystem : public system::IGraphicsSystem {
   uint32_t draw_resolution_scale() const override;
   bool fh1_shadow_mask(uint32_t* base, uint32_t* length, uint32_t* resolves) const override;
   void set_fh1_scene_size(uint32_t width, uint32_t height) override;
+  void SetNativeSceneBridge(const system::NativeSceneBridge* bridge) override;
+  void SetNative3dBypassActive(bool active) override;
+  bool IsNative3dBypassActive() const override;
+  void SetNativeFullBypassActive(bool active) override;
+  bool IsNativeFullBypassActive() const override;
+  void WriteFh1WarmLuminance(float adapted_luminance) override;
   const system::NativeGuestOutputRendererRegistration&
   native_guest_output_renderer() const {
     return native_guest_output_renderer_;
@@ -105,6 +111,7 @@ class GraphicsSystem : public system::IGraphicsSystem {
 
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
+  uint64_t WaitForShaderStoragePrewarm() override;
 
   bool is_paused() const { return paused_; }
   void Pause() override;
@@ -157,6 +164,8 @@ class GraphicsSystem : public system::IGraphicsSystem {
   std::atomic<system::GraphicsShaderTranslationObserver>
       shader_translation_observer_{nullptr};
   system::NativeGuestOutputRendererRegistration native_guest_output_renderer_;
+  system::NativeSceneBridge native_scene_bridge_{};
+  bool has_native_scene_bridge_ = false;
 
   std::atomic_flag host_gpu_loss_reported_;
 };

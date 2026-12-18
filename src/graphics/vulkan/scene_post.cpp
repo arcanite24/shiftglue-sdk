@@ -23,8 +23,8 @@ namespace rex::graphics::vulkan {
 
 namespace {
 
-// flags: 1 FXAA, 2 extreme quality, 4 LUT, 8 FXAA over the HUD too, 16
-// ambient occlusion, 32 the occlusion term alone (a debug view).
+// flags: 1 FXAA, 2 extreme quality, 4 LUT, 8 AA over the HUD too, 16
+// ambient occlusion, 32 the occlusion term alone (a debug view), 64 SMAA 1x.
 const char* const kScenePostSource = R"(#version 450
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
@@ -52,6 +52,12 @@ layout(set = 0, binding = 5) uniform texture2D ao;
 layout(set = 0, binding = 6) uniform texture2D depth;
 
 const vec3 kLumaWeights = vec3(0.299, 0.587, 0.114);
+
+// Branchless NaN/Inf sanitizer (guards against FP16/driver FMin(NaN, hi) starbursts).
+vec3 SanitizeColor(vec3 c) {
+  bvec3 finite = lessThan(abs(c), vec3(65504.0));
+  return mix(vec3(0.0), clamp(c, vec3(0.0), vec3(65504.0)), finite);
+}
 
 // The frame and the snapshot may not share a channel order: compare the
 // sorted channels, as the HDR HUD mask does.
@@ -109,6 +115,118 @@ vec3 Fxaa(vec2 uv, vec4 rgbm, bool extreme) {
   return (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
 }
 
+float SmaaColorDelta(vec3 a, vec3 b) {
+  vec3 d = abs(a - b);
+  return max(d.r, max(d.g, d.b));
+}
+
+// Analytical SMAA-style trapezoidal coverage for an edge segment of lengths
+// (d1, d2) with crossing-edge indicators (c1, c2) on the active edge side.
+float SmaaEdgeWeight(float d1, float d2, float c1, float c2) {
+  float span = max(d1 + d2, 1.0);
+  if (d1 <= d2) {
+    if (c1 < 0.5) return 0.0;
+    float mid = (c2 >= 0.5) ? (0.5 * span) : span;
+    return clamp(0.5 * (1.0 - (d1 + 0.5) / max(mid, 1.0)), 0.0, 0.5);
+  }
+  if (c2 < 0.5) return 0.0;
+  float mid = (c1 >= 0.5) ? (0.5 * span) : span;
+  return clamp(0.5 * (1.0 - (d2 + 0.5) / max(mid, 1.0)), 0.0, 0.5);
+}
+
+// Single-pass SMAA 1x color-edge morphological AA with local contrast
+// adaptation, 16-px bidirectional span search, L/Z/U crossing-edge weights,
+// corner preservation, and diagonal micro-edge handling.
+vec3 Smaa1x(vec2 uv, vec3 center) {
+  const float thresh = 0.08;
+  vec2 rcp = c.size_inv;
+  vec3 cL = SanitizeColor(textureLod(source, uv + vec2(-rcp.x, 0.0), 0.0).rgb);
+  vec3 cR = SanitizeColor(textureLod(source, uv + vec2(rcp.x, 0.0), 0.0).rgb);
+  vec3 cT = SanitizeColor(textureLod(source, uv + vec2(0.0, -rcp.y), 0.0).rgb);
+  vec3 cB = SanitizeColor(textureLod(source, uv + vec2(0.0, rcp.y), 0.0).rgb);
+
+  float dL = SmaaColorDelta(center, cL);
+  float dR = SmaaColorDelta(center, cR);
+  float dT = SmaaColorDelta(center, cT);
+  float dB = SmaaColorDelta(center, cB);
+
+  float maxD = max(max(dL, dR), max(dT, dB));
+  if (maxD < thresh) return center;
+  float localThresh = max(thresh, 0.5 * maxD);
+
+  float eH = max(dT, dB);
+  float eV = max(dL, dR);
+  bool isHorz = (eH >= eV);
+  float activeDelta = isHorz ? eH : eV;
+  if (activeDelta < localThresh) return center;
+
+  float sideSign = isHorz ? ((dT >= dB) ? -1.0 : 1.0) : ((dL >= dR) ? -1.0 : 1.0);
+  vec2 stepDir = isHorz ? vec2(rcp.x, 0.0) : vec2(0.0, rcp.y);
+  vec2 normDir = isHorz ? vec2(0.0, sideSign * rcp.y) : vec2(sideSign * rcp.x, 0.0);
+
+  float searchThresh = max(thresh * 0.75, activeDelta * 0.35);
+  float distNeg = 0.0;
+  float distPos = 0.0;
+  bool stopNeg = false;
+  bool stopPos = false;
+  for (int i = 1; i <= 16; ++i) {
+    if (stopNeg && stopPos) break;
+    float fi = float(i);
+    if (!stopNeg) {
+      vec2 pA = uv - stepDir * fi;
+      float ed = SmaaColorDelta(textureLod(source, pA, 0.0).rgb,
+                                textureLod(source, pA + normDir, 0.0).rgb);
+      if (ed >= searchThresh) {
+        distNeg = fi;
+      } else {
+        stopNeg = true;
+      }
+    }
+    if (!stopPos) {
+      vec2 pB = uv + stepDir * fi;
+      float ed = SmaaColorDelta(textureLod(source, pB, 0.0).rgb,
+                                textureLod(source, pB + normDir, 0.0).rgb);
+      if (ed >= searchThresh) {
+        distPos = fi;
+      } else {
+        stopPos = true;
+      }
+    }
+  }
+
+  vec2 endNegA = uv - stepDir * (distNeg + 1.0);
+  vec2 endNegB = endNegA + normDir;
+  float crossNegSide = SmaaColorDelta(textureLod(source, endNegA, 0.0).rgb,
+                                      textureLod(source, endNegA + stepDir, 0.0).rgb);
+  float crossNegOpp = SmaaColorDelta(textureLod(source, endNegB, 0.0).rgb,
+                                     textureLod(source, endNegB + stepDir, 0.0).rgb);
+  float cNeg = (crossNegSide >= searchThresh && crossNegSide >= crossNegOpp * 0.85) ? 1.0 : 0.0;
+
+  vec2 endPosA = uv + stepDir * (distPos + 1.0);
+  vec2 endPosB = endPosA + normDir;
+  float crossPosSide = SmaaColorDelta(textureLod(source, endPosA, 0.0).rgb,
+                                      textureLod(source, endPosA - stepDir, 0.0).rgb);
+  float crossPosOpp = SmaaColorDelta(textureLod(source, endPosB, 0.0).rgb,
+                                     textureLod(source, endPosB - stepDir, 0.0).rgb);
+  float cPos = (crossPosSide >= searchThresh && crossPosSide >= crossPosOpp * 0.85) ? 1.0 : 0.0;
+
+  float weight = SmaaEdgeWeight(distNeg, distPos, cNeg, cPos);
+  if (distNeg < 0.5 && distPos < 0.5 && cNeg > 0.5 && cPos > 0.5) {
+    weight *= 0.25;
+  }
+  if (weight <= 0.001 && distNeg <= 1.0 && distPos <= 1.0) {
+    vec3 cDiag1 = textureLod(source, uv + stepDir + normDir, 0.0).rgb;
+    vec3 cDiag2 = textureLod(source, uv - stepDir + normDir, 0.0).rgb;
+    float dDiag1 = SmaaColorDelta(center, cDiag1);
+    float dDiag2 = SmaaColorDelta(center, cDiag2);
+    if (min(dDiag1, dDiag2) < searchThresh * 0.65 && max(dDiag1, dDiag2) >= searchThresh) {
+      weight = 0.25;
+    }
+  }
+  if (weight <= 0.001) return center;
+  return SanitizeColor(textureLod(source, uv + normDir * weight, 0.0).rgb);
+}
+
 // A 4x4 bilateral box over the half-size occlusion: every 4x4 window holds
 // all 16 rotations of its sampling pattern, so the box removes the pattern;
 // each tap is weighted by how close its view z is to this pixel's, so edges
@@ -142,9 +260,12 @@ void main() {
   }
   vec2 uv = (vec2(pixel) + vec2(0.5)) * c.size_inv;
   vec4 rgbm = textureLod(source, uv, 0.0);
+  rgbm.rgb = SanitizeColor(rgbm.rgb);
   vec3 color = rgbm.rgb;
-  bool hud = Hud(pixel);
-  if ((c.flags & 1u) != 0u && (!hud || (c.flags & 8u) != 0u)) {
+  bool hud = ((c.flags & 8u) != 0u && (c.flags & (4u | 16u)) == 0u) ? false : Hud(pixel);
+  if ((c.flags & 64u) != 0u && (!hud || (c.flags & 8u) != 0u)) {
+    color = Smaa1x(uv, color);
+  } else if ((c.flags & 1u) != 0u && (!hud || (c.flags & 8u) != 0u)) {
     color = Fxaa(uv, rgbm, (c.flags & 2u) != 0u);
   }
   if ((c.flags & 16u) != 0u && !hud) {
@@ -155,7 +276,7 @@ void main() {
     vec3 graded = textureLod(lut, clamp(color, 0.0, 1.0) * c.lut_scale + c.lut_offset, 0.0).rgb;
     color = mix(color, graded, c.lut_strength);
   }
-  imageStore(dest, pixel, vec4(color, 1.0));
+  imageStore(dest, pixel, vec4(SanitizeColor(color), 1.0));
 }
 )";
 

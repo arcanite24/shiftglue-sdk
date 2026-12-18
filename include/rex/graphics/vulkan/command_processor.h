@@ -148,6 +148,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   void InvalidateGpuMemory() override;
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
+  uint64_t WaitForShaderStoragePrewarm() override;
 
   // The texture LOD bias the texture cache's samplers are created with:
   // texture_mip_lod_bias and the upscaler's share, changed only between
@@ -231,6 +232,15 @@ class VulkanCommandProcessor : public CommandProcessor {
   void SubmitBarriersAndBeginFh1Rendering(const VkRenderingInfo& rendering_info, uint64_t id);
   // Pipeline barrier commands and FH1 renderings recorded since the last call.
   Fh1NativeExecutor* GetFh1NativeExecutor() const { return fh1_native_executor_.get(); }
+  bool IsFh1NativeHudTransmittanceDraw() const {
+    return fh1_native_executor_ && fh1_native_executor_->IsNativeHudTransmittanceDraw();
+  }
+  void SetNativeSceneBridge(const system::NativeSceneBridge* bridge) override;
+  void SetNative3dBypassActive(bool active) override;
+  bool IsNative3dBypassActive() const override;
+  void SetNativeFullBypassActive(bool active) override;
+  bool IsNativeFullBypassActive() const override;
+  void WriteFh1WarmLuminance(float adapted_luminance) override;
   uint64_t TakeBarrierBatchCount() { return std::exchange(barrier_batch_count_, 0); }
   uint64_t TakeRenderingBeginCount() { return std::exchange(rendering_begin_count_, 0); }
   // Why each FH1 rendering began (AP-7.4: a tiler stores and reloads the
@@ -1102,6 +1112,44 @@ class VulkanCommandProcessor : public CommandProcessor {
   // The FH1 native renderer (NP-12.4); guest draws, copies and clears go
   // through it instead of the render target cache when it initialized.
   std::unique_ptr<Fh1NativeExecutor> fh1_native_executor_;
+
+  // Phase 4: Borrowed-VkDevice native 3D scene bridge & pre-gamma HUD composite.
+  void NotifyNativeSceneDeviceReady();
+  void NotifyNativeSceneDeviceShutdown();
+  bool EnsureNativeHudComposite(uint32_t width, uint32_t height);
+  void DestroyNativeHudComposite();
+  void DispatchNativeHudComposite(VkImageView scene_view, VkImageView hud_view, uint32_t width,
+                                  uint32_t height, uint32_t frame_index,
+                                  uint32_t compare_mode = 0, uint32_t split_x = 0);
+  bool EnsureNativeCameraConvert();
+  void DestroyNativeCameraConvert();
+  void DispatchNativeCameraConvert(VkImageView src_depth_view, VkImageView src_motion_view,
+                                   VkImageView dst_depth_view, VkImageView dst_motion_view,
+                                   uint32_t width, uint32_t height, uint32_t frame_index);
+  std::mutex native_scene_bridge_mutex_;
+  system::NativeSceneBridge native_scene_bridge_{};
+  bool native_scene_bridge_set_ = false;
+  bool native_scene_device_notified_ = false;
+  std::atomic<bool> native_3d_bypass_active_{false};
+  std::atomic<bool> native_full_bypass_active_{false};
+  VkDescriptorSetLayout native_hud_comp_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout native_hud_comp_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline native_hud_comp_pipeline_ = VK_NULL_HANDLE;
+  VkDescriptorPool native_hud_comp_descriptor_pool_ = VK_NULL_HANDLE;
+  VkDescriptorSet native_hud_comp_descriptor_sets_[kMaxFramesInFlight] = {};
+  VkDescriptorSetLayout native_cam_conv_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout native_cam_conv_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline native_cam_conv_pipeline_ = VK_NULL_HANDLE;
+  VkDescriptorPool native_cam_conv_descriptor_pool_ = VK_NULL_HANDLE;
+  VkDescriptorSet native_cam_conv_descriptor_sets_[kMaxFramesInFlight] = {};
+  uint32_t native_jitter_index_ = 0;
+  VkImage native_composited_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory native_composited_memory_ = VK_NULL_HANDLE;
+  VkImageView native_composited_view_ = VK_NULL_HANDLE;
+  uint32_t native_composited_width_ = 0;
+  uint32_t native_composited_height_ = 0;
+  VkImageLayout native_composited_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  bool native_compare_hudless_wanted_ = false;
   // fh1_frame_dump_frame: records one frame for offline replay (at 1x).
   std::unique_ptr<Fh1FrameDump> frame_dump_;
   std::shared_ptr<Fh1FrameInspector> inspector_ = std::make_shared<Fh1FrameInspector>();
@@ -1510,12 +1558,17 @@ class VulkanCommandProcessor : public CommandProcessor {
   uint32_t occlusion_query_cursor_ = 0;
   bool occlusion_query_resources_available_ = false;
 
-  static constexpr uint32_t kFrameTimingQueriesPerFrame = 2;
+  static constexpr uint32_t kMaxTimedSubmissionsPerFrame = 8;
+  // Query layout per frame: [0,1]=sub0, [2,3]=native_scene, [4,5]=present, [6..19]=sub1..7.
+  static constexpr uint32_t kFrameTimingQueriesPerFrame = 6 + (kMaxTimedSubmissionsPerFrame - 1) * 2;
   VkQueryPool frame_timing_query_pool_ = VK_NULL_HANDLE;
   struct FrameTimingSlot {
     bool started = false;
-    // The submission whose completion makes both timestamps readable; zero
-    // while the frame is still open.
+    bool sub_open = false;
+    bool native_scene_timed = false;
+    bool present_timed = false;
+    uint32_t submission_count = 0;
+    // The submission whose completion makes timestamps readable; zero while open.
     uint64_t submission = 0;
   };
   FrameTimingSlot frame_timing_slots_[kMaxFramesInFlight] = {};

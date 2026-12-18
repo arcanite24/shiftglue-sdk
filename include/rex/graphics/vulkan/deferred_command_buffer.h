@@ -112,6 +112,15 @@ class DeferredCommandBuffer {
     args.handle = handle;
   }
 
+  // Invokes a host Vulkan recorder directly on the executing primary
+  // VkCommandBuffer (outside any render pass) during replay.
+  void CmdExternalCallback(void (*callback)(VkCommandBuffer, void*), void* user) {
+    auto& args = *reinterpret_cast<ArgsExternalCallback*>(
+        WriteCommand(Command::kExternalCallback, sizeof(ArgsExternalCallback)));
+    args.callback = callback;
+    args.user = user;
+  }
+
   void CmdVkBindVertexBuffers(uint32_t first_binding, uint32_t binding_count,
                               const VkBuffer* buffers, const VkDeviceSize* offsets) {
     size_t arguments_size = rex::align(sizeof(ArgsVkBindVertexBuffers), alignof(VkBuffer));
@@ -473,6 +482,7 @@ class DeferredCommandBuffer {
     kVkSetStencilReference,
     kVkSetStencilWriteMask,
     kVkSetViewport,
+    kExternalCallback,
   };
 
   struct CommandHeader {
@@ -713,6 +723,11 @@ class DeferredCommandBuffer {
     uint32_t viewport_count;
     // Followed by aligned VkViewport[].
     static_assert(alignof(VkViewport) <= alignof(uintmax_t));
+  };
+
+  struct ArgsExternalCallback {
+    void (*callback)(VkCommandBuffer, void*);
+    void* user;
   };
 
   void* WriteCommand(Command command, size_t arguments_size_bytes);

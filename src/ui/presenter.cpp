@@ -60,9 +60,10 @@ REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
                       "Guest output effect: bilinear, cas (sharpen, and resample when "
                       "downscaling), fsr (FSR 1 upscale with RCAS sharpening), fsr2 and fsr3 "
                       "(temporal FSR through the FidelityFX runtime), dlss (DLSS through NGX), "
-                      "gsr (Snapdragon GSR 1 upscale, Vulkan); FSR 1 when the temporal upscaler "
-                      "is unavailable")
-    .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3", "dlss", "gsr"});
+                      "gsr (Snapdragon GSR 1 upscale, Vulkan), "
+                      "taa (built-in Karis-weighted TAA / TAA-U); "
+                      "FSR 1 when the temporal upscaler is unavailable")
+    .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3", "dlss", "gsr", "taa"});
 
 REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
                       rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessDefault,
@@ -119,6 +120,9 @@ GuestOutputPaintConfig::Effect ParsePresentEffect(const std::string& effect_name
   }
   if (lowered == "dlss") {
     return GuestOutputPaintConfig::Effect::kDlss;
+  }
+  if (lowered == "taa") {
+    return GuestOutputPaintConfig::Effect::kTaa;
   }
 #endif
   if (lowered == "gsr") {

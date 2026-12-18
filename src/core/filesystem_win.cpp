@@ -121,10 +121,24 @@ bool TruncateStdioFile(FILE* file, uint64_t length) {
   return true;
 }
 
+namespace {
+struct ThreadOverlappedEvent {
+  HANDLE event = nullptr;
+  ThreadOverlappedEvent() { event = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
+  ~ThreadOverlappedEvent() {
+    if (event) CloseHandle(event);
+  }
+};
+HANDLE GetThreadOverlappedEvent() {
+  thread_local ThreadOverlappedEvent holder;
+  return holder.event;
+}
+}  // namespace
+
 class Win32FileHandle : public FileHandle {
  public:
-  Win32FileHandle(const std::filesystem::path& path, HANDLE handle)
-      : FileHandle(path), handle_(handle) {}
+  Win32FileHandle(const std::filesystem::path& path, HANDLE handle, bool overlapped)
+      : FileHandle(path), handle_(handle), overlapped_(overlapped) {}
   ~Win32FileHandle() override {
     CloseHandle(handle_);
     handle_ = nullptr;
@@ -132,38 +146,68 @@ class Win32FileHandle : public FileHandle {
   bool Read(size_t file_offset, void* buffer, size_t buffer_length,
             size_t* out_bytes_read) override {
     *out_bytes_read = 0;
-    OVERLAPPED overlapped;
-    overlapped.Pointer = (PVOID)file_offset;
-    overlapped.hEvent = NULL;
+    OVERLAPPED overlapped{};
+    overlapped.Offset = static_cast<DWORD>(file_offset & 0xFFFFFFFFu);
+    overlapped.OffsetHigh = static_cast<DWORD>(file_offset >> 32);
+    if (overlapped_) {
+      HANDLE ev = GetThreadOverlappedEvent();
+      if (ev) ResetEvent(ev);
+      overlapped.hEvent = ev;
+    }
     DWORD bytes_read = 0;
     BOOL read = ReadFile(handle_, buffer, (DWORD)buffer_length, &bytes_read, &overlapped);
     if (read) {
       *out_bytes_read = bytes_read;
       return true;
-    } else {
-      if (GetLastError() == ERROR_NOACCESS) {
-        REXLOG_WARN(
-            "Win32FileHandle::Read(..., {}, 0x{:X}, ...) returned "
-            "ERROR_NOACCESS. Read-only memory?",
-            buffer, buffer_length);
+    }
+    const DWORD err = GetLastError();
+    if (overlapped_ && err == ERROR_IO_PENDING) {
+      if (GetOverlappedResult(handle_, &overlapped, &bytes_read, TRUE)) {
+        *out_bytes_read = bytes_read;
+        return true;
+      }
+      if (GetLastError() == ERROR_HANDLE_EOF) {
+        *out_bytes_read = 0;
+        return true;
       }
       return false;
     }
+    if (overlapped_ && err == ERROR_HANDLE_EOF) {
+      *out_bytes_read = 0;
+      return true;
+    }
+    if (err == ERROR_NOACCESS) {
+      REXLOG_WARN(
+          "Win32FileHandle::Read(..., {}, 0x{:X}, ...) returned "
+          "ERROR_NOACCESS. Read-only memory?",
+          buffer, buffer_length);
+    }
+    return false;
   }
   bool Write(size_t file_offset, const void* buffer, size_t buffer_length,
              size_t* out_bytes_written) override {
     *out_bytes_written = 0;
-    OVERLAPPED overlapped;
-    overlapped.Pointer = (PVOID)file_offset;
-    overlapped.hEvent = NULL;
+    OVERLAPPED overlapped{};
+    overlapped.Offset = static_cast<DWORD>(file_offset & 0xFFFFFFFFu);
+    overlapped.OffsetHigh = static_cast<DWORD>(file_offset >> 32);
+    if (overlapped_) {
+      HANDLE ev = GetThreadOverlappedEvent();
+      if (ev) ResetEvent(ev);
+      overlapped.hEvent = ev;
+    }
     DWORD bytes_written = 0;
     BOOL wrote = WriteFile(handle_, buffer, (DWORD)buffer_length, &bytes_written, &overlapped);
     if (wrote) {
       *out_bytes_written = bytes_written;
       return true;
-    } else {
-      return false;
     }
+    if (overlapped_ && GetLastError() == ERROR_IO_PENDING) {
+      if (GetOverlappedResult(handle_, &overlapped, &bytes_written, TRUE)) {
+        *out_bytes_written = bytes_written;
+        return true;
+      }
+    }
+    return false;
   }
   bool SetLength(size_t length) override {
     LARGE_INTEGER position;
@@ -180,6 +224,7 @@ class Win32FileHandle : public FileHandle {
 
  private:
   HANDLE handle_ = nullptr;
+  bool overlapped_ = false;
 };
 
 std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path& path,
@@ -213,13 +258,21 @@ std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path
   }
   // We assume we've already created the file in the caller.
   DWORD creation_disposition = OPEN_EXISTING;
+  // Use overlapped random-access I/O for read-only handles so concurrent
+  // streaming workers reading bin.zip do not serialize on the NT file-object lock.
+  const bool read_only =
+      (open_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) == 0;
+  DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS;
+  if (read_only) {
+    flags |= FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED;
+  }
   HANDLE handle = CreateFileW(path.c_str(), open_access, share_mode, nullptr, creation_disposition,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                              flags, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
     // TODO(benvanik): pick correct response.
     return nullptr;
   }
-  return std::make_unique<Win32FileHandle>(path, handle);
+  return std::make_unique<Win32FileHandle>(path, handle, read_only);
 }
 
 #define COMBINE_TIME(t) (((uint64_t)t.dwHighDateTime << 32) | t.dwLowDateTime)

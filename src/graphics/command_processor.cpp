@@ -202,7 +202,7 @@ REXCVAR_DEFINE_INT32(gpu_log_long_wait_reg_mem_ms, 0, "GPU",
                      "0 turns it off")
     .range(0, 100000)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-REXCVAR_DEFINE_INT32(gpu_idle_spin_count, 500, "GPU",
+REXCVAR_DEFINE_INT32(gpu_idle_spin_count, 20, "GPU",
                      "How many times the GPU commands thread yields, when the ring is empty, "
                      "before it waits for the guest to write more (each yield is a busy spin "
                      "when no other thread wants the core)")
@@ -258,8 +258,13 @@ WaitRegMemPolicy CurrentWaitRegMemPolicy() {
                                     : std::atof(rex::cvar::GetFlagByName("video_mode_refresh_rate").c_str());
       fast = rate > 61.0;
     }
+#if REX_PLATFORM_WIN32
+    if (policy.yield_us < 0) policy.yield_us = fast ? 25 : 200;
+    if (policy.sleep_us < 0) policy.sleep_us = 100;
+#else
     if (policy.yield_us < 0) policy.yield_us = fast ? 2000 : 200;
     if (policy.sleep_us < 0) policy.sleep_us = fast ? 0 : 100;
+#endif
   }
 #else
   if (policy.yield_us < 0) policy.yield_us = 100;
@@ -2217,6 +2222,101 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
     }
   }
 
+  // Native 3D bypass (R2.1b): skip pure-3D nested display lists on the decoder
+  // thread before decoding their constants, shader loads, and draws. Only
+  // triggers when the current decode target is a pure-3D target (not HUD
+  // 2_10_10_10_AS_10 and not RGBA8 UI RTT) and a linear header scan confirms
+  // the buffer contains zero sync/memory/event/copy/RT-switch packets.
+  if (trace_ib_depth_ >= 2 && IsNative3dBypassActive() && !d3d_draw_open_ && !probe_mode &&
+      !ib_stats_enabled && !template_stats && !d3d_census_decoder::Active() && count > 0) {
+    const RegisterFile& regs = record_split_ ? *decode_register_file_ : *register_file_;
+    const auto color_info =
+        regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
+    const auto mode_control = regs.Get<reg::RB_MODECONTROL>();
+    const auto depth_ctrl = regs.Get<reg::RB_DEPTHCONTROL>();
+    const bool is_hud_or_ui_fmt =
+        color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10 ||
+        color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
+        color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+    const bool pure_3d_state =
+        mode_control.edram_mode != xenos::EdramMode::kCopy &&
+        (!is_hud_or_ui_fmt ||
+         (mode_control.edram_mode != xenos::EdramMode::kColorDepth && !depth_ctrl.stencil_enable));
+    if (pure_3d_state) {
+      const uint32_t* words = memory_->TranslatePhysical<const uint32_t*>(ptr);
+      bool safe = (words != nullptr);
+      auto touches_rt_reg = [](uint32_t first, uint32_t last) {
+        auto hit = [&](uint32_t reg) { return reg >= first && reg <= last; };
+        return hit(XE_GPU_REG_RB_SURFACE_INFO) || hit(XE_GPU_REG_RB_COLOR_INFO) ||
+               hit(XE_GPU_REG_RB_COLOR_MASK) || hit(XE_GPU_REG_RB_DEPTHCONTROL) ||
+               hit(XE_GPU_REG_RB_MODECONTROL);
+      };
+      uint32_t i = 0;
+      while (safe && i < count) {
+        const uint32_t pkt = rex::byte_swap(words[i]);
+        const uint32_t ptype = pkt >> 30;
+        if (ptype == 2u) {
+          ++i;
+        } else if (ptype == 0u) {
+          const uint32_t n = ((pkt >> 16) & 0x3FFFu) + 1u;
+          const uint32_t base_reg = pkt & 0x7FFFu;
+          const bool one_reg = (pkt & 0x8000u) != 0u;
+          const uint32_t last_reg = one_reg ? base_reg : (base_reg + n - 1u);
+          if (i + 1u + n > count || base_reg < 0x2000u || touches_rt_reg(base_reg, last_reg)) {
+            safe = false;
+            break;
+          }
+          i += 1u + n;
+        } else if (ptype == 3u) {
+          const uint32_t opcode = (pkt >> 8) & 0x7Fu;
+          const uint32_t n = ((pkt >> 16) & 0x3FFFu) + 1u;
+          if (i + 1u + n > count) {
+            safe = false;
+            break;
+          }
+          switch (opcode) {
+            case PM4_NOP:
+            case PM4_DRAW_INDX:
+            case PM4_DRAW_INDX_2:
+            case PM4_LOAD_ALU_CONSTANT:
+            case PM4_SET_SHADER_CONSTANTS:
+            case PM4_IM_LOAD:
+            case PM4_IM_LOAD_IMMEDIATE:
+            case PM4_SET_BIN_MASK:
+            case PM4_SET_BIN_MASK_LO:
+            case PM4_SET_BIN_MASK_HI:
+            case PM4_SET_BIN_SELECT:
+            case PM4_SET_BIN_SELECT_LO:
+            case PM4_SET_BIN_SELECT_HI:
+            case PM4_INVALIDATE_STATE:
+            case PM4_WAIT_FOR_IDLE:
+              break;
+            case PM4_SET_CONSTANT: {
+              const uint32_t w0 = rex::byte_swap(words[i + 1u]);
+              const uint32_t ctype = (w0 >> 16) & 0xFFu;
+              if (ctype == 4u) {
+                const uint32_t first = 0x2000u + (w0 & 0x7FFu);
+                const uint32_t last = first + (n > 1u ? n - 2u : 0u);
+                if (touches_rt_reg(first, last)) safe = false;
+              }
+              break;
+            }
+            default:
+              safe = false;
+              break;
+          }
+          i += 1u + n;
+        } else {
+          safe = false;
+          break;
+        }
+      }
+      if (safe) {
+        return;
+      }
+    }
+  }
+
   // DL-2.1: nested buffers (display lists) from their compiled form. The
   // mode is 0 whenever the census, the packet recorder or bin tracing is on.
   if (d3d_list_mode_ && trace_ib_depth_ >= 2 && !d3d_draw_open_ && !probe_mode &&
@@ -3955,6 +4055,31 @@ bool CommandProcessor::ConstantPacketRange(const memory::RingBuffer& reader, uin
 
 bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, uint32_t packet,
                                                     uint32_t count) {
+  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
+      !d3d_census_decoder::Active()) {
+    reader->AdvanceRead(count * sizeof(uint32_t));
+    return true;
+  }
+  if (IsNative3dBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
+      !d3d_census_decoder::Active()) {
+    const RegisterFile& dregs = decode_regs();
+    const auto mode_control = dregs.Get<reg::RB_MODECONTROL>();
+    if (mode_control.edram_mode != xenos::EdramMode::kCopy) {
+      const auto color_info =
+          dregs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
+      const auto depth_ctrl = dregs.Get<reg::RB_DEPTHCONTROL>();
+      const bool is_hud_or_ui_fmt =
+          color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10 ||
+          color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
+          color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+      if (!is_hud_or_ui_fmt ||
+          (mode_control.edram_mode != xenos::EdramMode::kColorDepth &&
+           !depth_ctrl.stencil_enable)) {
+        reader->AdvanceRead(count * sizeof(uint32_t));
+        return true;
+      }
+    }
+  }
   ++ib_stats.decoded_draws;
   PERF_counter_inc(kGpuDecodedDraws);
   if (D3dCensusDraw(reader, count)) {
@@ -3981,6 +4106,31 @@ bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, 
 
 bool CommandProcessor::ExecutePacketType3_DRAW_INDX_2(memory::RingBuffer* reader, uint32_t packet,
                                                       uint32_t count) {
+  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
+      !d3d_census_decoder::Active()) {
+    reader->AdvanceRead(count * sizeof(uint32_t));
+    return true;
+  }
+  if (IsNative3dBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
+      !d3d_census_decoder::Active()) {
+    const RegisterFile& dregs = decode_regs();
+    const auto mode_control = dregs.Get<reg::RB_MODECONTROL>();
+    if (mode_control.edram_mode != xenos::EdramMode::kCopy) {
+      const auto color_info =
+          dregs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
+      const auto depth_ctrl = dregs.Get<reg::RB_DEPTHCONTROL>();
+      const bool is_hud_or_ui_fmt =
+          color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10 ||
+          color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
+          color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+      if (!is_hud_or_ui_fmt ||
+          (mode_control.edram_mode != xenos::EdramMode::kColorDepth &&
+           !depth_ctrl.stencil_enable)) {
+        reader->AdvanceRead(count * sizeof(uint32_t));
+        return true;
+      }
+    }
+  }
   ++ib_stats.decoded_draws;
   PERF_counter_inc(kGpuDecodedDraws);
   if (D3dCensusDraw(reader, count)) {
