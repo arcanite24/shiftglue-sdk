@@ -4999,7 +4999,7 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
       const VkImageView native_scene_view = reinterpret_cast<VkImageView>(native_res.color_view);
       native_compare_hudless_wanted_ = (native_res.compare_mode == 2u || native_res.compare_mode == 3u);
       const VkImageView compare_xenos_view =
-          (native_res.compare_mode == 4u)
+          (native_res.compare_mode == 4u || native_res.compare_mode == 5u)
               ? hud_trans_view
               : ((native_res.compare_mode >= 2u && hud_snapshot_view != VK_NULL_HANDLE)
                      ? hud_snapshot_view
@@ -5016,7 +5016,8 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
       if (native_res.suppress_swap_post_aa) {
         swap_post_effect = SwapPostEffect::kNone;
       }
-      if (native_res.compare_mode == 3u && compare_xenos_view != VK_NULL_HANDLE &&
+      if ((native_res.compare_mode == 3u || native_res.compare_mode == 5u) &&
+          compare_xenos_view != VK_NULL_HANDLE &&
           EnsureNativeHudComposite(guest_output_width * 2u, guest_output_height) &&
           BeginSubmission(true)) {
         const uint32_t sbs_w = guest_output_width * 2u;
@@ -6134,9 +6135,9 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
   swap_gpu_timing.End();
   EndSubmission(true);
   if (has_active_bridge && active_bridge.on_finish_swap) {
-    // Ensure lockstep dual-capture (compare_mode == 3) has finished async present publication
+    // Ensure lockstep dual-capture (compare_mode == 3 or 5) has finished async present publication
     // before waking WaitForDualCaptureReady.
-    if (native_res.active && native_res.compare_mode == 3u) {
+    if (native_res.active && (native_res.compare_mode == 3u || native_res.compare_mode == 5u)) {
       AwaitSubmissionWorker();
     }
     active_bridge.on_finish_swap(active_bridge.user, observation_frame_sequence_);
