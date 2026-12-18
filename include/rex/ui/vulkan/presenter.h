@@ -230,6 +230,7 @@ class VulkanPresenter final : public Presenter {
   // Generated frames per real one at most (4x).
   static constexpr uint32_t kMaxGeneratedFrames = 3;
   PresentStats GetPresentStatsFromUIThread() const override;
+  uint32_t GetSupportedPresentModeMask() const override;
   uint32_t GuestOutputJitterPhases() const override {
     return guest_output_jitter_phases_.load(std::memory_order_relaxed);
   }
@@ -1007,6 +1008,7 @@ class VulkanPresenter final : public Presenter {
   std::atomic<uint32_t> frame_generation_multiplier_ = 2;
   // UP-1.5: the jitter sequence length it wants, 0 for none.
   std::atomic<uint32_t> guest_output_jitter_phases_ = 0;
+  std::string swapchain_vsync_mode_;
   // UP-1.2: draws the HUD over the upscale of the HUD-less copy
   // (upscale_hud_composite.cs.glsl), created on first use.
   bool EnsureUpscaleHudComposite();

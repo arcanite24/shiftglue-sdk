@@ -101,7 +101,9 @@ struct NativePreSwapRequest {
   uint64_t frame_sequence = 0;
   uint32_t width = 0;
   uint32_t height = 0;
-  uint32_t color_format = 0;  // VkFormat (VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+  uint32_t display_surface_width = 0;   // Physical swapchain / display surface width (0 if unknown)
+  uint32_t display_surface_height = 0;  // Physical swapchain / display surface height (0 if unknown)
+  uint32_t color_format = 0;            // VkFormat (VK_FORMAT_A2B10G10R10_UNORM_PACK32)
   bool want_motion_vectors = false;
   bool want_depth = false;
   bool has_hud = false;
@@ -121,6 +123,13 @@ struct NativePreSwapResult {
   uint64_t depth_view = 0;
   uint64_t motion_image = 0;
   uint64_t motion_view = 0;
+  // Optional decoupled Native render & display aspect sizes (compare_mode == 0).
+  uint32_t render_width = 0;
+  uint32_t render_height = 0;
+  uint32_t display_width = 0;
+  uint32_t display_height = 0;
+  bool pre_scaled_render = false;
+  bool suppress_swap_post_aa = false;
   float adapted_luminance = 0.0f;
   float near_plane = 0.25f;
   float far_plane = 12000.0f;
@@ -132,6 +141,7 @@ struct NativePreSwapResult {
   // 2 = Xenos | amplified diff heatmap.
   uint32_t compare_mode = 0;
   float compare_split = 0.5f;
+  bool skip_hud_composite = false;
 };
 
 struct NativeSceneBridge {
