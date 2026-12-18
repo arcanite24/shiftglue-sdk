@@ -82,6 +82,8 @@ REXCVAR_DEFINE_UINT32(vulkan_android_swapchain_images, 4, "UI/Presenter",
     .range(2, 8)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 #endif
+REXCVAR_DECLARE(std::string, present_vsync_mode);
+
 REXCVAR_DEFINE_BOOL(present_upscaler_profile, false, "UI/Presenter",
                     "Time the temporal upscaler on the GPU and log the mean of every 300 "
                     "upscales");
