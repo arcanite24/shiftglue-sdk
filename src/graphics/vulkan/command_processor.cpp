@@ -697,6 +697,106 @@ void main() {
 )";
 }
 
+const char* GetNativeHudCompositeComputeSource() {
+  return R"(#version 450
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_hud;
+layout(set = 0, binding = 2, rgb10_a2) uniform writeonly image2D u_out;
+layout(push_constant) uniform PushConstants {
+  uvec2 extent;
+  uint compare_mode;
+  uint split_x;
+} pc;
+void main() {
+  uvec2 p = gl_GlobalInvocationID.xy;
+  if (p.x >= pc.extent.x || p.y >= pc.extent.y) return;
+  if (pc.compare_mode == 3u) {
+    uint half_w = pc.split_x;
+    if (p.x < half_w) {
+      imageStore(u_out, ivec2(p), vec4(texelFetch(u_hud, ivec2(p.x, p.y), 0).rgb, 1.0));
+    } else {
+      imageStore(u_out, ivec2(p), vec4(texelFetch(u_scene, ivec2(p.x - half_w, p.y), 0).rgb, 1.0));
+    }
+    return;
+  }
+  vec3 scene_rgb = texelFetch(u_scene, ivec2(p), 0).rgb;
+  vec4 hud;
+  if (pc.compare_mode == 0u) {
+    vec2 out_uv = (vec2(p) + 0.5) / vec2(max(pc.extent, uvec2(1u)));
+    ivec2 hud_dim = max(textureSize(u_hud, 0), ivec2(1));
+    float out_aspect = float(pc.extent.x) / max(float(pc.extent.y), 1.0);
+    float hud_aspect = float(hud_dim.x) / max(float(hud_dim.y), 1.0);
+    vec2 hud_uv = out_uv;
+    if (out_aspect > hud_aspect + 0.02) {
+      hud_uv.x = (out_uv.x - 0.5) * (out_aspect / hud_aspect) + 0.5;
+    } else if (hud_aspect > out_aspect + 0.02) {
+      hud_uv.y = (out_uv.y - 0.5) * (hud_aspect / out_aspect) + 0.5;
+    }
+    if (hud_uv.x < 0.0 || hud_uv.x > 1.0 || hud_uv.y < 0.0 || hud_uv.y > 1.0) {
+      hud = vec4(0.0, 0.0, 0.0, 1.0);
+    } else {
+      hud = textureLod(u_hud, hud_uv, 0.0);
+    }
+  } else {
+    hud = texelFetch(u_hud, ivec2(p), 0);
+  }
+  if (pc.compare_mode == 4u) {
+    if (pc.split_x <= 4u) {
+      float diff = clamp(length(abs(scene_rgb - hud.rgb)) * 3.0, 0.0, 1.0);
+      vec3 bg = mix(vec3(0.04, 0.05, 0.07), max(hud.rgb, scene_rgb), 0.35);
+      imageStore(u_out, ivec2(p), vec4(mix(bg, vec3(1.0, 0.12, 0.55), diff), 1.0));
+      return;
+    }
+    if (p.x == pc.split_x || p.x == pc.split_x + 1u) {
+      imageStore(u_out, ivec2(p), vec4(0.95, 0.95, 0.95, 1.0));
+      return;
+    }
+    imageStore(u_out, ivec2(p), vec4(p.x < pc.split_x ? hud.rgb : scene_rgb, 1.0));
+    return;
+  }
+  if (pc.compare_mode != 0u) {
+    if (p.x == pc.split_x || p.x == pc.split_x + 1u) {
+      imageStore(u_out, ivec2(p), vec4(0.95, 0.95, 0.95, 1.0));
+      return;
+    }
+    if (p.x < pc.split_x) {
+      imageStore(u_out, ivec2(p), vec4(hud.rgb, 1.0));
+      return;
+    }
+    if (pc.compare_mode == 2u) {
+      float diff = clamp(length(abs(scene_rgb - hud.rgb)) * 2.5, 0.0, 1.0);
+      vec3 heat = mix(vec3(0.05, 0.15, 0.45), vec3(1.0, 0.85, 0.1), clamp(diff * 2.0, 0.0, 1.0));
+      heat = mix(heat, vec3(1.0, 0.08, 0.05), clamp((diff - 0.5) * 2.0, 0.0, 1.0));
+      imageStore(u_out, ivec2(p), vec4(heat, 1.0));
+      return;
+    }
+    imageStore(u_out, ivec2(p), vec4(scene_rgb, 1.0));
+    return;
+  }
+  float transmittance = clamp(hud.a, 0.0, 1.0);
+  vec3 comp = clamp(hud.rgb + scene_rgb * transmittance, 0.0, 1.0);
+  imageStore(u_out, ivec2(p), vec4(comp, clamp(1.0 - transmittance, 0.0, 1.0)));
+}
+)";
+}
+
+void LockBorrowedVulkanQueue(void* user, uint32_t queue_index) {
+  auto* vd = static_cast<const ui::vulkan::VulkanDevice*>(user);
+  if (!vd) return;
+  const auto& qs = vd->queue_families()[vd->queue_family_graphics_compute()].queues;
+  if (qs.empty()) return;
+  qs[queue_index < qs.size() ? queue_index : 0]->mutex.lock();
+}
+
+void UnlockBorrowedVulkanQueue(void* user, uint32_t queue_index) {
+  auto* vd = static_cast<const ui::vulkan::VulkanDevice*>(user);
+  if (!vd) return;
+  const auto& qs = vd->queue_families()[vd->queue_family_graphics_compute()].queues;
+  if (qs.empty()) return;
+  qs[queue_index < qs.size() ? queue_index : 0]->mutex.unlock();
+}
+
 const char* GetSwapApplyGammaTablePixelRbSwapSource() {
   return R"(#version 450
 layout(set = 0, binding = 0) uniform textureBuffer xe_apply_gamma_ramp;
@@ -1387,6 +1487,10 @@ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path
   shader_storage_cache_root_ = cache_root;
   shader_storage_title_id_ = title_id;
   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
+}
+
+uint64_t VulkanCommandProcessor::WaitForShaderStoragePrewarm() {
+  return pipeline_cache_ ? pipeline_cache_->WaitForBackgroundPrewarm() : 0;
 }
 
 bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
@@ -2843,6 +2947,410 @@ void VulkanCommandProcessor::CreateNativeExecutor() {
     built_msaa_2x_ = REXCVAR_GET(fh1_msaa_2x);
     untile_select_all_ = untile_tiling_ && !(REXCVAR_GET(fh1_debug_untile) & 1);
   }
+  NotifyNativeSceneDeviceReady();
+}
+
+void VulkanCommandProcessor::SetNativeSceneBridge(const system::NativeSceneBridge* bridge) {
+  bool should_notify_ready = false;
+  system::NativeSceneBridge old_bridge{};
+  bool had_old = false;
+  {
+    std::lock_guard<std::mutex> lock(native_scene_bridge_mutex_);
+    if (native_scene_device_notified_ && native_scene_bridge_set_) {
+      old_bridge = native_scene_bridge_;
+      had_old = true;
+      native_scene_device_notified_ = false;
+    }
+    if (bridge) {
+      native_scene_bridge_ = *bridge;
+      native_scene_bridge_set_ = true;
+      should_notify_ready = GetVulkanDevice() != nullptr && fh1_native_executor_ != nullptr;
+    } else {
+      native_scene_bridge_ = {};
+      native_scene_bridge_set_ = false;
+    }
+  }
+  if (had_old && old_bridge.on_device_shutdown) {
+    old_bridge.on_device_shutdown(old_bridge.user);
+  }
+  if (should_notify_ready) {
+    NotifyNativeSceneDeviceReady();
+  }
+}
+
+void VulkanCommandProcessor::SetNative3dBypassActive(bool active) {
+  native_3d_bypass_active_.store(active, std::memory_order_release);
+  if (fh1_native_executor_) fh1_native_executor_->SetNative3dBypassActive(active);
+}
+
+bool VulkanCommandProcessor::IsNative3dBypassActive() const {
+  return fh1_native_executor_ ? fh1_native_executor_->IsNative3dBypassActive()
+                              : native_3d_bypass_active_.load(std::memory_order_acquire);
+}
+
+void VulkanCommandProcessor::SetNativeFullBypassActive(bool active) {
+  native_full_bypass_active_.store(active, std::memory_order_release);
+  if (fh1_native_executor_) fh1_native_executor_->SetNativeFullBypassActive(active);
+}
+
+bool VulkanCommandProcessor::IsNativeFullBypassActive() const {
+  return fh1_native_executor_ ? fh1_native_executor_->IsNativeFullBypassActive()
+                              : native_full_bypass_active_.load(std::memory_order_acquire);
+}
+
+void VulkanCommandProcessor::WriteFh1WarmLuminance(float adapted_luminance) {
+  if (fh1_native_executor_) fh1_native_executor_->WriteWarmLuminance(adapted_luminance);
+}
+
+void VulkanCommandProcessor::NotifyNativeSceneDeviceReady() {
+  const ui::vulkan::VulkanDevice* vd = GetVulkanDevice();
+  if (!vd) return;
+  system::NativeSceneBridge bridge{};
+  {
+    std::lock_guard<std::mutex> lock(native_scene_bridge_mutex_);
+    if (!native_scene_bridge_set_ || native_scene_device_notified_) return;
+    bridge = native_scene_bridge_;
+    native_scene_device_notified_ = true;
+  }
+  if (!bridge.on_device_ready) return;
+  const uint32_t qf = vd->queue_family_graphics_compute();
+  const auto& qs = vd->queue_families()[qf].queues;
+  system::NativeVulkanDeviceInfo info{};
+  info.instance = vd->vulkan_instance()->instance();
+  info.physical_device = vd->physical_device();
+  info.device = vd->device();
+  info.get_instance_proc_addr =
+      reinterpret_cast<void*>(vd->vulkan_instance()->functions().vkGetInstanceProcAddr);
+  info.graphics_queue_family = qf;
+  info.graphics_queue = qs.empty() ? nullptr : qs[0]->queue;
+  info.transfer_queue = qs.size() >= 2 ? qs[1]->queue : nullptr;
+  info.queue_lock_user = const_cast<ui::vulkan::VulkanDevice*>(vd);
+  info.lock_queue = &LockBorrowedVulkanQueue;
+  info.unlock_queue = &UnlockBorrowedVulkanQueue;
+  const auto& p = vd->properties();
+  uint32_t feat = 0;
+  if (p.samplerAnisotropy) feat |= 1u << 0;
+  if (p.textureCompressionBC) feat |= 1u << 1;
+  if (p.depthClamp) feat |= 1u << 2;
+  if (p.multiDrawIndirect && p.drawIndirectFirstInstance && p.runtimeDescriptorArray &&
+      p.shaderSampledImageArrayNonUniformIndexing) {
+    feat |= 1u << 3;
+    if (p.drawIndirectCount) feat |= 1u << 4;
+  }
+  if (p.pipelineFragmentShadingRate) feat |= 1u << 5;
+  info.enabled_feature_bits = feat;
+  // Pre-compile native HUD composite compute pipeline during device setup so Frame 1 never
+  // stalls the Command Processor thread in glslang/CreateComputePipeline.
+  (void)EnsureNativeHudComposite(0u, 0u);
+  bridge.on_device_ready(bridge.user, info);
+}
+
+void VulkanCommandProcessor::NotifyNativeSceneDeviceShutdown() {
+  system::NativeSceneBridge bridge{};
+  {
+    std::lock_guard<std::mutex> lock(native_scene_bridge_mutex_);
+    if (!native_scene_device_notified_ || !native_scene_bridge_set_) return;
+    bridge = native_scene_bridge_;
+    native_scene_device_notified_ = false;
+  }
+  if (bridge.on_device_shutdown) {
+    bridge.on_device_shutdown(bridge.user);
+  }
+}
+
+bool VulkanCommandProcessor::EnsureNativeHudComposite(uint32_t width, uint32_t height) {
+  const ui::vulkan::VulkanDevice* vd = GetVulkanDevice();
+  const auto& dfn = vd->functions();
+  const VkDevice device = vd->device();
+  if (native_hud_comp_pipeline_ == VK_NULL_HANDLE) {
+    VkDescriptorSetLayoutBinding bindings[3] = {};
+    bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                   nullptr};
+    bindings[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                   nullptr};
+    bindings[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dsl.bindingCount = 3;
+    dsl.pBindings = bindings;
+    if (dfn.vkCreateDescriptorSetLayout(device, &dsl, nullptr, &native_hud_comp_set_layout_) !=
+        VK_SUCCESS) {
+      return false;
+    }
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t) * 4};
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1;
+    pl.pSetLayouts = &native_hud_comp_set_layout_;
+    pl.pushConstantRangeCount = 1;
+    pl.pPushConstantRanges = &pcr;
+    if (dfn.vkCreatePipelineLayout(device, &pl, nullptr, &native_hud_comp_pipeline_layout_) !=
+        VK_SUCCESS) {
+      return false;
+    }
+    std::vector<uint32_t> spirv;
+    std::string err;
+    if (!CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, GetNativeHudCompositeComputeSource(),
+                            spirv, err)) {
+      REXGPU_WARN("Failed to compile native HUD composite shader: {}", err);
+      return false;
+    }
+    native_hud_comp_pipeline_ = ui::vulkan::util::CreateComputePipeline(
+        vd, native_hud_comp_pipeline_layout_, spirv.data(), spirv.size() * sizeof(uint32_t));
+    if (native_hud_comp_pipeline_ == VK_NULL_HANDLE) return false;
+    VkDescriptorPoolSize pool_sizes[2] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kMaxFramesInFlight},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxFramesInFlight},
+    };
+    VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dp.maxSets = kMaxFramesInFlight;
+    dp.poolSizeCount = 2;
+    dp.pPoolSizes = pool_sizes;
+    if (dfn.vkCreateDescriptorPool(device, &dp, nullptr, &native_hud_comp_descriptor_pool_) !=
+        VK_SUCCESS) {
+      return false;
+    }
+    VkDescriptorSetLayout layouts[kMaxFramesInFlight];
+    for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) layouts[i] = native_hud_comp_set_layout_;
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dsai.descriptorPool = native_hud_comp_descriptor_pool_;
+    dsai.descriptorSetCount = kMaxFramesInFlight;
+    dsai.pSetLayouts = layouts;
+    if (dfn.vkAllocateDescriptorSets(device, &dsai, native_hud_comp_descriptor_sets_) !=
+        VK_SUCCESS) {
+      return false;
+    }
+  }
+  if (width == 0u || height == 0u) return true;
+  if (native_composited_image_ != VK_NULL_HANDLE &&
+      (native_composited_width_ != width || native_composited_height_ != height)) {
+    AwaitAllQueueOperationsCompletion();
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, native_composited_view_);
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImage, device, native_composited_image_);
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, native_composited_memory_);
+    native_composited_width_ = native_composited_height_ = 0;
+    native_composited_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  }
+  if (native_composited_image_ == VK_NULL_HANDLE) {
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!ui::vulkan::util::CreateDedicatedAllocationImage(
+            vd, ici, ui::vulkan::util::MemoryPurpose::kDeviceLocal, native_composited_image_,
+            native_composited_memory_)) {
+      return false;
+    }
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    ivci.image = native_composited_image_;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (dfn.vkCreateImageView(device, &ivci, nullptr, &native_composited_view_) != VK_SUCCESS) {
+      return false;
+    }
+    native_composited_width_ = width;
+    native_composited_height_ = height;
+    native_composited_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  }
+  return true;
+}
+
+void VulkanCommandProcessor::DestroyNativeHudComposite() {
+  const ui::vulkan::VulkanDevice* vd = GetVulkanDevice();
+  if (!vd) return;
+  const auto& dfn = vd->functions();
+  const VkDevice device = vd->device();
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, native_composited_view_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImage, device, native_composited_image_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, native_composited_memory_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, native_hud_comp_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                                         native_hud_comp_pipeline_layout_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
+                                         native_hud_comp_descriptor_pool_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
+                                         native_hud_comp_set_layout_);
+  native_composited_width_ = native_composited_height_ = 0;
+  native_composited_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+void VulkanCommandProcessor::DispatchNativeHudComposite(VkImageView scene_view,
+                                                        VkImageView hud_view, uint32_t width,
+                                                        uint32_t height, uint32_t frame_index,
+                                                        uint32_t compare_mode, uint32_t split_x) {
+  const ui::vulkan::VulkanDevice* vd = GetVulkanDevice();
+  const auto& dfn = vd->functions();
+  const VkDevice device = vd->device();
+  const VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  PushImageMemoryBarrier(native_composited_image_, sub, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                         native_composited_layout_, VK_IMAGE_LAYOUT_GENERAL);
+  SubmitBarriers(true);
+  VkDescriptorSet set = native_hud_comp_descriptor_sets_[frame_index];
+  VkDescriptorImageInfo infos[3] = {
+      {swap_sampler_linear_clamp_, scene_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {swap_sampler_linear_clamp_, hud_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {VK_NULL_HANDLE, native_composited_view_, VK_IMAGE_LAYOUT_GENERAL},
+  };
+  VkWriteDescriptorSet writes[3] = {};
+  const VkDescriptorType types[3] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+  for (uint32_t i = 0; i < 3; ++i) {
+    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[i].dstSet = set;
+    writes[i].dstBinding = i;
+    writes[i].descriptorCount = 1;
+    writes[i].descriptorType = types[i];
+    writes[i].pImageInfo = &infos[i];
+  }
+  dfn.vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+  BindExternalComputePipeline(native_hud_comp_pipeline_);
+  deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                   native_hud_comp_pipeline_layout_, 0, 1, &set, 0,
+                                                   nullptr);
+  uint32_t pc[4] = {width, height, compare_mode, split_x};
+  deferred_command_buffer_.CmdVkPushConstants(native_hud_comp_pipeline_layout_,
+                                              VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+  deferred_command_buffer_.CmdVkDispatch((width + 15) / 16, (height + 7) / 8, 1);
+  PushImageMemoryBarrier(native_composited_image_, sub, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  SubmitBarriers(true);
+  native_composited_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+bool VulkanCommandProcessor::EnsureNativeCameraConvert() {
+  if (native_cam_conv_pipeline_ != VK_NULL_HANDLE) return true;
+  const ui::vulkan::VulkanDevice* vd = GetVulkanDevice();
+  const auto& dfn = vd->functions();
+  const VkDevice device = vd->device();
+  VkDescriptorSetLayoutBinding bindings[4] = {};
+  bindings[0] = {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  bindings[1] = {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  bindings[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  bindings[3] = {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  dsl.bindingCount = 4;
+  dsl.pBindings = bindings;
+  if (dfn.vkCreateDescriptorSetLayout(device, &dsl, nullptr, &native_cam_conv_set_layout_) !=
+      VK_SUCCESS) {
+    return false;
+  }
+  VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t) * 2};
+  VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  pl.setLayoutCount = 1;
+  pl.pSetLayouts = &native_cam_conv_set_layout_;
+  pl.pushConstantRangeCount = 1;
+  pl.pPushConstantRanges = &pcr;
+  if (dfn.vkCreatePipelineLayout(device, &pl, nullptr, &native_cam_conv_pipeline_layout_) !=
+      VK_SUCCESS) {
+    return false;
+  }
+  static constexpr const char* kNativeCamConvSource = R"(#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(push_constant) uniform NativeCamPc { uvec2 size; } c;
+layout(set = 0, binding = 0) uniform texture2D src_depth;
+layout(set = 0, binding = 1) uniform texture2D src_motion;
+layout(set = 0, binding = 2, r32f) writeonly uniform image2D dst_depth;
+layout(set = 0, binding = 3, rg16f) writeonly uniform image2D dst_motion;
+void main() {
+  ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(uvec2(px), c.size))) return;
+  float rev_z = texelFetch(src_depth, px, 0).r;
+  vec2 mv = texelFetch(src_motion, px, 0).rg;
+  imageStore(dst_depth, px, vec4(1.0 - rev_z, 0.0, 0.0, 0.0));
+  imageStore(dst_motion, px, vec4(-mv, 0.0, 0.0));
+}
+)";
+  std::vector<uint32_t> spirv;
+  std::string err;
+  if (!CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, kNativeCamConvSource, spirv, err)) {
+    REXGPU_WARN("Failed to compile native camera convert shader: {}", err);
+    return false;
+  }
+  native_cam_conv_pipeline_ = ui::vulkan::util::CreateComputePipeline(
+      vd, native_cam_conv_pipeline_layout_, spirv.data(), spirv.size() * sizeof(uint32_t));
+  if (native_cam_conv_pipeline_ == VK_NULL_HANDLE) return false;
+  VkDescriptorPoolSize pool_sizes[2] = {
+      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 * kMaxFramesInFlight},
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kMaxFramesInFlight},
+  };
+  VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  dp.maxSets = kMaxFramesInFlight;
+  dp.poolSizeCount = 2;
+  dp.pPoolSizes = pool_sizes;
+  if (dfn.vkCreateDescriptorPool(device, &dp, nullptr, &native_cam_conv_descriptor_pool_) !=
+      VK_SUCCESS) {
+    return false;
+  }
+  VkDescriptorSetLayout layouts[kMaxFramesInFlight];
+  for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) layouts[i] = native_cam_conv_set_layout_;
+  VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  dsai.descriptorPool = native_cam_conv_descriptor_pool_;
+  dsai.descriptorSetCount = kMaxFramesInFlight;
+  dsai.pSetLayouts = layouts;
+  return dfn.vkAllocateDescriptorSets(device, &dsai, native_cam_conv_descriptor_sets_) ==
+         VK_SUCCESS;
+}
+
+void VulkanCommandProcessor::DestroyNativeCameraConvert() {
+  const ui::vulkan::VulkanDevice* vd = GetVulkanDevice();
+  if (!vd) return;
+  const auto& dfn = vd->functions();
+  const VkDevice device = vd->device();
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, native_cam_conv_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                                         native_cam_conv_pipeline_layout_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
+                                         native_cam_conv_descriptor_pool_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
+                                         native_cam_conv_set_layout_);
+}
+
+void VulkanCommandProcessor::DispatchNativeCameraConvert(VkImageView src_depth_view,
+                                                         VkImageView src_motion_view,
+                                                         VkImageView dst_depth_view,
+                                                         VkImageView dst_motion_view,
+                                                         uint32_t width, uint32_t height,
+                                                         uint32_t frame_index) {
+  const ui::vulkan::VulkanDevice* vd = GetVulkanDevice();
+  const auto& dfn = vd->functions();
+  const VkDevice device = vd->device();
+  VkDescriptorSet set = native_cam_conv_descriptor_sets_[frame_index];
+  VkDescriptorImageInfo infos[4] = {
+      {VK_NULL_HANDLE, src_depth_view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+      {VK_NULL_HANDLE, src_motion_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {VK_NULL_HANDLE, dst_depth_view, VK_IMAGE_LAYOUT_GENERAL},
+      {VK_NULL_HANDLE, dst_motion_view, VK_IMAGE_LAYOUT_GENERAL},
+  };
+  VkWriteDescriptorSet writes[4] = {};
+  for (uint32_t i = 0; i < 4; ++i) {
+    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[i].dstSet = set;
+    writes[i].dstBinding = i;
+    writes[i].descriptorCount = 1;
+    writes[i].descriptorType =
+        (i < 2) ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[i].pImageInfo = &infos[i];
+  }
+  dfn.vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+  BindExternalComputePipeline(native_cam_conv_pipeline_);
+  deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                   native_cam_conv_pipeline_layout_, 0, 1, &set, 0,
+                                                   nullptr);
+  uint32_t pc[2] = {width, height};
+  deferred_command_buffer_.CmdVkPushConstants(native_cam_conv_pipeline_layout_,
+                                              VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+  deferred_command_buffer_.CmdVkDispatch((width + 7) / 8, (height + 7) / 8, 1);
 }
 
 void VulkanCommandProcessor::WriteSharedMemoryAndEdramDescriptorSet() {
@@ -3282,6 +3790,9 @@ void VulkanCommandProcessor::ResetCachedDrawState() {
 
 void VulkanCommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  NotifyNativeSceneDeviceShutdown();
+  DestroyNativeHudComposite();
+  DestroyNativeCameraConvert();
   StopSubmissionWorker();
 #if defined(REXGLUE_ENABLE_CS_PROBES)
   StopCompletionWorker();
@@ -4372,7 +4883,8 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
   VkImageView swap_texture_view = texture_cache_->RequestSwapTexture(
       frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format,
       &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
-  if (swap_texture_view == VK_NULL_HANDLE) {
+  const bool native_bridge_may_produce = native_3d_bypass_active_.load(std::memory_order_acquire);
+  if (swap_texture_view == VK_NULL_HANDLE && !native_bridge_may_produce) {
     REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
     return;
   }
@@ -4490,19 +5002,25 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
   VkImageView ao_depth_view = VK_NULL_HANDLE;
   if (fh1_native_executor_) {
     hdr_active = ui::vulkan::GetHdrOutputState().active;
-    fh1_native_executor_->SetHudSnapshotEnabled(hdr_active || hud_mask_wanted || scene_fxaa ||
-                                                scene_lut || hudless_wanted || ambient_occlusion);
+    const bool native_bypass = fh1_native_executor_->IsNative3dBypassActive();
+    fh1_native_executor_->SetHudSnapshotEnabled(
+        !native_bypass && (hdr_active || hud_mask_wanted || scene_fxaa || scene_lut ||
+                           hudless_wanted || ambient_occlusion || native_compare_hudless_wanted_ ||
+                           native_compare_hud_wanted_));
     hud_snapshot_view =
-        fh1_native_executor_->TakeHudSnapshot(guest_output_width, guest_output_height);
-    fh1_native_executor_->SetCameraTrackingEnabled(camera_wanted || ambient_occlusion ||
-                                                   REXCVAR_GET(fh1_occlusion_grid));
+        native_bypass ? VK_NULL_HANDLE
+                      : fh1_native_executor_->TakeHudSnapshot(guest_output_width, guest_output_height);
+    fh1_native_executor_->SetCameraTrackingEnabled(
+        !native_bypass &&
+        (camera_wanted || ambient_occlusion || REXCVAR_GET(fh1_occlusion_grid)));
     // UP-1.7: once the object slot image is the guest output's size (made
     // between frames, IssueSwap) and initialised by a camera pass.
     const bool object_motion_wanted =
-        camera_wanted && object_slot_set_binding_ && REXCVAR_GET(present_upscaler_object_motion);
+        !native_bypass && camera_wanted && object_slot_set_binding_ &&
+        REXCVAR_GET(present_upscaler_object_motion);
     // SR-23: the reactive marks are made at the same size.
     const bool reactive_wanted =
-        camera_wanted && object_slot_set_binding_ && ReactiveShadersListed();
+        !native_bypass && camera_wanted && object_slot_set_binding_ && ReactiveShadersListed();
     object_slot_wanted_width_ = object_motion_wanted || reactive_wanted ? guest_output_width : 0;
     object_slot_wanted_height_ = object_motion_wanted || reactive_wanted ? guest_output_height : 0;
     const bool object_slot_image_ready = object_slot_image_initialized_ &&
@@ -4510,11 +5028,11 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
                                          object_slot_image_height_ == guest_output_height;
     fh1_native_executor_->SetObjectMotionEnabled(object_motion_wanted && object_slot_image_ready);
     reactive_marks_enabled_ = reactive_wanted && object_slot_image_ready;
-    fh1_native_executor_->SetJitterPhases(camera_wanted ? presenter->GuestOutputJitterPhases()
-                                                        : 0u);
+    fh1_native_executor_->SetJitterPhases(
+        (!native_bypass && camera_wanted) ? presenter->GuestOutputJitterPhases() : 0u);
     scene_ao_output_width_ = guest_output_width;
     scene_ao_output_height_ = guest_output_height;
-    if (camera_wanted || ambient_occlusion) {
+    if (!native_bypass && (camera_wanted || ambient_occlusion)) {
       VkImageView depth_view =
           fh1_native_executor_->TakeCameraFrame(guest_output_width, guest_output_height, camera);
       if (camera_wanted) camera_depth_view = depth_view;
@@ -4526,13 +5044,150 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
     }
   }
 
+  // Phase 4: Native ForzaTech 3D scene recording + Transmittance-Alpha HUD
+  // pre-gamma composite before ShiftGlue's PWL gamma ramp & VulkanPresenter.
+  system::NativeSceneBridge active_bridge{};
+  bool has_active_bridge = false;
+  {
+    std::lock_guard<std::mutex> lock(native_scene_bridge_mutex_);
+    if (native_scene_bridge_set_ && native_scene_device_notified_ &&
+        native_scene_bridge_.on_prepare_swap) {
+      active_bridge = native_scene_bridge_;
+      has_active_bridge = true;
+    }
+  }
+  system::NativePreSwapResult native_res{};
+  if (has_active_bridge) {
+    const VkImageView hud_trans_view =
+        fh1_native_executor_
+            ? fh1_native_executor_->TakeHudTransmittance(guest_output_width, guest_output_height)
+            : VK_NULL_HANDLE;
+    system::NativePreSwapRequest req{};
+    req.frame_sequence = observation_frame_sequence_;
+    req.width = guest_output_width;
+    req.height = guest_output_height;
+    presenter->GetSurfaceExtent(req.display_surface_width, req.display_surface_height);
+    req.color_format = uint32_t(VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    req.want_motion_vectors = camera_wanted;
+    req.want_depth = camera_wanted;
+    req.has_hud = hud_trans_view != VK_NULL_HANDLE;
+    const uint32_t jitter_phases = camera_wanted ? presenter->GuestOutputJitterPhases() : 0u;
+    if (jitter_phases > 0u) {
+      native_jitter_index_ = (native_jitter_index_ + 1u) % jitter_phases;
+      auto halton = [](uint32_t idx, uint32_t base) -> float {
+        float f = 1.0f, r = 0.0f;
+        while (idx > 0u) {
+          f /= float(base);
+          r += f * float(idx % base);
+          idx /= base;
+        }
+        return r;
+      };
+      req.jitter_x = halton(native_jitter_index_ + 1u, 2u) - 0.5f;
+      req.jitter_y = halton(native_jitter_index_ + 1u, 3u) - 0.5f;
+    }
+    if (active_bridge.on_prepare_swap(active_bridge.user, req, native_res) && native_res.active &&
+        native_res.record_callback && native_res.color_view != 0) {
+      SubmitBarriers(true);
+      bool bracket_native_gpu = false;
+      uint32_t native_query_base = 0u;
+      if (frame_timing_query_pool_ != VK_NULL_HANDLE) {
+        FrameTimingSlot& ts_slot = frame_timing_slots_[frame_current_ % kMaxFramesInFlight];
+        if (ts_slot.started && !ts_slot.submission) {
+          native_query_base =
+              uint32_t(frame_current_ % kMaxFramesInFlight) * kFrameTimingQueriesPerFrame;
+          deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                                       frame_timing_query_pool_,
+                                                       native_query_base + 2u);
+          ts_slot.native_scene_timed = true;
+          bracket_native_gpu = true;
+        }
+      }
+      deferred_command_buffer_.CmdExternalCallback(
+          reinterpret_cast<void (*)(VkCommandBuffer, void*)>(native_res.record_callback),
+          native_res.record_user);
+      if (bracket_native_gpu) {
+        deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                                     frame_timing_query_pool_,
+                                                     native_query_base + 3u);
+        deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                                     frame_timing_query_pool_,
+                                                     native_query_base + 4u);
+        frame_timing_slots_[frame_current_ % kMaxFramesInFlight].present_timed = true;
+      }
+      if (native_res.adapted_luminance > 0.0f && fh1_native_executor_) {
+        fh1_native_executor_->WriteWarmLuminance(native_res.adapted_luminance);
+      }
+      const uint32_t swap_idx = uint32_t(frame_current_ % kMaxFramesInFlight);
+      const VkImageView native_scene_view = reinterpret_cast<VkImageView>(native_res.color_view);
+      native_compare_hudless_wanted_ = (native_res.compare_mode == 2u || native_res.compare_mode == 3u);
+      native_compare_hud_wanted_ = (native_res.compare_mode == 4u || native_res.compare_mode == 5u);
+      const VkImageView compare_xenos_view =
+          (native_res.compare_mode == 4u || native_res.compare_mode == 5u)
+              ? hud_trans_view
+              : ((native_res.compare_mode >= 2u && hud_snapshot_view != VK_NULL_HANDLE)
+                     ? hud_snapshot_view
+                     : swap_texture_view);
+      if (native_res.compare_mode == 0u && native_res.render_width > 0u &&
+          native_res.render_height > 0u) {
+        guest_output_width = native_res.render_width;
+        guest_output_height = native_res.render_height;
+        display_width =
+            native_res.display_width > 0u ? native_res.display_width : native_res.render_width;
+        display_height =
+            native_res.display_height > 0u ? native_res.display_height : native_res.render_height;
+      }
+      if (native_res.suppress_swap_post_aa) {
+        swap_post_effect = SwapPostEffect::kNone;
+      }
+      if ((native_res.compare_mode == 3u || native_res.compare_mode == 5u) &&
+          compare_xenos_view != VK_NULL_HANDLE &&
+          EnsureNativeHudComposite(guest_output_width * 2u, guest_output_height) &&
+          BeginSubmission(true)) {
+        const uint32_t sbs_w = guest_output_width * 2u;
+        DispatchNativeHudComposite(native_scene_view, compare_xenos_view, sbs_w,
+                                   guest_output_height, swap_idx, 3u, guest_output_width);
+        swap_texture_view = native_composited_view_;
+        guest_output_width = sbs_w;
+        display_width = display_width * 2u;
+      } else if (native_res.compare_mode != 0u && compare_xenos_view != VK_NULL_HANDLE &&
+                 EnsureNativeHudComposite(guest_output_width, guest_output_height) &&
+                 BeginSubmission(true)) {
+        const uint32_t split_px =
+            (native_res.compare_mode == 4u && native_res.compare_split <= 0.06f)
+                ? 0u
+                : std::clamp(
+                      uint32_t(float(guest_output_width) * native_res.compare_split), 2u,
+                      guest_output_width > 4u ? guest_output_width - 2u : 2u);
+        DispatchNativeHudComposite(native_scene_view, compare_xenos_view, guest_output_width,
+                                   guest_output_height, swap_idx, native_res.compare_mode,
+                                   split_px);
+        swap_texture_view = native_composited_view_;
+      } else if (!native_res.skip_hud_composite && hud_trans_view != VK_NULL_HANDLE &&
+                 EnsureNativeHudComposite(guest_output_width, guest_output_height) &&
+                 BeginSubmission(true)) {
+        DispatchNativeHudComposite(native_scene_view, hud_trans_view, guest_output_width,
+                                   guest_output_height, swap_idx);
+        swap_texture_view = native_composited_view_;
+      } else {
+        swap_texture_view = native_scene_view;
+      }
+      hud_snapshot_view = native_res.compare_mode != 0u ? swap_texture_view : native_scene_view;
+      swap_source_needs_rb_swap = false;
+      frontbuffer_format = xenos::TextureFormat::k_2_10_10_10;
+    } else if (swap_texture_view == VK_NULL_HANDLE) {
+      REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
+      return;
+    }
+  }
+
   presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, guest_output_width, guest_output_height, display_width, display_height,
        frontbuffer_format, swap_texture_view, swap_post_effect, swap_source_needs_rb_swap,
        hud_snapshot_view, hdr_active, hud_mask_wanted, scene_fxaa, scene_lut, hudless_wanted,
-       camera_depth_view, ao_depth_view,
-       camera](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+       camera_depth_view, ao_depth_view, camera, camera_wanted,
+       native_res](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         // In case the swap command is the only one in the frame.
         if (!BeginSubmission(true)) {
           return false;
@@ -4547,25 +5202,33 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
         const VkDevice device = vulkan_device->device();
 
         uint32_t swap_frame_index = uint32_t(frame_current_ % kMaxFramesInFlight);
+        const bool smaa_requested = swap_post_effect == SwapPostEffect::kSmaa;
         bool use_fxaa = swap_post_effect == SwapPostEffect::kFxaa ||
-                        swap_post_effect == SwapPostEffect::kFxaaExtreme;
+                        swap_post_effect == SwapPostEffect::kFxaaExtreme || smaa_requested;
         const bool fxaa_requested = use_fxaa;
         // The scene-only post (scene_post.cpp) takes the FXAA route through
-        // the FXAA source image and replaces the FXAA pass.
+        // the FXAA source image and replaces the FXAA pass. Single-pass SMAA 1x
+        // also runs in scene_post.cpp (including menus when scene_fxaa is off).
         bool scene_post = false;
         bool scene_lut_ready = false;
         bool scene_ao = false;
-        if (hud_snapshot_view != VK_NULL_HANDLE &&
-            (scene_fxaa || scene_lut || ao_depth_view != VK_NULL_HANDLE) &&
+        const bool smaa_fullscreen = smaa_requested && !scene_fxaa;
+        if (((hud_snapshot_view != VK_NULL_HANDLE &&
+              (scene_fxaa || scene_lut || ao_depth_view != VK_NULL_HANDLE || smaa_requested)) ||
+             smaa_fullscreen) &&
             EnsureSwapScenePost()) {
-          scene_lut_ready = UpdateSceneLut() && scene_lut;
-          scene_ao = ao_depth_view != VK_NULL_HANDLE &&
+          scene_lut_ready = UpdateSceneLut() && scene_lut && hud_snapshot_view != VK_NULL_HANDLE;
+          scene_ao = ao_depth_view != VK_NULL_HANDLE && hud_snapshot_view != VK_NULL_HANDLE &&
                      EnsureSwapAmbientOcclusion(guest_output_width, guest_output_height);
-          scene_post =
-              scene_lut_view_ != VK_NULL_HANDLE && (scene_fxaa || scene_lut_ready || scene_ao);
+          scene_post = scene_lut_view_ != VK_NULL_HANDLE &&
+                       (scene_fxaa || smaa_requested || scene_lut_ready || scene_ao);
         }
         if (scene_fxaa && !scene_post) {
           // No scene in this frame: nothing to antialias but the HUD.
+          use_fxaa = false;
+        }
+        if (smaa_requested && !scene_post) {
+          // SMAA 1x requires the scene_post pipeline.
           use_fxaa = false;
         }
         if (scene_post) use_fxaa = true;
@@ -4840,14 +5503,18 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
                                              guest_output_height, swap_frame_index);
               }
               VkDescriptorSet set = swap_scene_post_descriptor_sets_[swap_frame_index];
+              // Without a HUD snapshot (fullscreen SMAA on menus), bind the swap
+              // texture as the dummy snapshot so Changed() stays false.
+              const VkImageView scene_view =
+                  hud_snapshot_view != VK_NULL_HANDLE ? hud_snapshot_view : swap_texture_view;
               // Without occlusion, its bindings take the snapshot (never read).
-              const VkImageView ao_view = scene_ao ? swap_ao_views_[swap_ao_current_] : hud_snapshot_view;
-              const VkImageView depth_view = scene_ao ? ao_depth_view : hud_snapshot_view;
+              const VkImageView ao_view = scene_ao ? swap_ao_views_[swap_ao_current_] : scene_view;
+              const VkImageView depth_view = scene_ao ? ao_depth_view : scene_view;
               VkDescriptorImageInfo infos[7] = {
                   {swap_sampler_linear_clamp_, swap_fxaa_source_image_view_,
                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                   {VK_NULL_HANDLE, swap_texture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                  {VK_NULL_HANDLE, hud_snapshot_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                  {VK_NULL_HANDLE, scene_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                   {swap_sampler_linear_clamp_, scene_lut_view_,
                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                   {VK_NULL_HANDLE, vulkan_context.image_view(), VK_IMAGE_LAYOUT_GENERAL},
@@ -4897,8 +5564,12 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
               if (scene_ao) constants.flags |= 16u;
               if (scene_ao && REXCVAR_GET(swap_ambient_occlusion_debug)) constants.flags |= 32u;
               if (fxaa_requested) {
-                constants.flags |= 1u;
-                if (swap_post_effect == SwapPostEffect::kFxaaExtreme) constants.flags |= 2u;
+                if (smaa_requested) {
+                  constants.flags |= 64u;
+                } else {
+                  constants.flags |= 1u;
+                  if (swap_post_effect == SwapPostEffect::kFxaaExtreme) constants.flags |= 2u;
+                }
                 if (!scene_fxaa) constants.flags |= 8u;
               }
               if (scene_lut_ready) constants.flags |= 4u;
@@ -5166,8 +5837,46 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
           }
           scene_hdr_pending_ = false;
 
-          // UP-1.3 and UP-1.4: the depth and camera motion beside it.
-          if (camera_depth_view != VK_NULL_HANDLE && EnsureSwapCamera() &&
+          // Phase 4: Native ForzaTech depth + per-pixel motion vector export
+          // for ShiftGlue's temporal upscalers (DLSS, FSR 2, FSR 3.1.4, Native TAA).
+          if (native_res.active && camera_wanted && native_res.depth_view != 0 &&
+              native_res.motion_view != 0 && EnsureNativeCameraConvert() &&
+              vulkan_context.EnsureCameraImages()) {
+            const bool camera_written_before = vulkan_context.camera_ever_written_previously();
+            for (VkImage image : {vulkan_context.depth_image(), vulkan_context.motion_image()}) {
+              PushImageMemoryBarrier(
+                  image, guest_output_subresource_range,
+                  camera_written_before ? ui::vulkan::VulkanPresenter::kGuestOutputInternalStageMask
+                                        : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  camera_written_before ? ui::vulkan::VulkanPresenter::kGuestOutputInternalAccessMask
+                                        : 0,
+                  VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            }
+            SubmitBarriers(true);
+            DispatchNativeCameraConvert(reinterpret_cast<VkImageView>(native_res.depth_view),
+                                        reinterpret_cast<VkImageView>(native_res.motion_view),
+                                        vulkan_context.depth_image_view(),
+                                        vulkan_context.motion_image_view(), guest_output_width,
+                                        guest_output_height, swap_frame_index);
+            for (VkImage image : {vulkan_context.depth_image(), vulkan_context.motion_image()}) {
+              PushImageMemoryBarrier(image, guest_output_subresource_range,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     ui::vulkan::VulkanPresenter::kGuestOutputInternalStageMask,
+                                     VK_ACCESS_SHADER_WRITE_BIT,
+                                     ui::vulkan::VulkanPresenter::kGuestOutputInternalAccessMask,
+                                     VK_IMAGE_LAYOUT_GENERAL,
+                                     ui::vulkan::VulkanPresenter::kGuestOutputInternalLayout);
+            }
+            ui::UpscalerCamera upscaler_camera;
+            upscaler_camera.near_plane = native_res.near_plane;
+            upscaler_camera.far_plane = native_res.far_plane;
+            upscaler_camera.fov_y = native_res.fov_y;
+            upscaler_camera.cut = native_res.cut;
+            upscaler_camera.jitter_x = native_res.jitter_x;
+            upscaler_camera.jitter_y = native_res.jitter_y;
+            vulkan_context.SetCameraWritten(upscaler_camera);
+          } else if (camera_depth_view != VK_NULL_HANDLE && EnsureSwapCamera() &&
               vulkan_context.EnsureCameraImages()) {
             const bool camera_written_before = vulkan_context.camera_ever_written_previously();
             for (VkImage image : {vulkan_context.depth_image(), vulkan_context.motion_image(),
@@ -5498,6 +6207,16 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
                                  ui::vulkan::VulkanPresenter::kGuestOutputInternalLayout);
         }
 
+        // Close Present/Composite GPU timing bracket before submission.
+        if (frame_timing_query_pool_ != VK_NULL_HANDLE) {
+          FrameTimingSlot& pslot = frame_timing_slots_[frame_current_ % kMaxFramesInFlight];
+          if (pslot.started && pslot.present_timed && !pslot.submission) {
+            const uint32_t pbase =
+                uint32_t(frame_current_ % kMaxFramesInFlight) * kFrameTimingQueriesPerFrame;
+            deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                                         frame_timing_query_pool_, pbase + 5u);
+          }
+        }
         // Need to submit all the commands before giving the image back to the
         // presenter so it can submit its own commands for displaying it to the
         // queue, and also need to submit the release barrier.
@@ -5532,12 +6251,21 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
         }
         ++presented_output_frames_;
         return true;
-      });
+      },
+      native_res.pre_scaled_render);
 
   // End the frame even if did not present for any reason (the image refresher
   // was not called), to prevent leaking per-frame resources.
   swap_gpu_timing.End();
   EndSubmission(true);
+  if (has_active_bridge && active_bridge.on_finish_swap) {
+    // Ensure lockstep dual-capture (compare_mode == 3 or 5) has finished async present publication
+    // before waking WaitForDualCaptureReady.
+    if (native_res.active && (native_res.compare_mode == 3u || native_res.compare_mode == 5u)) {
+      AwaitSubmissionWorker();
+    }
+    active_bridge.on_finish_swap(active_bridge.user, observation_frame_sequence_);
+  }
 }
 
 bool VulkanCommandProcessor::PushBufferMemoryBarrier(
@@ -6586,6 +7314,16 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
     return IssueCopy();
   }
 
+  // Fast pre-analysis native 3D bypass skip: FH1 uses zero memexport draws, so
+  // non-HUD / non-UI-RTT draws can return before VS/PS ucode analysis and draw
+  // program lookup.
+  if (fh1_native_executor_ &&
+      fh1_native_executor_->ShouldSkipDrawForNative3dBypass(false, true,
+                                                            active_occlusion_query_.valid)) {
+    fh1_native_executor_->CountEvent("native_3d_bypass_skip_draw");
+    return true;
+  }
+
   // A later tile's draw under fh1_untile_predicated_tiling is dropped further
   // down anyway (the first tile drew its objects over the whole height); the
   // setup between here and there only fed the skipped draw.
@@ -6773,6 +7511,13 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
       }
     }
     memexport_used_pixel = pixel_shader && (pixel_shader->memexport_eM_written() != 0);
+    if (fh1_native_executor_ &&
+        fh1_native_executor_->ShouldSkipDrawForNative3dBypass(
+            memexport_used_vertex || memexport_used_pixel, is_rasterization_done,
+            active_occlusion_query_.valid)) {
+      fh1_native_executor_->CountEvent("native_3d_bypass_skip_draw");
+      return true;
+    }
     template_transfers_before =
         template_stats && fh1_native_executor_ ? fh1_native_executor_->transfer_count() : 0;
     template_uploads_before =
@@ -7286,18 +8031,21 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
   texture_section_skip_allowed_ = unchanged_inputs;
   texture_section_verify_ = unchanged_verify;
   if (frame_dump_ && frame_dump_->recording()) {
-    // Frame dumps: the guest ranges the draw reads.
-    const bool guest_dma_indices = primitive_processing_result.index_buffer_type ==
-                                   PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA;
-    frame_dump_->RecordDrawInputs(
-        used_texture_mask, *vertex_shader,
-        guest_dma_indices ? primitive_processing_result.guest_index_base : 0,
+    // Frame dumps: the guest ranges the draw reads. Guest index buffers are
+    // recorded whatever the host does with them: strips with primitive reset
+    // and other converted index buffers read the same guest bytes.
+    const auto dump_initiator = register_file_->Get<reg::VGT_DRAW_INITIATOR>();
+    const bool guest_dma_indices =
+        dump_initiator.source_select == xenos::SourceSelect::kDMA;
+    const uint32_t index_base = guest_dma_indices ? primitive_processing_result.guest_index_base : 0;
+    const uint32_t index_size =
         guest_dma_indices
-            ? primitive_processing_result.host_draw_vertex_count *
-                  (primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16
+            ? primitive_processing_result.guest_draw_vertex_count *
+                  (dump_initiator.index_size == xenos::IndexFormat::kInt16
                        ? uint32_t(sizeof(uint16_t))
                        : uint32_t(sizeof(uint32_t)))
-            : 0);
+            : 0;
+    frame_dump_->RecordDrawInputs(used_texture_mask, *vertex_shader, index_base, index_size);
   }
 
   DrawCostMark(kCostTextures);
@@ -7341,6 +8089,10 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
     if (pixel_shader) LogPixelConstants(*register_file_, *pixel_shader);
     fh1_native_executor_->MaybeSnapshotBeforeHud(fh1_draw);
     fh1_native_executor_->PrepareTargets(fh1_draw);
+    if (fh1_native_executor_->ShouldSkipDrawForNative3dBypass(
+            fh1_draw.memexport, fh1_draw.rasterization_done, fh1_draw.occlusion_query_active)) {
+      return true;
+    }
     if (!fh1_native_executor_->BindTargets(fh1_render_pass_key)) {
       return draw_fail("fh1_bind_targets");
     }
@@ -8797,6 +9549,11 @@ bool VulkanCommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_addr
 }
 
 bool VulkanCommandProcessor::EndGuestOcclusionQuery(uint32_t sample_count_address) {
+  if (IsNativeFullBypassActive()) {
+    active_occlusion_query_ = {};
+    WriteGuestOcclusionResult(sample_count_address, 0);
+    return true;
+  }
   if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
       !active_occlusion_query_.valid || occlusion_query_pool_ == VK_NULL_HANDLE ||
       occlusion_query_readback_mapping_ == nullptr) {
@@ -9131,12 +9888,25 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     primitive_processor_->BeginSubmission();
 
     texture_cache_->BeginSubmission(GetCurrentSubmission());
-
     if (host_inputs_set_binding_) {
       UploadShaderHostInputNoise();
       if (!scene_ao_clear_ && scene_ao_frame_ + 1 < frame_current_) RecordSceneAoClear();
       RecordSceneCopyClear();
       RecordSceneBloomClear();
+    }
+    if (!is_opening_frame && frame_open_ && frame_timing_query_pool_ != VK_NULL_HANDLE) {
+      FrameTimingSlot& slot = frame_timing_slots_[frame_current_ % kMaxFramesInFlight];
+      if (slot.started && !slot.submission && !slot.sub_open &&
+          slot.submission_count < kMaxTimedSubmissionsPerFrame) {
+        const uint32_t query_base =
+            uint32_t(frame_current_ % kMaxFramesInFlight) * kFrameTimingQueriesPerFrame;
+        const uint32_t q_start =
+            (slot.submission_count == 0u) ? 0u : (6u + (slot.submission_count - 1u) * 2u);
+        deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                                     frame_timing_query_pool_,
+                                                     query_base + q_start);
+        slot.sub_open = true;
+      }
     }
   }
 
@@ -9295,8 +10065,31 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       active_occlusion_query_ = {};
     }
 
-    if (is_closing_frame) {
-      EndFrameGpuTiming();
+    if (frame_open_ && frame_timing_query_pool_ != VK_NULL_HANDLE) {
+      FrameTimingSlot& slot = frame_timing_slots_[frame_current_ % kMaxFramesInFlight];
+      if (slot.started && !slot.submission) {
+        const uint32_t query_base =
+            uint32_t(frame_current_ % kMaxFramesInFlight) * kFrameTimingQueriesPerFrame;
+        if (slot.sub_open && slot.submission_count < kMaxTimedSubmissionsPerFrame) {
+          const uint32_t q_end =
+              (slot.submission_count == 0u) ? 1u : (6u + (slot.submission_count - 1u) * 2u + 1u);
+          deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                                       frame_timing_query_pool_,
+                                                       query_base + q_end);
+          slot.sub_open = false;
+          ++slot.submission_count;
+        } else if (is_closing_frame && slot.submission_count > 0u) {
+          // Exceeded per-frame submission timing cap: extend the final slot's end timestamp.
+          const uint32_t last_idx = slot.submission_count - 1u;
+          const uint32_t q_end = (last_idx == 0u) ? 1u : (6u + (last_idx - 1u) * 2u + 1u);
+          deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                                       frame_timing_query_pool_,
+                                                       query_base + q_end);
+        }
+        if (is_closing_frame) {
+          slot.submission = GetCurrentSubmission();
+        }
+      }
     }
 
     pipeline_cache_->EndSubmission();
@@ -9880,6 +10673,8 @@ void VulkanCommandProcessor::BeginFrameGpuTiming() {
   deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                                frame_timing_query_pool_, query_base);
   slot.started = true;
+  slot.sub_open = true;
+  slot.submission_count = 0;
 }
 
 void VulkanCommandProcessor::EndFrameGpuTiming() {
@@ -9894,6 +10689,8 @@ void VulkanCommandProcessor::EndFrameGpuTiming() {
       uint32_t(frame_current_ % kMaxFramesInFlight) * kFrameTimingQueriesPerFrame;
   deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                                frame_timing_query_pool_, query_base + 1);
+  slot.sub_open = false;
+  if (slot.submission_count == 0u) slot.submission_count = 1u;
   slot.submission = GetCurrentSubmission();
 }
 
@@ -9908,14 +10705,38 @@ void VulkanCommandProcessor::ReadFrameGpuTiming() {
     if (!slot.submission || slot.submission > submission_completed_) {
       continue;
     }
-    uint64_t ticks[kFrameTimingQueriesPerFrame];
+    uint64_t ticks[kFrameTimingQueriesPerFrame]{};
+    uint32_t query_count = slot.present_timed ? 6u : (slot.native_scene_timed ? 4u : 2u);
+    if (slot.submission_count > 1u) {
+      query_count = std::max(query_count, 6u + (slot.submission_count - 1u) * 2u);
+    }
     if (vulkan_device->functions().vkGetQueryPoolResults(
             vulkan_device->device(), frame_timing_query_pool_,
-            slot_index * kFrameTimingQueriesPerFrame, kFrameTimingQueriesPerFrame, sizeof(ticks),
-            ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
-        ticks[1] >= ticks[0]) {
-      PROFILE_GUEST_FRAME_GPU_TIME_NS(int64_t(double(ticks[1] - ticks[0]) * tick_ns));
-      PROFILE_GUEST_FRAME_GPU_TIMING_SAMPLE();
+            slot_index * kFrameTimingQueriesPerFrame, query_count, sizeof(ticks),
+            ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+      uint64_t active_ticks = 0u;
+      bool valid_frame = false;
+      const uint32_t sub_cnt = std::min(slot.submission_count, kMaxTimedSubmissionsPerFrame);
+      for (uint32_t s = 0u; s < sub_cnt; ++s) {
+        const uint32_t qs = (s == 0u) ? 0u : (6u + (s - 1u) * 2u);
+        const uint32_t qe = qs + 1u;
+        if (qe < query_count && ticks[qe] >= ticks[qs]) {
+          active_ticks += (ticks[qe] - ticks[qs]);
+          valid_frame = true;
+        }
+      }
+      if (valid_frame) {
+        PROFILE_GUEST_FRAME_GPU_TIME_NS(int64_t(double(active_ticks) * tick_ns));
+        PROFILE_GUEST_FRAME_GPU_TIMING_SAMPLE();
+        if (slot.native_scene_timed && ticks[3] >= ticks[2]) {
+          PROFILE_NATIVE_SCENE_GPU_TIME_NS(int64_t(double(ticks[3] - ticks[2]) * tick_ns));
+        }
+        if (slot.present_timed && ticks[5] >= ticks[4]) {
+          PROFILE_NATIVE_PRESENT_GPU_TIME_NS(int64_t(double(ticks[5] - ticks[4]) * tick_ns));
+        }
+      } else {
+        PROFILE_NATIVE_GPU_TIMING_DROP();
+      }
     } else {
       PROFILE_NATIVE_GPU_TIMING_DROP();
     }

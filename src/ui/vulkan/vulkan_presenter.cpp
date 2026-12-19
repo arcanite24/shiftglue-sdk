@@ -76,7 +76,14 @@ REXCVAR_DEFINE_INT32(android_present_divisor, 0, "UI/Presenter",
                      "output at the render scale; 1 is the display's size")
     .range(0, 8)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_UINT32(vulkan_android_swapchain_images, 4, "UI/Presenter",
+                      "Android: minimum FIFO swapchain images requested (clamped to the "
+                      "surface's min/max) to avoid SurfaceFlinger acquire stalls at 60-120 Hz")
+    .range(2, 8)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 #endif
+REXCVAR_DECLARE(std::string, present_vsync_mode);
+
 REXCVAR_DEFINE_BOOL(present_upscaler_profile, false, "UI/Presenter",
                     "Time the temporal upscaler on the GPU and log the mean of every 300 "
                     "upscales");
@@ -682,6 +689,9 @@ VulkanUpscaler* VulkanPresenter::GetTemporalUpscaler(const GuestOutputPaintConfi
       break;
     case GuestOutputPaintConfig::Effect::kDlss:
       id = "dlss";
+      break;
+    case GuestOutputPaintConfig::Effect::kTaa:
+      id = "taa";
       break;
     default:
       return nullptr;
@@ -2871,7 +2881,18 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
   }
 
   is_vsync_implicit_out = paint_context_.swapchain_is_fifo;
+  SetSurfaceExtent(paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height);
+  swapchain_vsync_mode_ = REXCVAR_GET(present_vsync_mode);
   return SurfacePaintConnectResult::kSuccess;
+}
+
+namespace {
+std::atomic<uint32_t> g_supported_present_mode_mask{
+    rex::ui::Presenter::kPresentModeFifo};
+}  // namespace
+
+uint32_t VulkanPresenter::GetSupportedPresentModeMask() const {
+  return g_supported_present_mode_mask.load(std::memory_order_relaxed);
 }
 
 void VulkanPresenter::DisconnectPaintingFromSurfaceFromUIThreadImpl() {
@@ -3348,9 +3369,13 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
       REXCVAR_GET(present_frame_generation) != "off" &&
       (surface_capabilities.supportedUsageFlags & frame_generation_usage) ==
           frame_generation_usage;
+  uint32_t requested_images =
+      kSubmissionCount + (frame_generation ? frame_generation_multiplier : 0u);
+#if REX_PLATFORM_ANDROID
+  requested_images = std::max(requested_images, REXCVAR_GET(vulkan_android_swapchain_images));
+#endif
   swapchain_create_info.minImageCount =
-      std::max(kSubmissionCount + (frame_generation ? frame_generation_multiplier : 0u),
-               surface_capabilities.minImageCount);
+      std::max(requested_images, surface_capabilities.minImageCount);
   if (surface_capabilities.maxImageCount) {
     swapchain_create_info.minImageCount =
         std::min(swapchain_create_info.minImageCount, surface_capabilities.maxImageCount);
@@ -3444,35 +3469,51 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   // by name) and otherwise only paces the guest GPU: with it on, the two
   // modes that tear are left out, so the swapchain is mailbox or FIFO, as
   // Direct3D 12 presents without its tearing flag. Unregistered counts as on.
-  // Frame generation always presents in FIFO (G-SYNC and FreeSync still
-  // follow it): with vsync off, immediate presents were spaced only by a CPU
-  // sleep from the submit, not by when either image was done, and the pair
-  // reached the display unevenly (issue #1094: "felt off" next to vsync on).
+  const auto has_mode = [&](VkPresentModeKHR m) {
+    return std::find(present_modes.cbegin(), present_modes.cend(), m) != present_modes.cend();
+  };
+  uint32_t supported_mask = kPresentModeFifo;
+  if (has_mode(VK_PRESENT_MODE_IMMEDIATE_KHR)) supported_mask |= kPresentModeImmediate;
+  if (has_mode(VK_PRESENT_MODE_MAILBOX_KHR)) supported_mask |= kPresentModeMailbox;
+  if (has_mode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) supported_mask |= kPresentModeFifoRelaxed;
+  g_supported_present_mode_mask.store(supported_mask, std::memory_order_relaxed);
+
+  const std::string vsync_mode = REXCVAR_GET(present_vsync_mode);
   const bool vsync = rex::cvar::GetFlagByName("vsync") != "false" || frame_generation;
-  if (!vsync && REXCVAR_GET(vulkan_allow_present_mode_immediate) &&
-      std::find(present_modes.cbegin(), present_modes.cend(), VK_PRESENT_MODE_IMMEDIATE_KHR) !=
-          present_modes.cend()) {
-    // Allowing tearing to reduce latency, and possibly variable refresh rate
-    // (though on Windows with borderless fullscreen, GDI copying is used
-    // instead of independent flip, so it's not supported there).
+  if (vsync_mode == "on") {
+    swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+  } else if (vsync_mode == "off") {
+    if (!frame_generation && has_mode(VK_PRESENT_MODE_IMMEDIATE_KHR)) {
+      swapchain_create_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    } else if (!frame_generation && has_mode(VK_PRESENT_MODE_MAILBOX_KHR)) {
+      swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+    } else if (!frame_generation && has_mode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) {
+      swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    } else {
+      swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    }
+  } else if (vsync_mode == "mailbox") {
+    if (!frame_generation && has_mode(VK_PRESENT_MODE_MAILBOX_KHR)) {
+      swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+    } else {
+      swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    }
+  } else if (vsync_mode == "adaptive") {
+    if (!frame_generation && has_mode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) {
+      swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    } else {
+      swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    }
+  } else if (!vsync && REXCVAR_GET(vulkan_allow_present_mode_immediate) &&
+             has_mode(VK_PRESENT_MODE_IMMEDIATE_KHR)) {
     swapchain_create_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
   } else if (REXCVAR_GET(vulkan_allow_present_mode_mailbox) && !frame_generation &&
-             std::find(present_modes.cbegin(), present_modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) !=
-                 present_modes.cend()) {
-    // UP-4.5: not with frame generation, which needs each of its two images
-    // shown for a refresh; mailbox replaced the generated one or needed a
-    // sleep between them (the Deck, 2026-11-16: 3-5x the late real frames
-    // and the GPU at its top clock).
-    // Allowing dropping frames to reduce latency, but no tearing.
+             has_mode(VK_PRESENT_MODE_MAILBOX_KHR)) {
     swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
   } else if (!vsync && REXCVAR_GET(vulkan_allow_present_mode_fifo_relaxed) &&
-             std::find(present_modes.cbegin(), present_modes.cend(),
-                       VK_PRESENT_MODE_FIFO_RELAXED_KHR) != present_modes.cend()) {
-    // Limiting the frame rate, but lets too long frames cause tearing not to
-    // make the latency even worse.
+             has_mode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) {
     swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
   } else {
-    // Highest latency (but always guaranteed to be available).
     swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
   }
   swapchain_create_info.clipped = VK_TRUE;
@@ -3939,6 +3980,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       (!paint_context_.swapchain_frame_generation_requested ||
        paint_context_.swapchain_frame_generation_multiplier <
            WantedFrameGenerationMultiplier())) {
+    return PaintResult::kNotPresentedConnectionOutdated;
+  }
+  if (REXCVAR_GET(present_vsync_mode) != swapchain_vsync_mode_) {
     return PaintResult::kNotPresentedConnectionOutdated;
   }
   // Begin the submission in place of the one not currently potentially used on

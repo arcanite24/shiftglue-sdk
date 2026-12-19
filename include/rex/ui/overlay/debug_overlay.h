@@ -24,11 +24,36 @@ namespace rex::ui {
 void SetBuildLabel(std::string label);
 std::string GetBuildLabel();
 
+// Optional extra sections rendered inside the F3 debug overlay (e.g., an
+// embedded Shift Engine native renderer telemetry panel). Thread-safe to
+// register/unregister from any host or bridge module.
+using DebugOverlaySectionDrawer = std::function<void()>;
+void RegisterDebugOverlaySection(std::string id, DebugOverlaySectionDrawer drawer);
+void UnregisterDebugOverlaySection(const std::string& id);
+
+class Presenter;
+
 struct FrameStats {
   double frame_time_ms = 0;
   double fps = 0;
   uint64_t frame_count = 0;
 };
+
+struct DebugOverlayFrameMetrics {
+  double shown_fps = 0.0;
+  double real_fps = 0.0;
+  double generated_fps = 0.0;
+  double failed_per_second = 0.0;
+  double source_fps = 0.0;
+  double present_fps = 0.0;
+  double title_speed = 0.0;
+  FrameStats guest{};
+};
+
+// Optional full custom renderer that replaces the legacy auto-resized F3 box.
+using DebugOverlayCustomRenderer =
+    std::function<void(ImGuiIO& io, const DebugOverlayFrameMetrics& metrics, Presenter* presenter)>;
+void SetDebugOverlayCustomRenderer(DebugOverlayCustomRenderer renderer);
 
 class DebugOverlayDialog : public ImGuiDialog {
  public:

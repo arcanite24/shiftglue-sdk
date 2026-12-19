@@ -312,6 +312,8 @@ constexpr const char* kCounterNames[] = {
     "xam_ui_sleep_ns",
     "title_lzx_calls",
     "title_lzx_ns",
+    "native_scene_gpu_time_ns",
+    "native_present_gpu_time_ns",
 };
 static_assert(std::size(kCounterNames) == kNumCounters, "kCounterNames must match CounterId enum");
 
@@ -492,6 +494,8 @@ constexpr bool kIsGauge[] = {
     false,  // kXamUiSleepNs
     false,  // kTitleLzxCalls
     false,  // kTitleLzxNs
+    false,  // kNativeSceneGpuTimeNs
+    false,  // kNativePresentGpuTimeNs
 };
 static_assert(std::size(kIsGauge) == kNumCounters, "kIsGauge must match CounterId enum");
 
@@ -603,17 +607,41 @@ void InjectFrameCost() {
 }
 
 // perf_thread_cpu: threads matched by name and the CPU time each had at the
-// last frame. Linux CPU clocks can be read for any thread of the process by
-// its id (MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)).
+// last frame. Uses CLOCK_SCHED on Linux and QueryThreadCycleTime on Windows.
 namespace {
 constexpr size_t kThreadCpuSlots = 8;
+constexpr size_t kMaxNamedThreads = 96;
+#if REX_PLATFORM_WIN32 && (defined(_M_X64) || defined(__x86_64__))
+double TscTicksPerNsEarly() {
+  static const double rate = [] {
+    LARGE_INTEGER frequency = {}, start = {}, now = {};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    const uint64_t tsc_start = __rdtsc();
+    do {
+      QueryPerformanceCounter(&now);
+    } while (now.QuadPart - start.QuadPart < frequency.QuadPart / 50);
+    const uint64_t tsc_end = __rdtsc();
+    const double ns = double(now.QuadPart - start.QuadPart) * 1e9 / double(frequency.QuadPart);
+    return ns > 0 ? double(tsc_end - tsc_start) / ns : 0.0;
+  }();
+  return rate;
+}
+#endif
+
 struct TrackedThread {
-  int64_t tid;
-  size_t slot;
-  int64_t last_ns;
+  int64_t tid = 0;
+  size_t slot = SIZE_MAX;
+  int64_t last_ns = -1;
+  int64_t last_frame_ns = 0;
+  char name[48] = {};
+#if REX_PLATFORM_WIN32
+  HANDLE handle = nullptr;
+#endif
 };
 std::mutex g_thread_cpu_mutex;
 std::vector<TrackedThread> g_thread_cpu_threads;
+std::atomic<bool> g_all_thread_cpu_tracking{false};
 
 std::vector<std::string> ThreadCpuPrefixes() {
   std::vector<std::string> prefixes;
@@ -629,32 +657,76 @@ std::vector<std::string> ThreadCpuPrefixes() {
   return prefixes;
 }
 
-int64_t ThreadCpuNs(int64_t tid) {
+void CloseThreadHandle(TrackedThread& thread) {
+#if REX_PLATFORM_WIN32
+  if (thread.handle) {
+    CloseHandle(thread.handle);
+    thread.handle = nullptr;
+  }
+#else
+  (void)thread;
+#endif
+}
+
+int64_t ThreadCpuNs(TrackedThread& thread) {
 #if REX_PLATFORM_LINUX
   timespec time = {};
-  const clockid_t clock = clockid_t((~clockid_t(tid) << 3) | 6);
+  const clockid_t clock = clockid_t((~clockid_t(thread.tid) << 3) | 6);
   if (clock_gettime(clock, &time)) return -1;
   return int64_t(time.tv_sec) * 1000000000 + time.tv_nsec;
+#elif REX_PLATFORM_WIN32
+  if (!thread.handle) {
+    thread.handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE,
+                               static_cast<DWORD>(thread.tid));
+    if (!thread.handle) return -1;
+  }
+  if (WaitForSingleObject(thread.handle, 0) == WAIT_OBJECT_0) {
+    CloseThreadHandle(thread);
+    return -1;
+  }
+#if defined(_M_X64) || defined(__x86_64__)
+  ULONG64 cycles = 0;
+  const double rate = TscTicksPerNsEarly();
+  if (rate > 0.0 && QueryThreadCycleTime(thread.handle, &cycles)) {
+    return int64_t(double(cycles) / rate);
+  }
+#endif
+  FILETIME created, exited, kernel, user;
+  if (!GetThreadTimes(thread.handle, &created, &exited, &kernel, &user)) return -1;
+  ULARGE_INTEGER kt{}, ut{};
+  kt.LowPart = kernel.dwLowDateTime;
+  kt.HighPart = kernel.dwHighDateTime;
+  ut.LowPart = user.dwLowDateTime;
+  ut.HighPart = user.dwHighDateTime;
+  return int64_t(kt.QuadPart + ut.QuadPart) * 100;
 #else
-  (void)tid;
+  (void)thread;
   return -1;
 #endif
 }
 
 void SampleThreadCpu() {
+  const bool track_all = g_all_thread_cpu_tracking.load(std::memory_order_relaxed);
   std::array<int64_t, kThreadCpuSlots> sums{};
   {
     std::lock_guard<std::mutex> lock(g_thread_cpu_mutex);
     for (size_t i = 0; i < g_thread_cpu_threads.size();) {
       TrackedThread& thread = g_thread_cpu_threads[i];
-      const int64_t now = ThreadCpuNs(thread.tid);
+      if (!track_all && thread.slot >= kThreadCpuSlots) {
+        thread.last_frame_ns = 0;
+        ++i;
+        continue;
+      }
+      const int64_t now = ThreadCpuNs(thread);
       if (now < 0) {
-        // The thread exited.
+        CloseThreadHandle(thread);
         g_thread_cpu_threads.erase(g_thread_cpu_threads.begin() + i);
         continue;
       }
-      if (thread.last_ns >= 0 && now >= thread.last_ns) sums[thread.slot] += now - thread.last_ns;
+      const int64_t delta = (thread.last_ns >= 0 && now >= thread.last_ns) ? (now - thread.last_ns) : 0;
       thread.last_ns = now;
+      thread.last_frame_ns = delta;
+      if (thread.slot < kThreadCpuSlots) sums[thread.slot] += delta;
       ++i;
     }
   }
@@ -664,23 +736,59 @@ void SampleThreadCpu() {
 }
 }  // namespace
 
+void SetAllThreadCpuTracking(bool enabled) {
+  g_all_thread_cpu_tracking.store(enabled, std::memory_order_relaxed);
+}
+
+size_t GetNamedThreadCpuSnapshot(NamedThreadCpuSample* out, size_t max_count) {
+  if (!out || max_count == 0) return 0;
+  std::lock_guard<std::mutex> lock(g_thread_cpu_mutex);
+  size_t n = 0;
+  for (const TrackedThread& t : g_thread_cpu_threads) {
+    if (n >= max_count) break;
+    if (t.last_frame_ns <= 0 && t.name[0] == '\0') continue;
+    NamedThreadCpuSample& dst = out[n++];
+    std::memcpy(dst.name, t.name, sizeof(dst.name));
+    dst.tid = t.tid;
+    dst.frame_cpu_ns = t.last_frame_ns;
+  }
+  return n;
+}
+
 void NoteNamedThread(int64_t tid, std::string_view name) {
-  // Parsed per call: threads are named rarely, some before the cvars load.
+  if (tid <= 0 || name.empty()) return;
   const std::vector<std::string> prefixes = ThreadCpuPrefixes();
-  if (prefixes.empty() || tid <= 0) return;
+  size_t matched_slot = SIZE_MAX;
   for (size_t slot = 0; slot < prefixes.size(); ++slot) {
     const std::string& prefix = prefixes[slot];
-    if (prefix.empty() || name.substr(0, prefix.size()) != prefix) continue;
-    std::lock_guard<std::mutex> lock(g_thread_cpu_mutex);
-    for (TrackedThread& thread : g_thread_cpu_threads) {
-      if (thread.tid == tid) {
-        thread.slot = slot;
-        return;
-      }
+    if (!prefix.empty() && name.substr(0, prefix.size()) == prefix) {
+      matched_slot = slot;
+      break;
     }
-    g_thread_cpu_threads.push_back({tid, slot, ThreadCpuNs(tid)});
-    REXSYS_INFO("perf_thread_cpu: slot {} tracks thread {} '{}'", slot, tid, name);
-    return;
+  }
+  std::lock_guard<std::mutex> lock(g_thread_cpu_mutex);
+  for (TrackedThread& thread : g_thread_cpu_threads) {
+    if (thread.tid == tid) {
+      const size_t copy_len = std::min(name.size(), sizeof(thread.name) - 1);
+      std::memcpy(thread.name, name.data(), copy_len);
+      thread.name[copy_len] = '\0';
+      if (matched_slot < kThreadCpuSlots) thread.slot = matched_slot;
+      return;
+    }
+  }
+  if (g_thread_cpu_threads.size() >= kMaxNamedThreads && matched_slot >= kThreadCpuSlots) return;
+  TrackedThread entry{};
+  entry.tid = tid;
+  entry.slot = matched_slot;
+  const size_t copy_len = std::min(name.size(), sizeof(entry.name) - 1);
+  std::memcpy(entry.name, name.data(), copy_len);
+  entry.name[copy_len] = '\0';
+  if (matched_slot < kThreadCpuSlots || g_all_thread_cpu_tracking.load(std::memory_order_relaxed)) {
+    entry.last_ns = ThreadCpuNs(entry);
+  }
+  g_thread_cpu_threads.push_back(entry);
+  if (matched_slot < kThreadCpuSlots) {
+    REXSYS_INFO("perf_thread_cpu: slot {} tracks thread {} '{}'", matched_slot, tid, name);
   }
 }
 

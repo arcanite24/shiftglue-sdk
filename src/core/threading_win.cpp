@@ -25,6 +25,7 @@ static_assert(REX_PLATFORM_WIN32, "This file is Windows-only");
 #include <rex/assert.h>
 #include <rex/chrono/chrono_steady_cast.h>
 #include <rex/cvar.h>
+#include <rex/perf/counter.h>
 
 REXCVAR_DEFINE_STRING(host_cpu_simulation, "", "Kernel",
                       "Diagnostics (LS-0.5): run on these logical processors only, a list such as "
@@ -133,6 +134,8 @@ static void set_thread_name_impl(HANDLE thread, const std::string_view name) {
     }
   }
   raise_thread_name_exception(thread, std::string(name));
+  const DWORD tid = (thread == GetCurrentThread()) ? GetCurrentThreadId() : GetThreadId(thread);
+  if (tid != 0) rex::perf::NoteNamedThread(static_cast<int64_t>(tid), name);
 }
 
 void set_current_thread_name(const std::string_view name) {

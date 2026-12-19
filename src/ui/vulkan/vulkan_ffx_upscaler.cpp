@@ -766,6 +766,9 @@ std::vector<std::unique_ptr<VulkanUpscaler>> CreateVulkanUpscalers(
   upscalers.push_back(std::make_unique<VulkanFfxUpscaler>(device, 3));
   upscalers.push_back(std::make_unique<VulkanFfxUpscaler>(device, 2));
 #endif
+  if (std::unique_ptr<VulkanUpscaler> taa = CreateVulkanTaaUpscaler(device)) {
+    upscalers.push_back(std::move(taa));
+  }
   return upscalers;
 }
 

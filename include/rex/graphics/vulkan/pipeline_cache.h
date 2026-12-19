@@ -92,6 +92,7 @@ class VulkanPipelineCache {
   void Shutdown();
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking);
+  uint64_t WaitForBackgroundPrewarm();
   void ShutdownShaderStorage();
   void EndSubmission();
 

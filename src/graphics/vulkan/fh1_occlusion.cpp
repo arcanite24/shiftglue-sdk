@@ -98,7 +98,9 @@ constexpr VkDeviceSize kSlotBytes = rex::system::Fh1OcclusionGrid::kMaxTiles * s
 
 const char* const kOcclusionSource = R"(#version 450
 #extension GL_EXT_samplerless_texture_functions : require
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+// Cooperative 16x16 LDS parallel tile reduction (replaces serial tile*tile loop):
+// one workgroup reduces one output tile in parallel across 256 invocations.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(push_constant) uniform OcclusionConstants {
   uvec2 size;
   uint tile;
@@ -115,26 +117,41 @@ layout(set = 0, binding = 0) uniform texture2DMS depth;
 layout(set = 0, binding = 0) uniform texture2D depth;
 #endif
 layout(set = 0, binding = 1, std430) writeonly buffer Grid { float farthest[]; } grid;
+shared float s_depth[256];
 void main() {
-  uvec2 t = gl_GlobalInvocationID.xy;
+  uvec2 t = gl_WorkGroupID.xy;
   if (t.x >= c.columns || t.y >= c.rows) {
     return;
   }
+  uint tid = gl_LocalInvocationIndex;
   if (c.mode == 2u) {
-    grid.farthest[t.y * c.columns + t.x] = 0.25;
+    if (tid == 0u) {
+      grid.farthest[t.y * c.columns + t.x] = 0.25;
+    }
     return;
   }
   uvec2 p0 = t * c.tile;
   uvec2 p1 = min(p0 + c.tile, c.size);
   float m = c.mode == 1u ? 0.0 : 1.0;
-  for (uint y = p0.y; y < p1.y; ++y) {
-    for (uint x = p0.x; x < p1.x; ++x) {
+  for (uint y = p0.y + gl_LocalInvocationID.y; y < p1.y; y += 16u) {
+    for (uint x = p0.x + gl_LocalInvocationID.x; x < p1.x; x += 16u) {
       // Sample 0 of a multisampled surface.
       float z = texelFetch(depth, ivec2(x, y), 0).r * c.scale;
       m = c.mode == 1u ? max(m, z) : min(m, z);
     }
   }
-  grid.farthest[t.y * c.columns + t.x] = m;
+  s_depth[tid] = m;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      float other = s_depth[tid + stride];
+      s_depth[tid] = c.mode == 1u ? max(s_depth[tid], other) : min(s_depth[tid], other);
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    grid.farthest[t.y * c.columns + t.x] = s_depth[0];
+  }
 }
 )";
 
@@ -289,7 +306,8 @@ void Fh1NativeExecutor::ReduceOcclusionDepth() {
   command_buffer.CmdVkPushConstants(occlusion_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                     sizeof(constants), constants);
   command_processor_.BindExternalComputePipeline(occlusion_pipelines_[surface->samples > 1]);
-  command_buffer.CmdVkDispatch((columns + 7) / 8, (rows + 7) / 8, 1);
+  // One 16x16 workgroup cooperatively reduces each tile in LDS.
+  command_buffer.CmdVkDispatch(columns, rows, 1);
   VkMemoryBarrier to_host = {};
   to_host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
   to_host.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

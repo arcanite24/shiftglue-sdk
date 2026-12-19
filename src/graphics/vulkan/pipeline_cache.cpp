@@ -1130,6 +1130,22 @@ void VulkanPipelineCache::StopBackgroundPrewarm() {
   background_prewarm_.reset();
 }
 
+uint64_t VulkanPipelineCache::WaitForBackgroundPrewarm() {
+  uint64_t completed = 0;
+  if (background_prewarm_) {
+    completed = static_cast<uint64_t>(background_prewarm_->creations.size());
+    for (const auto& thread : background_prewarm_->threads) {
+      rex::thread::Wait(thread.get(), false);
+    }
+    background_prewarm_.reset();
+  }
+  // Flush the compiled GPU driver pipeline cache to disk immediately so
+  // headless AOT precompilation persists even when the process exits without
+  // reaching normal shutdown.
+  SaveVkPipelineCache();
+  return completed;
+}
+
 void VulkanPipelineCache::ShutdownShaderStorage() {
   StopBackgroundPrewarm();
   if (storage_write_thread_) {
@@ -2817,6 +2833,39 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
           regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[color_rt_index]),
           (normalized_color_mask >> (color_rt_index * 4)) & 0b1111,
           description_out.render_targets[color_rt_index]);
+    }
+    // Phase 4: Fixed-function Transmittance-Alpha (T = 1 - opacity) HUD capture
+    // into RGBA16F cleared to (0, 0, 0, T=1.0). Solves standard over, additive
+    // glows (zero black-box occlusion), and src.a==0 opaque plaques with zero
+    // shader edits while preserving stencil-only (color_write_mask==0) clip draws.
+    if (command_processor_.IsFh1NativeHudTransmittanceDraw() &&
+        (description_out.render_pass_key.depth_and_color_used & 0b10)) {
+      PipelineRenderTarget& target = description_out.render_targets[0];
+      if (target.color_write_mask & 0x7) {
+        const bool is_opaque = target.src_color_blend_factor == PipelineBlendFactor::kOne &&
+                               target.dst_color_blend_factor == PipelineBlendFactor::kZero &&
+                               target.color_blend_op == xenos::BlendOp::kAdd;
+        const bool is_additive = target.dst_color_blend_factor == PipelineBlendFactor::kOne &&
+                                 target.color_blend_op == xenos::BlendOp::kAdd;
+        const bool is_multiplicative =
+            target.color_blend_op == xenos::BlendOp::kAdd &&
+            ((target.src_color_blend_factor == PipelineBlendFactor::kZero &&
+              target.dst_color_blend_factor == PipelineBlendFactor::kSrcColor) ||
+             (target.src_color_blend_factor == PipelineBlendFactor::kDstColor &&
+              target.dst_color_blend_factor == PipelineBlendFactor::kZero) ||
+             (target.src_color_blend_factor == PipelineBlendFactor::kZero &&
+              target.dst_color_blend_factor == PipelineBlendFactor::kOneMinusSrcAlpha));
+        target.src_alpha_blend_factor = PipelineBlendFactor::kZero;
+        target.alpha_blend_op = xenos::BlendOp::kAdd;
+        if (is_opaque) {
+          target.dst_alpha_blend_factor = PipelineBlendFactor::kZero;
+        } else if (is_additive || is_multiplicative) {
+          target.dst_alpha_blend_factor = PipelineBlendFactor::kOne;
+        } else {
+          target.dst_alpha_blend_factor = PipelineBlendFactor::kOneMinusSrcAlpha;
+        }
+        target.color_write_mask = 0xF;
+      }
     }
   }
 

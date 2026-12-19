@@ -231,6 +231,8 @@ class Presenter {
       kFsr3,
       // NVIDIA DLSS Super Resolution through NGX (FSR 1 without it).
       kDlss,
+      // Lightweight built-in Karis-weighted TAA / TAA-U (available on every Vulkan GPU).
+      kTaa,
 #endif
       // Snapdragon Game Super Resolution 1 (one spatial pass) where the
       // presenter has it (SupportsGsr), bilinear elsewhere.
@@ -240,7 +242,8 @@ class Presenter {
 #if defined(REX_HAS_FIDELITYFX_SDK)
     // The effects fed to a temporal upscaler provider.
     static constexpr bool IsTemporalEffect(Effect effect) {
-      return effect == Effect::kFsr2 || effect == Effect::kFsr3 || effect == Effect::kDlss;
+      return effect == Effect::kFsr2 || effect == Effect::kFsr3 || effect == Effect::kDlss ||
+             effect == Effect::kTaa;
     }
 #endif
 
@@ -373,7 +376,8 @@ class Presenter {
   // primitives required by the GuestOutputRefreshContext implementation.
   bool RefreshGuestOutput(uint32_t frontbuffer_width, uint32_t frontbuffer_height,
                           uint32_t display_aspect_ratio_x, uint32_t display_aspect_ratio_y,
-                          std::function<bool(GuestOutputRefreshContext& context)> refresher);
+                          std::function<bool(GuestOutputRefreshContext& context)> refresher,
+                          bool pre_scaled_render = false);
   // For a refresher whose GPU work is submitted later on another thread: when
   // set, the step of a refresh that follows the refresher (making the image
   // the next to present, and painting it) is handed to the deferrer instead
@@ -447,6 +451,19 @@ class Presenter {
     float latency_shown_ms = 0.0f;
   };
   virtual PresentStats GetPresentStatsFromUIThread() const { return {}; }
+  // Bitmask of driver-supported Vulkan present modes for the active surface.
+  enum PresentModeBits : uint32_t {
+    kPresentModeImmediate = 1u << 0,
+    kPresentModeFifo = 1u << 1,
+    kPresentModeMailbox = 1u << 2,
+    kPresentModeFifoRelaxed = 1u << 3,
+  };
+  virtual uint32_t GetSupportedPresentModeMask() const { return kPresentModeFifo; }
+  // Thread-safe query of the current physical swapchain/surface extent.
+  void GetSurfaceExtent(uint32_t& width_out, uint32_t& height_out) const {
+    width_out = last_surface_width_.load(std::memory_order_relaxed);
+    height_out = last_surface_height_.load(std::memory_order_relaxed);
+  }
   // UP-1.5: the length of the jitter sequence the game should render with
   // (0: no jitter), for the temporal upscaler's ratio.
   virtual uint32_t GuestOutputJitterPhases() const { return 0; }
@@ -514,6 +531,9 @@ class Presenter {
     uint32_t display_aspect_ratio_x;
     uint32_t display_aspect_ratio_y;
     bool is_8bpc;
+    // True when the renderer already rendered at the target internal render scale
+    // so temporal upscalers should skip redundant pre-downscaling.
+    bool pre_scaled_render = false;
 
     GuestOutputProperties() { SetToInactive(); }
 
@@ -1156,6 +1176,16 @@ class Presenter {
   // presentation requests to prevent adding arbitrary amounts of latency to it.
   // On Android and GTK, this is not needed, the frame rate of draw events is
   // limited to the display refresh rate internally.
+ protected:
+  void SetSurfaceExtent(uint32_t width, uint32_t height) {
+    last_surface_width_.store(width, std::memory_order_relaxed);
+    last_surface_height_.store(height, std::memory_order_relaxed);
+  }
+
+ private:
+  std::atomic<uint32_t> last_surface_width_{0};
+  std::atomic<uint32_t> last_surface_height_{0};
+
 #if REX_PLATFORM_WIN32
   static Microsoft::WRL::ComPtr<IDXGIOutput> GetDXGIOutputForMonitor(IDXGIFactory1* factory,
                                                                      HMONITOR monitor);

@@ -49,6 +49,10 @@ namespace rex::system::d3d_draw {
 struct Description;
 }  // namespace rex::system::d3d_draw
 
+namespace rex::system {
+struct NativeSceneBridge;
+}
+
 namespace rex::graphics {
 
 class GraphicsSystem;
@@ -95,6 +99,7 @@ class CommandProcessor {
     kNone,
     kFxaa,
     kFxaaExtreme,
+    kSmaa,
   };
 
   CommandProcessor(GraphicsSystem* graphics_system, system::KernelState* kernel_state);
@@ -128,6 +133,12 @@ class CommandProcessor {
     fh1_scene_size_.store(width && height ? (height << 16) | width : 0,
                           std::memory_order_relaxed);
   }
+  virtual void SetNativeSceneBridge(const system::NativeSceneBridge* bridge) { (void)bridge; }
+  virtual void SetNative3dBypassActive(bool active) { (void)active; }
+  virtual bool IsNative3dBypassActive() const { return false; }
+  virtual void SetNativeFullBypassActive(bool active) { (void)active; }
+  virtual bool IsNativeFullBypassActive() const { return false; }
+  virtual void WriteFh1WarmLuminance(float adapted_luminance) { (void)adapted_luminance; }
   uint32_t fh1_scene_width() const {
     return fh1_scene_size_.load(std::memory_order_relaxed) & 0xFFFF;
   }
@@ -166,6 +177,7 @@ class CommandProcessor {
   // awaited.
   virtual void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                        bool blocking);
+  virtual uint64_t WaitForShaderStoragePrewarm() { return 0; }
 
   void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2);
   void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2);

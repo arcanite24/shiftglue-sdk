@@ -916,7 +916,32 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
   if (!pending_shared_memory_ranges.empty()) {
     pending_shared_memory_range_pairs.reserve(pending_shared_memory_ranges.size());
     for (const PendingSharedMemoryRange& pending_range : pending_shared_memory_ranges) {
+      if (pending_range.length == 0) continue;
       pending_shared_memory_range_pairs.emplace_back(pending_range.start, pending_range.length);
+    }
+    // Coalesce overlapping/adjacent guest memory ranges before requesting uploads
+    // to eliminate redundant page-watch checks and upload slices on bursts.
+    if (pending_shared_memory_range_pairs.size() > 1) {
+      std::sort(pending_shared_memory_range_pairs.begin(),
+                pending_shared_memory_range_pairs.end(),
+                [](const auto& a, const auto& b) {
+                  return a.first != b.first ? a.first < b.first : a.second > b.second;
+                });
+      size_t write = 0;
+      for (size_t read = 1; read < pending_shared_memory_range_pairs.size(); ++read) {
+        auto& cur = pending_shared_memory_range_pairs[write];
+        const auto& next = pending_shared_memory_range_pairs[read];
+        const uint64_t cur_end = uint64_t(cur.first) + cur.second;
+        const uint64_t next_end = uint64_t(next.first) + next.second;
+        if (next.first <= cur_end) {
+          if (next_end > cur_end) {
+            cur.second = uint32_t(next_end - cur.first);
+          }
+        } else {
+          pending_shared_memory_range_pairs[++write] = next;
+        }
+      }
+      pending_shared_memory_range_pairs.resize(write + 1);
     }
     SharedMemory::UploadKindScope upload_kind(shared_memory(), SharedMemory::UploadKind::kTexture);
     batched_shared_memory_request_succeeded = shared_memory().RequestRanges(

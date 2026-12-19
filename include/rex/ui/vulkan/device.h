@@ -209,6 +209,12 @@ class VulkanDevice {
     bool descriptorBindingSampledImageUpdateAfterBind = false;
     bool descriptorBindingPartiallyBound = false;
     bool descriptorBindingUpdateUnusedWhilePending = false;
+    bool multiDrawIndirect = false;
+    bool drawIndirectFirstInstance = false;
+    bool drawIndirectCount = false;
+    bool shaderSampledImageArrayNonUniformIndexing = false;
+    bool synchronization2 = false;
+    bool textureCompressionBC = false;
     uint32_t maxDescriptorSetUpdateAfterBindSampledImages = 0;
     uint32_t maxDescriptorSetUpdateAfterBindSamplers = 0;
     uint32_t maxPerStageDescriptorUpdateAfterBindSampledImages = 0;
