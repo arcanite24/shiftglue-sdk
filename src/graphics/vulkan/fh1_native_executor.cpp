@@ -2260,8 +2260,9 @@ void Fh1NativeExecutor::ClaimOverwrittenDepthTiles(const SurfaceKey& key,
 bool Fh1NativeExecutor::ShouldSkipDrawForNative3dBypass(bool memexport, bool rasterization_done,
                                                         bool occlusion_query_active) const {
   if (!initialized_ || (!native_3d_bypass_frame_ && !native_full_bypass_frame_)) return false;
-  if (memexport || occlusion_query_active) return false;
+  if (memexport) return false;
   if (native_full_bypass_frame_) return true;
+  if (occlusion_query_active) return false;
   if (!rasterization_done) return true;
   const auto color_info =
       register_file_.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
@@ -3957,9 +3958,18 @@ void Fh1NativeExecutor::OnSwap(uint64_t frame) {
   hud_transmittance_ready_ = hud_transmittance_has_draws_;
   hud_transmittance_has_draws_ = false;
   hud_transmittance_cleared_ = false;
-  native_3d_bypass_frame_ = native_3d_bypass_requested_.load(std::memory_order_acquire);
-  native_full_bypass_frame_ =
-      native_3d_bypass_frame_ && native_full_bypass_requested_.load(std::memory_order_acquire);
+  const bool was_3d_bypass = native_3d_bypass_frame_.load(std::memory_order_relaxed);
+  const bool was_full_bypass = native_full_bypass_frame_.load(std::memory_order_relaxed);
+  const bool now_3d_bypass = native_3d_bypass_requested_.load(std::memory_order_acquire);
+  const bool now_full_bypass =
+      now_3d_bypass && native_full_bypass_requested_.load(std::memory_order_acquire);
+  native_3d_bypass_frame_.store(now_3d_bypass, std::memory_order_release);
+  native_full_bypass_frame_.store(now_full_bypass, std::memory_order_release);
+  if ((was_full_bypass && !now_full_bypass) ||
+      (was_3d_bypass && !now_3d_bypass)) {
+    // Invalidate stale EDRAM / texture cache bindings before Xenos resumes Map/Pause/UI draws.
+    command_processor_.ClearCaches();
+  }
   if (native_3d_bypass_frame_) {
     if (++native_bypass_idle_frames_ == 120u) {
       TrimIdle3dSurfaces();
@@ -3974,10 +3984,14 @@ void Fh1NativeExecutor::OnSwap(uint64_t frame) {
   FinishCameraFrame();
   AdvanceJitter();
   if (!initialized_) return;
-  UpdateOcclusionGrid();
+  if (!native_full_bypass_frame_) {
+    UpdateOcclusionGrid();
+  }
   ApplyCompletedDeferredReadbacks();
   ReleaseRetiredImages(false);
-  UpdateCoarseShading();
+  if (!native_full_bypass_frame_) {
+    UpdateCoarseShading();
+  }
   GpuDrain();
   if (vis_query_pool_ != VK_NULL_HANDLE) {
     if (vis_frame_) {
@@ -4193,11 +4207,11 @@ void Fh1NativeExecutor::DestroyHudTransmittance() {
   hud_transmittance_has_draws_ = false;
 }
 
-VkImageView Fh1NativeExecutor::TakeHudTransmittance(uint32_t width, uint32_t height) {
+VkImageView Fh1NativeExecutor::TakeHudTransmittance(uint32_t /*width*/, uint32_t /*height*/) {
   const bool ready = hud_transmittance_ready_;
   hud_transmittance_ready_ = false;
   if (native_full_bypass_frame_ || !ready || hud_transmittance_.view == VK_NULL_HANDLE ||
-      hud_transmittance_.width < width || hud_transmittance_.height < height) {
+      hud_transmittance_.width == 0 || hud_transmittance_.height == 0) {
     return VK_NULL_HANDLE;
   }
   TransitionForSampling(hud_transmittance_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);

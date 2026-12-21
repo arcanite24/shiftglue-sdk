@@ -595,7 +595,26 @@ void main() {
     return;
   }
   vec3 scene_rgb = texelFetch(u_scene, ivec2(p), 0).rgb;
-  vec4 hud = texelFetch(u_hud, ivec2(p), 0);
+  vec4 hud;
+  if (pc.compare_mode == 0u) {
+    vec2 out_uv = (vec2(p) + 0.5) / vec2(max(pc.extent, uvec2(1u)));
+    ivec2 hud_dim = max(textureSize(u_hud, 0), ivec2(1));
+    float out_aspect = float(pc.extent.x) / max(float(pc.extent.y), 1.0);
+    float hud_aspect = float(hud_dim.x) / max(float(hud_dim.y), 1.0);
+    vec2 hud_uv = out_uv;
+    if (out_aspect > hud_aspect + 0.02) {
+      hud_uv.x = (out_uv.x - 0.5) * (out_aspect / hud_aspect) + 0.5;
+    } else if (hud_aspect > out_aspect + 0.02) {
+      hud_uv.y = (out_uv.y - 0.5) * (hud_aspect / out_aspect) + 0.5;
+    }
+    if (hud_uv.x < 0.0 || hud_uv.x > 1.0 || hud_uv.y < 0.0 || hud_uv.y > 1.0) {
+      hud = vec4(0.0, 0.0, 0.0, 1.0);
+    } else {
+      hud = textureLod(u_hud, hud_uv, 0.0);
+    }
+  } else {
+    hud = texelFetch(u_hud, ivec2(p), 0);
+  }
   if (pc.compare_mode == 4u) {
     if (pc.split_x <= 4u) {
       float diff = clamp(length(abs(scene_rgb - hud.rgb)) * 3.0, 0.0, 1.0);
@@ -2750,7 +2769,8 @@ void VulkanCommandProcessor::SetNative3dBypassActive(bool active) {
 }
 
 bool VulkanCommandProcessor::IsNative3dBypassActive() const {
-  return native_3d_bypass_active_.load(std::memory_order_acquire);
+  return fh1_native_executor_ ? fh1_native_executor_->IsNative3dBypassActive()
+                              : native_3d_bypass_active_.load(std::memory_order_acquire);
 }
 
 void VulkanCommandProcessor::SetNativeFullBypassActive(bool active) {
@@ -2759,7 +2779,8 @@ void VulkanCommandProcessor::SetNativeFullBypassActive(bool active) {
 }
 
 bool VulkanCommandProcessor::IsNativeFullBypassActive() const {
-  return native_full_bypass_active_.load(std::memory_order_acquire);
+  return fh1_native_executor_ ? fh1_native_executor_->IsNativeFullBypassActive()
+                              : native_full_bypass_active_.load(std::memory_order_acquire);
 }
 
 void VulkanCommandProcessor::WriteFh1WarmLuminance(float adapted_luminance) {
@@ -4639,6 +4660,7 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
     req.frame_sequence = observation_frame_sequence_;
     req.width = guest_output_width;
     req.height = guest_output_height;
+    presenter->GetSurfaceExtent(req.display_surface_width, req.display_surface_height);
     req.color_format = uint32_t(VK_FORMAT_A2B10G10R10_UNORM_PACK32);
     req.want_motion_vectors = camera_wanted;
     req.want_depth = camera_wanted;
@@ -4694,13 +4716,27 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
       const VkImageView native_scene_view = reinterpret_cast<VkImageView>(native_res.color_view);
       native_compare_hudless_wanted_ = (native_res.compare_mode == 2u || native_res.compare_mode == 3u);
       const VkImageView compare_xenos_view =
-          (native_res.compare_mode == 4u)
+          (native_res.compare_mode == 4u || native_res.compare_mode == 5u)
               ? hud_trans_view
               : ((native_res.compare_mode >= 2u && hud_snapshot_view != VK_NULL_HANDLE)
                      ? hud_snapshot_view
                      : swap_texture_view);
-      if (native_res.compare_mode == 3u && compare_xenos_view != VK_NULL_HANDLE &&
-          EnsureNativeHudComposite(guest_output_width * 2u, guest_output_height)) {
+      if (native_res.compare_mode == 0u && native_res.render_width > 0u &&
+          native_res.render_height > 0u) {
+        guest_output_width = native_res.render_width;
+        guest_output_height = native_res.render_height;
+        display_width =
+            native_res.display_width > 0u ? native_res.display_width : native_res.render_width;
+        display_height =
+            native_res.display_height > 0u ? native_res.display_height : native_res.render_height;
+      }
+      if (native_res.suppress_swap_post_aa) {
+        swap_post_effect = SwapPostEffect::kNone;
+      }
+      if ((native_res.compare_mode == 3u || native_res.compare_mode == 5u) &&
+          compare_xenos_view != VK_NULL_HANDLE &&
+          EnsureNativeHudComposite(guest_output_width * 2u, guest_output_height) &&
+          BeginSubmission(true)) {
         const uint32_t sbs_w = guest_output_width * 2u;
         DispatchNativeHudComposite(native_scene_view, compare_xenos_view, sbs_w,
                                    guest_output_height, swap_idx, 3u, guest_output_width);
@@ -4708,7 +4744,8 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
         guest_output_width = sbs_w;
         display_width = display_width * 2u;
       } else if (native_res.compare_mode != 0u && compare_xenos_view != VK_NULL_HANDLE &&
-                 EnsureNativeHudComposite(guest_output_width, guest_output_height)) {
+                 EnsureNativeHudComposite(guest_output_width, guest_output_height) &&
+                 BeginSubmission(true)) {
         const uint32_t split_px =
             (native_res.compare_mode == 4u && native_res.compare_split <= 0.06f)
                 ? 0u
@@ -4719,8 +4756,9 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
                                    guest_output_height, swap_idx, native_res.compare_mode,
                                    split_px);
         swap_texture_view = native_composited_view_;
-      } else if (hud_trans_view != VK_NULL_HANDLE &&
-                 EnsureNativeHudComposite(guest_output_width, guest_output_height)) {
+      } else if (!native_res.skip_hud_composite && hud_trans_view != VK_NULL_HANDLE &&
+                 EnsureNativeHudComposite(guest_output_width, guest_output_height) &&
+                 BeginSubmission(true)) {
         DispatchNativeHudComposite(native_scene_view, hud_trans_view, guest_output_width,
                                    guest_output_height, swap_idx);
         swap_texture_view = native_composited_view_;
@@ -5720,13 +5758,19 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
         }
         ++presented_output_frames_;
         return true;
-      });
+      },
+      native_res.pre_scaled_render);
 
   // End the frame even if did not present for any reason (the image refresher
   // was not called), to prevent leaking per-frame resources.
   swap_gpu_timing.End();
   EndSubmission(true);
   if (has_active_bridge && active_bridge.on_finish_swap) {
+    // Ensure lockstep dual-capture (compare_mode == 3 or 5) has finished async present publication
+    // before waking WaitForDualCaptureReady.
+    if (native_res.active && (native_res.compare_mode == 3u || native_res.compare_mode == 5u)) {
+      AwaitSubmissionWorker();
+    }
     active_bridge.on_finish_swap(active_bridge.user, observation_frame_sequence_);
   }
 }
@@ -8946,6 +8990,11 @@ bool VulkanCommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_addr
 }
 
 bool VulkanCommandProcessor::EndGuestOcclusionQuery(uint32_t sample_count_address) {
+  if (IsNativeFullBypassActive()) {
+    active_occlusion_query_ = {};
+    WriteGuestOcclusionResult(sample_count_address, 0);
+    return true;
+  }
   if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
       !active_occlusion_query_.valid || occlusion_query_pool_ == VK_NULL_HANDLE ||
       occlusion_query_readback_mapping_ == nullptr) {
@@ -9946,17 +9995,19 @@ void VulkanCommandProcessor::SubmissionWorkerMain() {
     submission_worker_busy_ = true;
     lock.unlock();
     const auto busy_start = std::chrono::steady_clock::now();
+    int64_t external_callback_ns = 0;
     if (job.tape) {
       ExecuteSubmission(*job.tape, job.command_buffer, job.wait_semaphores, job.wait_stage_masks,
                         job.fence);
+      external_callback_ns = job.tape->last_external_callback_ns();
       job.tape->Reset();
     } else if (job.callback) {
       job.callback();
     }
-    PERF_counter_add(kGpuSubmissionBusyNs,
-                     std::chrono::duration_cast<std::chrono::nanoseconds>(
-                         std::chrono::steady_clock::now() - busy_start)
-                         .count());
+    const int64_t busy_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - busy_start)
+                                .count();
+    PERF_counter_add(kGpuSubmissionBusyNs, std::max<int64_t>(0, busy_ns - external_callback_ns));
     lock.lock();
     if (job.tape) {
       submission_free_tapes_.push_back(std::move(job.tape));

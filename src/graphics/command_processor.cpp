@@ -525,8 +525,10 @@ void CommandProcessor::WorkerThreadMain() {
     {
       const int64_t cpu_ns = perf::CurrentThreadCpuTimeNs();
       if (decoder_cpu_ns && cpu_ns >= decoder_cpu_ns) {
-        PERF_counter_add(kGpuDecoderCpuNs, cpu_ns - decoder_cpu_ns);
+        const int64_t active_ns = std::max<int64_t>(0, (cpu_ns - decoder_cpu_ns) - reg_mem_wait_cpu_ns_);
+        PERF_counter_add(kGpuDecoderCpuNs, active_ns);
       }
+      reg_mem_wait_cpu_ns_ = 0;
       decoder_cpu_ns = cpu_ns;
     }
     uint32_t write_ptr_index = write_ptr_index_.load();
@@ -565,6 +567,8 @@ void CommandProcessor::WorkerThreadMain() {
       if (!record_split_) {
         ReturnFromWait();
       }
+      // Exclude idle ring-buffer spin/wait CPU cycles from kGpuDecoderCpuNs.
+      decoder_cpu_ns = perf::CurrentThreadCpuTimeNs();
       if (!worker_running_ || pending_any_) {
         continue;
       }
@@ -599,6 +603,7 @@ void CommandProcessor::StartRecordThread() {
   record_stop_ = false;
   record_published_ = 0;
   record_completed_ = 0;
+  record_completed_atomic_.store(0, std::memory_order_relaxed);
   record_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state_, 128 * 1024, 0, [this]() {
         RecordThreadMain();
@@ -652,6 +657,7 @@ void CommandProcessor::RecordThreadMain() {
       if (batch) {
         record_free_.push_back(std::move(batch));
         ++record_completed_;
+        record_completed_atomic_.store(record_completed_, std::memory_order_release);
         notify_done = record_sync_waiters_ != 0;
       }
       if (record_queue_.empty() && !record_stop_) {
@@ -2217,6 +2223,95 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
     }
   }
 
+  // Registers safely skippable on the decoder thread during Stage 4 full native bypass:
+  // shader constants (ALU/Fetch/Bool/Loop 0x4000..0x5FFF) and 3D/2D pipeline state (0x2000..0x23FF).
+  // CP/scratch/coherency (<0x2000) and DC_LUT gamma ramp (>=0x6000) are never skipped.
+  auto is_stage4_skippable_regs = [](uint32_t first, uint32_t last) {
+    return (first >= 0x4000u && last < 0x6000u) || (first >= 0x2000u && last < 0x2400u);
+  };
+
+  // Stage 4 full bypass (100x perf): fast-skip pure render/HUD/state indirect buffers at
+  // any depth (>= 1) before decoding constants, shader loads, or draws.
+  if (trace_ib_depth_ >= 1 && IsNativeFullBypassActive() && !d3d_draw_open_ && !probe_mode &&
+      !ib_stats_enabled && !template_stats && !d3d_census_decoder::Active() && count > 0) {
+    const uint32_t* words = memory_->TranslatePhysical<const uint32_t*>(ptr);
+    bool safe = (words != nullptr);
+    uint32_t i = 0;
+    while (safe && i < count) {
+      const uint32_t pkt = rex::byte_swap(words[i]);
+      const uint32_t ptype = pkt >> 30;
+      if (ptype == 2u) {
+        ++i;
+      } else if (ptype == 0u) {
+        const uint32_t n = ((pkt >> 16) & 0x3FFFu) + 1u;
+        const uint32_t base_reg = pkt & 0x7FFFu;
+        const bool one_reg = (pkt & 0x8000u) != 0u;
+        const uint32_t last_reg = one_reg ? base_reg : (base_reg + n - 1u);
+        if (i + 1u + n > count || !is_stage4_skippable_regs(base_reg, last_reg)) {
+          safe = false;
+          break;
+        }
+        i += 1u + n;
+      } else if (ptype == 3u) {
+        const uint32_t opcode = (pkt >> 8) & 0x7Fu;
+        const uint32_t n = ((pkt >> 16) & 0x3FFFu) + 1u;
+        if (i + 1u + n > count) {
+          safe = false;
+          break;
+        }
+        switch (opcode) {
+          case PM4_NOP:
+          case PM4_DRAW_INDX:
+          case PM4_DRAW_INDX_2:
+          case PM4_LOAD_ALU_CONSTANT:
+          case PM4_IM_LOAD:
+          case PM4_IM_LOAD_IMMEDIATE:
+          case PM4_SET_BIN_MASK:
+          case PM4_SET_BIN_MASK_LO:
+          case PM4_SET_BIN_MASK_HI:
+          case PM4_SET_BIN_SELECT:
+          case PM4_SET_BIN_SELECT_LO:
+          case PM4_SET_BIN_SELECT_HI:
+          case PM4_INVALIDATE_STATE:
+          case PM4_WAIT_FOR_IDLE:
+          case PM4_EVENT_WRITE:
+          case PM4_VIZ_QUERY:
+            break;
+          case PM4_SET_CONSTANT: {
+            const uint32_t w0 = rex::byte_swap(words[i + 1u]);
+            const uint32_t ctype = (w0 >> 16) & 0xFFu;
+            if (ctype == 4u) {
+              const uint32_t first = 0x2000u + (w0 & 0x7FFu);
+              const uint32_t last = first + (n > 1u ? n - 2u : 0u);
+              if (last >= 0x2400u) safe = false;
+            } else if (ctype > 4u) {
+              safe = false;
+            }
+            break;
+          }
+          case PM4_SET_CONSTANT2:
+          case PM4_SET_SHADER_CONSTANTS: {
+            const uint32_t w0 = rex::byte_swap(words[i + 1u]);
+            const uint32_t first = w0 & 0xFFFFu;
+            const uint32_t last = first + (n > 1u ? n - 2u : 0u);
+            if (!is_stage4_skippable_regs(first, last)) safe = false;
+            break;
+          }
+          default:
+            safe = false;
+            break;
+        }
+        i += 1u + n;
+      } else {
+        safe = false;
+        break;
+      }
+    }
+    if (safe) {
+      return;
+    }
+  }
+
   // Native 3D bypass (R2.1b): skip pure-3D nested display lists on the decoder
   // thread before decoding their constants, shader loads, and draws. Only
   // triggers when the current decode target is a pure-3D target (not HUD
@@ -2234,9 +2329,10 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
         color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
         color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
     const bool pure_3d_state =
-        mode_control.edram_mode != xenos::EdramMode::kCopy &&
-        (!is_hud_or_ui_fmt ||
-         (mode_control.edram_mode != xenos::EdramMode::kColorDepth && !depth_ctrl.stencil_enable));
+        IsNativeFullBypassActive() ||
+        (mode_control.edram_mode != xenos::EdramMode::kCopy &&
+         (!is_hud_or_ui_fmt ||
+          (mode_control.edram_mode != xenos::EdramMode::kColorDepth && !depth_ctrl.stencil_enable)));
     if (pure_3d_state) {
       const uint32_t* words = memory_->TranslatePhysical<const uint32_t*>(ptr);
       bool safe = (words != nullptr);
@@ -2692,6 +2788,15 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
   }
   uint32_t base_index = (packet & 0x7FFF);
   uint32_t write_one_reg = (packet >> 15) & 0x1;
+  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
+      !d3d_census_decoder::Active()) {
+    const uint32_t last_reg = write_one_reg ? base_index : (base_index + count - 1u);
+    if ((base_index >= 0x4000u && last_reg < 0x6000u) ||
+        (base_index >= 0x2000u && last_reg < 0x2400u)) {
+      reader->AdvanceRead(count * sizeof(uint32_t));
+      return true;
+    }
+  }
   if (d3d_skip_visible_ >= 2 && d3d_census_decoder::Active() && d3d_census_decoder::Visible() &&
       D3dCensusSkippableRange(base_index, write_one_reg ? 1 : count)) {
     // DL-1.1: state of a visible buffer.
@@ -3029,6 +3134,21 @@ bool CommandProcessor::ExecutePacketType3_INTERRUPT(memory::RingBuffer* reader, 
 
   // generate interrupt from the command stream
   uint32_t cpu_mask = reader->ReadAndSwap<uint32_t>();
+  if (record_split_ && IsNativeFullBypassActive() && !session_probe::Enabled() &&
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+      !REXCVAR_GET(gpu_true_fence_completion) && !REXCVAR_GET(gpu_async_fence_completion) &&
+#endif
+      record_batch_->words.empty() && decode_pending_scratch_ == 0u &&
+      record_completed_atomic_.load(std::memory_order_acquire) == record_published_) {
+    for (int n = 0; n < 6; n++) {
+      if (cpu_mask & (1 << n)) {
+        if (graphics_system_) {
+          graphics_system_->DispatchInterruptCallback(1, n);
+        }
+      }
+    }
+    return true;
+  }
   RecordCall([this, cpu_mask, frame = counter_]() {
     if (session_probe::Enabled()) session_probe::Scalar(session_probe::Kind::kGpuInterrupt, 0, cpu_mask);
 #if defined(REXGLUE_ENABLE_CS_PROBES)
@@ -3175,6 +3295,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   bool matched = false;
   bool slept = false;
   std::chrono::steady_clock::time_point wait_start{};
+  int64_t wait_cpu_start_ns = 0;
   uint32_t first_value = 0, last_value = 0;
   do {
     uint32_t value = 0;
@@ -3219,6 +3340,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
     if (!matched) {
       if (wait_start == std::chrono::steady_clock::time_point{}) {
         wait_start = std::chrono::steady_clock::now();
+        wait_cpu_start_ns = perf::CurrentThreadCpuTimeNs();
         first_value = value;
         if (is_memory && REXCVAR_GET(gpu_trace_wait_reg_mem_writers)) {
           static std::atomic<uint32_t> wait_logs{0};
@@ -3284,6 +3406,10 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   } while (!matched);
   if (wait_start != std::chrono::steady_clock::time_point{}) {
     const auto waited = std::chrono::steady_clock::now() - wait_start;
+    const int64_t wait_cpu_end_ns = perf::CurrentThreadCpuTimeNs();
+    if (wait_cpu_start_ns && wait_cpu_end_ns > wait_cpu_start_ns) {
+      reg_mem_wait_cpu_ns_ += (wait_cpu_end_ns - wait_cpu_start_ns);
+    }
     PERF_counter_inc(kGpuRegMemWaitCount);
     if (slept) PERF_counter_inc(kGpuRegMemSleptCount);
     PERF_counter_add(kGpuThreadRegMemWaitNs,
@@ -3428,8 +3554,11 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader
                                                       uint32_t count) {
   // generate an event that creates a write to memory when completed
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
-  // Writeback initiator.
-  PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+  // Writeback initiator (skip during Stage 4 full bypass where no Xenos draws consume it).
+  if (!IsNativeFullBypassActive() || d3d_draw_open_ || replay_probe.capturing ||
+      d3d_census_decoder::Active()) {
+    PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+  }
   if (count == 1) {
     // Just an event flag? Where does this write?
   } else {
@@ -3447,8 +3576,12 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
   uint32_t address = reader->ReadAndSwap<uint32_t>();
   uint32_t value = reader->ReadAndSwap<uint32_t>();
 
-  // Writeback initiator.
-  PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+  // Writeback initiator (skip during Stage 4 full bypass where no Xenos draws consume it).
+  const bool stage4_fast = IsNativeFullBypassActive() && !d3d_draw_open_ &&
+                           !replay_probe.capturing && !d3d_census_decoder::Active();
+  if (!stage4_fast) {
+    PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+  }
   uint32_t data_value;
   if ((initiator >> 31) & 0x1) {
     // Write counter (GPU vblank counter?).
@@ -3460,6 +3593,16 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
   address &= ~0x3;
   data_value = GpuSwap(data_value, endianness);
+  if (record_split_ && stage4_fast && !session_probe::Enabled() &&
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+      !REXCVAR_GET(gpu_true_fence_completion) && !REXCVAR_GET(gpu_async_fence_completion) &&
+#endif
+      record_batch_->words.empty() && decode_pending_scratch_ == 0u &&
+      record_completed_atomic_.load(std::memory_order_acquire) == record_published_) {
+    memory::store(memory_->TranslatePhysical(address), data_value);
+    system::SignalGpuWrite();
+    return true;
+  }
   if (!record_split_) {
 #if defined(REXGLUE_ENABLE_CS_PROBES)
     AwaitGuestGpuCompletionIfRequested();
@@ -3503,8 +3646,11 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* re
   // generate a screen extent event
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
   uint32_t address = reader->ReadAndSwap<uint32_t>();
-  // Writeback initiator.
-  PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+  // Writeback initiator (skip during Stage 4 full bypass).
+  if (!IsNativeFullBypassActive() || d3d_draw_open_ || replay_probe.capturing ||
+      d3d_census_decoder::Active()) {
+    PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+  }
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
   address &= ~0x3;
 
@@ -4124,6 +4270,14 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT(memory::RingBuffer* reade
   uint32_t index = offset_type & 0x7FF;
   uint32_t type = (offset_type >> 16) & 0xFF;
   uint32_t count_registers = count - 1;
+  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
+      !d3d_census_decoder::Active() &&
+      (type <= 3u ||
+       (type == 4u &&
+        (0x2000u + index + (count_registers ? count_registers - 1u : 0u)) < 0x2400u))) {
+    reader->AdvanceRead(count_registers * sizeof(uint32_t));
+    return true;
+  }
   switch (type) {
     case 0:  // ALU
       WriteALURangeFromRing(reader, index, count_registers);
@@ -4152,7 +4306,16 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT2(memory::RingBuffer* read
                                                         uint32_t count) {
   uint32_t offset_type = reader->ReadAndSwap<uint32_t>();
   uint32_t index = offset_type & 0xFFFF;
-  WriteRegisterRangeFromRing(reader, index, count - 1);
+  const uint32_t n = count - 1u;
+  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
+      !d3d_census_decoder::Active()) {
+    const uint32_t last = n ? (index + n - 1u) : index;
+    if ((index >= 0x4000u && last < 0x6000u) || (index >= 0x2000u && last < 0x2400u)) {
+      reader->AdvanceRead(n * sizeof(uint32_t));
+      return true;
+    }
+  }
+  WriteRegisterRangeFromRing(reader, index, n);
   return true;
 }
 
@@ -4166,6 +4329,12 @@ bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer* 
   uint32_t size_dwords = reader->ReadAndSwap<uint32_t>();
   size_dwords &= 0xFFF;
   uint32_t type = (offset_type >> 16) & 0xFF;
+  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
+      !d3d_census_decoder::Active() &&
+      (type <= 3u ||
+       (type == 4u && (0x2000u + index + (size_dwords ? size_dwords - 1u : 0u)) < 0x2400u))) {
+    return true;
+  }
   uint32_t* xlat_address = memory_->TranslatePhysical<uint32_t*>(address);
   if (REXCVAR_GET(gpu_replay_floor_probe)) {
     PERF_counter_inc(kLoadAluConstantPackets);
@@ -4210,7 +4379,16 @@ bool CommandProcessor::ExecutePacketType3_SET_SHADER_CONSTANTS(memory::RingBuffe
                                                                uint32_t packet, uint32_t count) {
   uint32_t offset_type = reader->ReadAndSwap<uint32_t>();
   uint32_t index = offset_type & 0xFFFF;
-  WriteRegisterRangeFromRing(reader, index, count - 1);
+  const uint32_t n = count - 1u;
+  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
+      !d3d_census_decoder::Active()) {
+    const uint32_t last = n ? (index + n - 1u) : index;
+    if ((index >= 0x4000u && last < 0x6000u) || (index >= 0x2000u && last < 0x2400u)) {
+      reader->AdvanceRead(n * sizeof(uint32_t));
+      return true;
+    }
+  }
+  WriteRegisterRangeFromRing(reader, index, n);
   return true;
 }
 
@@ -4230,6 +4408,10 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader, ui
   if (shader_type != xenos::ShaderType::kVertex && shader_type != xenos::ShaderType::kPixel) {
     assert_unhandled_case(shader_type);
     return false;
+  }
+  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
+      !d3d_census_decoder::Active()) {
+    return true;
   }
   if (!record_split_ && d3d_skip_visible_ && d3d_census_decoder::Active() &&
       d3d_census_decoder::Visible()) {
@@ -4347,6 +4529,11 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD_IMMEDIATE(memory::RingBuffer* 
   if (shader_type != xenos::ShaderType::kVertex && shader_type != xenos::ShaderType::kPixel) {
     assert_unhandled_case(shader_type);
     return false;
+  }
+  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
+      !d3d_census_decoder::Active()) {
+    reader->AdvanceRead(size_dwords * sizeof(uint32_t));
+    return true;
   }
   LoadInlineShader(shader_type, uint32_t(reader->read_ptr()),
                    reinterpret_cast<const uint32_t*>(reader->read_ptr()), size_dwords);

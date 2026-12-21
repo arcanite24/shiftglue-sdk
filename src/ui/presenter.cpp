@@ -96,6 +96,12 @@ REXCVAR_DEFINE_BOOL(present_dither, false, "UI/Presenter",
 REXCVAR_DEFINE_BOOL(present_allow_overscan_cutoff, false, "UI/Presenter",
                     "Allow overscan cutoff based on safe area settings");
 
+REXCVAR_DEFINE_STRING(present_vsync_mode, "auto", "UI/Presenter",
+                      "Presentation sync mode: auto (uses vsync cvar), off (VRR/Immediate), "
+                      "on (FIFO VSync), mailbox (Fast Sync), adaptive (FIFO Relaxed)")
+    .allowed({"auto", "off", "on", "mailbox", "adaptive"})
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace {
 using GuestOutputPaintConfig = rex::ui::Presenter::GuestOutputPaintConfig;
 
@@ -506,7 +512,8 @@ void Presenter::PaintFromUIThread(bool force_paint) {
 bool Presenter::RefreshGuestOutput(
     uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
     uint32_t display_aspect_ratio_y,
-    std::function<bool(GuestOutputRefreshContext& context)> refresher) {
+    std::function<bool(GuestOutputRefreshContext& context)> refresher,
+    bool pre_scaled_render) {
   GuestOutputProperties& writable_properties =
       guest_output_properties_[guest_output_mailbox_writable_];
   writable_properties.frontbuffer_width = frontbuffer_width;
@@ -514,6 +521,7 @@ bool Presenter::RefreshGuestOutput(
   writable_properties.display_aspect_ratio_x = display_aspect_ratio_x;
   writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
   writable_properties.is_8bpc = false;
+  writable_properties.pre_scaled_render = pre_scaled_render;
   bool is_active = writable_properties.IsActive();
   const uint32_t mailbox_index = guest_output_mailbox_writable_;
   if (is_active) {
@@ -1071,7 +1079,8 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
         uint32_t temporal_input_height = ffx_last_size.second;
         uint32_t quality_mode_render_width = 0;
         uint32_t quality_mode_render_height = 0;
-        if (QueryTemporalFsrRenderResolutionFromQualityMode(
+        if (!properties.pre_scaled_render &&
+            QueryTemporalFsrRenderResolutionFromQualityMode(
                 output_width_clamped, output_height_clamped, config.GetFsrQualityMode(),
                 quality_mode_render_width, quality_mode_render_height)) {
           quality_mode_render_width =

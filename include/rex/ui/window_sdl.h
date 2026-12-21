@@ -42,6 +42,8 @@ class WindowSDL final : public Window {
 
   void* GetNativeWindowHandle() const override;
   SafeAreaInsets GetSafeAreaInsets() const override;
+  std::vector<DisplayMonitorInfo> EnumerateDisplays() const override;
+  DisplayMonitorInfo GetCurrentDisplayInfo() const override;
   void ApplyConfiguredSizeAndMonitor() override;
   bool SetRelativeMouseMode(bool enable) override;
   bool WarpMouseToCenter(int32_t& x_out, int32_t& y_out) override;

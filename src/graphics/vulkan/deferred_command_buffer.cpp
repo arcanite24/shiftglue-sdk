@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -30,9 +31,11 @@ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& comma
 
 void DeferredCommandBuffer::Reset() {
   command_stream_.clear();
+  last_external_callback_ns_ = 0;
 }
 
 void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+  last_external_callback_ns_ = 0;
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -415,7 +418,13 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kExternalCallback: {
         auto& args = *reinterpret_cast<const ArgsExternalCallback*>(stream);
-        if (args.callback) args.callback(command_buffer, args.user);
+        if (args.callback) {
+          const auto ext_start = std::chrono::steady_clock::now();
+          args.callback(command_buffer, args.user);
+          last_external_callback_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - ext_start)
+                                            .count();
+        }
       } break;
 
       default:

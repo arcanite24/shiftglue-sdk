@@ -152,11 +152,15 @@ class Fh1NativeExecutor {
   void SetNative3dBypassActive(bool active) {
     native_3d_bypass_requested_.store(active, std::memory_order_release);
   }
-  bool IsNative3dBypassActive() const { return native_3d_bypass_frame_; }
+  bool IsNative3dBypassActive() const {
+    return native_3d_bypass_frame_.load(std::memory_order_acquire);
+  }
   void SetNativeFullBypassActive(bool active) {
     native_full_bypass_requested_.store(active, std::memory_order_release);
   }
-  bool IsNativeFullBypassActive() const { return native_full_bypass_frame_; }
+  bool IsNativeFullBypassActive() const {
+    return native_full_bypass_frame_.load(std::memory_order_acquire);
+  }
   bool IsNativeHudTransmittanceDraw() const { return native_hud_transmittance_draw_; }
   bool ShouldSkipDrawForNative3dBypass(bool memexport, bool rasterization_done,
                                        bool occlusion_query_active) const;
@@ -927,9 +931,9 @@ class Fh1NativeExecutor {
   void DestroyHudTransmittance();
   void TrimIdle3dSurfaces();
   std::atomic<bool> native_3d_bypass_requested_{false};
-  bool native_3d_bypass_frame_ = false;
+  std::atomic<bool> native_3d_bypass_frame_{false};
   std::atomic<bool> native_full_bypass_requested_{false};
-  bool native_full_bypass_frame_ = false;
+  std::atomic<bool> native_full_bypass_frame_{false};
   bool native_3d_skip_draw_ = false;
   bool native_hud_transmittance_draw_ = false;
   bool hud_transmittance_cleared_ = false;

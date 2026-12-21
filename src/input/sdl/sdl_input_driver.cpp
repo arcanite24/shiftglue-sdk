@@ -37,6 +37,9 @@
 
 REXCVAR_DEFINE_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Input",
                       "Path to SDL gamecontroller mappings file");
+REXCVAR_DEFINE_BOOL(hid_log_vendor_reports, false, "Input",
+                    "Log raw sibling vendor HID reports (e.g. 8BitDo MI_01/MI_02) for extra-button diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(pad_gyro_steering, false, "Input",
                     "Steer by tilting a controller with motion sensors (DualSense, DualShock 4, "
                     "Switch Pro) like a wheel; adds to the left stick. The touchpad button (or "
@@ -333,6 +336,9 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
 
       // Before the PS5 driver opens a pad, so the LEDs never flash on.
       ApplyPlayerLedHint();
+      // Enable enhanced reports and 8BitDo HIDAPI support so paddles and L4/R4 surface.
+      SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_8BITDO, "1");
+      SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, "1");
 
       // Initialize game controller subsystem
       if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -591,6 +597,44 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   return X_ERROR_SUCCESS;
 }
 
+X_RESULT SDLInputDriver::GetDeviceExtraState(DeviceId id, PadExtraState* out_extra) {
+  assert(sdl_events_initialized_ && SDL_Gamepad_initialized_);
+  if (!out_extra) {
+    return X_ERROR_BAD_ARGUMENTS;
+  }
+  *out_extra = {};
+
+  QueueControllerUpdate();
+  auto guard = DrainAndLock();
+
+  auto controller = FindController(id);
+  if (!controller && wheel_ && wheel_->id == id) {
+    RefreshWheelStateLocked();
+    out_extra->raw_xbuttons = uint16_t(wheel_->state.gamepad.buttons);
+    out_extra->left_trigger = wheel_->state.gamepad.left_trigger;
+    out_extra->right_trigger = wheel_->state.gamepad.right_trigger;
+    return X_ERROR_SUCCESS;
+  }
+  if (!controller) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+
+  uint32_t extra = controller->extra_buttons;
+  uint64_t raw = controller->raw_buttons;
+#if defined(_WIN32)
+  if (controller->vendor_hid && controller->vendor_hid->is_open()) {
+    controller->vendor_hid->Poll(extra, raw, REXCVAR_GET(hid_log_vendor_reports));
+  }
+#endif
+  out_extra->extra_buttons = extra;
+  out_extra->raw_buttons = raw;
+  out_extra->raw_xbuttons = uint16_t(controller->state.gamepad.buttons) |
+                            (controller->guide_held ? uint16_t(X_INPUT_GAMEPAD_GUIDE) : uint16_t(0));
+  out_extra->left_trigger = controller->state.gamepad.left_trigger;
+  out_extra->right_trigger = controller->state.gamepad.right_trigger;
+  return X_ERROR_SUCCESS;
+}
+
 X_RESULT SDLInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) {
   assert(sdl_events_initialized_ && SDL_Gamepad_initialized_);
 
@@ -773,9 +817,12 @@ void SDLInputDriver::HandleEvent(const SDL_Event& event) {
   // Event queue should never be (this) full
   assert(SDL_PeepEvents(nullptr, 0, SDL_PEEKEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) < 0xFFFF);
 
-  // The queue could grow up to 3.5MB since it is never polled.
+  // The queue could grow up to 3.5MB since it is never polled. Flush only
+  // high-rate analog/sensor events so button press/release edges are never dropped.
   if (++sdl_events_unflushed_ > 64) {
-    SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_FINGER_DOWN - 1);
+    SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_JOYSTICK_BALL_MOTION);
+    SDL_FlushEvent(SDL_EVENT_GAMEPAD_AXIS_MOTION);
+    SDL_FlushEvent(SDL_EVENT_GAMEPAD_SENSOR_UPDATE);
     sdl_events_unflushed_ = 0;
   }
 
@@ -817,6 +864,10 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
       OnControllerDeviceButtonChangedLocked(event);
+      break;
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_UP:
+      OnJoystickButtonChangedLocked(event);
       break;
     case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
       OnControllerSensorLocked(event);
@@ -909,6 +960,26 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
         "the game to use a DualSense's own features.");
   }
   UpdateXCapabilities(state);
+  // Record which raw joystick button indices SDL maps to standard gamepad buttons
+  // so unmapped extra buttons (e.g. DInput L4/R4) can be exposed as raw BTN0..63.
+  int binding_count = 0;
+  if (SDL_GamepadBinding** bindings = SDL_GetGamepadBindings(controller, &binding_count)) {
+    for (int i = 0; i < binding_count; ++i) {
+      if (bindings[i] && bindings[i]->input_type == SDL_GAMEPAD_BINDTYPE_BUTTON &&
+          bindings[i]->input.button >= 0 && bindings[i]->input.button < 64) {
+        state.mapped_raw_button_mask |= (uint64_t(1) << bindings[i]->input.button);
+      }
+    }
+    SDL_free(bindings);
+  }
+#if defined(_WIN32)
+  if (state.vendor_id == 0x2DC8) {
+    auto reader = std::make_shared<VendorHidExtraReader>();
+    if (reader->Open(state.vendor_id, state.product_id)) {
+      state.vendor_hid = std::move(reader);
+    }
+  }
+#endif
   controllers_.push_back(state);
 
   const int ordinal = static_cast<int>(controllers_.size()) - 1;
@@ -974,11 +1045,9 @@ void SDLInputDriver::OnControllerDeviceAxisMotionLocked(const SDL_Event& event) 
 }
 
 void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& event) {
-  // Define a lookup table to map between SDL and XInput button codes.
-  // These need to be in the order of the SDL_GamepadButton enum.
-  static constexpr std::array<std::underlying_type<X_INPUT_GAMEPAD_BUTTON>::type, 21>
+  // Standard Xbox 360 buttons (SDL_GAMEPAD_BUTTON_SOUTH .. DPAD_RIGHT).
+  static constexpr std::array<std::underlying_type<X_INPUT_GAMEPAD_BUTTON>::type, 15>
       xbutton_lookup = {
-          // Standard buttons:
           X_INPUT_GAMEPAD_A,
           X_INPUT_GAMEPAD_B,
           X_INPUT_GAMEPAD_X,
@@ -994,17 +1063,6 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
           X_INPUT_GAMEPAD_DPAD_DOWN,
           X_INPUT_GAMEPAD_DPAD_LEFT,
           X_INPUT_GAMEPAD_DPAD_RIGHT,
-          // There are additional buttons only available on some controllers.
-          // For now just assign sensible defaults
-          // Misc:
-          X_INPUT_GAMEPAD_GUIDE,
-          // Xbox Elite paddles:
-          X_INPUT_GAMEPAD_Y,
-          X_INPUT_GAMEPAD_B,
-          X_INPUT_GAMEPAD_X,
-          X_INPUT_GAMEPAD_A,
-          // PS touchpad button
-          X_INPUT_GAMEPAD_GUIDE,
       };
   static_assert(SDL_GAMEPAD_BUTTON_SOUTH == 0);
   static_assert(SDL_GAMEPAD_BUTTON_DPAD_RIGHT == 14);
@@ -1016,14 +1074,6 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
   }
   auto& controller = controllers_.at(*idx);
 
-  uint16_t xbuttons = controller.state.gamepad.buttons;
-  // Lookup the XInput button code.
-  if (event.gbutton.button >= xbutton_lookup.size()) {
-    // A newer SDL Version may have added new buttons.
-    REXLOG_INFO("SDL HID: Unknown button was pressed: {}.", event.gbutton.button);
-    return;
-  }
-  auto xbutton = xbutton_lookup.at(event.gbutton.button);
   // The touchpad (PlayStation) or capture button (Switch) re-centres tilt
   // steering while it is on, and is not passed to the title then.
   if (controller.sensors_on && (event.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD ||
@@ -1034,6 +1084,49 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
                   controller.tilt_rad * 57.2957795f);
     }
     return;
+  }
+
+  // Host-only extra buttons (paddles, MISC1..6, touchpad): route strictly to
+  // controller.extra_buttons so they never leak into X_INPUT_GAMEPAD.buttons.
+  if (event.gbutton.button >= xbutton_lookup.size()) {
+    const bool is_8bitdo_2c = (controller.vendor_id == 0x2DC8 && controller.product_id == 0x310A);
+    uint32_t extra_bit = 0;
+    switch (event.gbutton.button) {
+      case SDL_GAMEPAD_BUTTON_MISC1: extra_bit = kPadExtraMisc1; break;
+      case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1:
+        extra_bit = is_8bitdo_2c ? kPadExtraR4 : kPadExtraRightPaddle1;
+        break;
+      case SDL_GAMEPAD_BUTTON_LEFT_PADDLE1:
+        extra_bit = is_8bitdo_2c ? kPadExtraL4 : kPadExtraLeftPaddle1;
+        break;
+      case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2: extra_bit = kPadExtraRightPaddle2; break;
+      case SDL_GAMEPAD_BUTTON_LEFT_PADDLE2: extra_bit = kPadExtraLeftPaddle2; break;
+      case SDL_GAMEPAD_BUTTON_TOUCHPAD: extra_bit = kPadExtraTouchpad; break;
+      case SDL_GAMEPAD_BUTTON_MISC2:
+        extra_bit = is_8bitdo_2c ? kPadExtraL4 : kPadExtraMisc2;
+        break;
+      case SDL_GAMEPAD_BUTTON_MISC3:
+        extra_bit = is_8bitdo_2c ? kPadExtraR4 : kPadExtraMisc3;
+        break;
+      case SDL_GAMEPAD_BUTTON_MISC4: extra_bit = kPadExtraMisc4; break;
+      case SDL_GAMEPAD_BUTTON_MISC5: extra_bit = kPadExtraMisc5; break;
+      case SDL_GAMEPAD_BUTTON_MISC6: extra_bit = kPadExtraMisc6; break;
+      default:
+        REXLOG_INFO("SDL HID: Unknown button was pressed: {}.", event.gbutton.button);
+        return;
+    }
+    if (event.gbutton.down) {
+      controller.extra_buttons |= extra_bit;
+    } else {
+      controller.extra_buttons &= ~extra_bit;
+    }
+    return;
+  }
+
+  uint16_t xbuttons = controller.state.gamepad.buttons;
+  auto xbutton = xbutton_lookup.at(event.gbutton.button);
+  if (xbutton == X_INPUT_GAMEPAD_GUIDE) {
+    controller.guide_held = event.gbutton.down;
   }
   // Pressed or released?
   if (event.gbutton.down) {
@@ -1046,6 +1139,26 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
   }
   controller.state.gamepad.buttons = xbuttons;
   controller.state_changed = true;
+}
+
+void SDLInputDriver::OnJoystickButtonChangedLocked(const SDL_Event& event) {
+  auto idx = GetControllerIndexFromInstanceID(event.jbutton.which);
+  if (!idx) {
+    return;
+  }
+  if (event.jbutton.button >= 64) {
+    return;
+  }
+  auto& controller = controllers_.at(*idx);
+  const uint64_t bit = uint64_t(1) << event.jbutton.button;
+  if (controller.mapped_raw_button_mask & bit) {
+    return;
+  }
+  if (event.jbutton.down) {
+    controller.raw_buttons |= bit;
+  } else {
+    controller.raw_buttons &= ~bit;
+  }
 }
 
 void SDLInputDriver::OnControllerSensorLocked(const SDL_Event& event) {

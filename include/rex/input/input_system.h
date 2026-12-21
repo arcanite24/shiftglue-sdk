@@ -55,6 +55,13 @@ class InputSystem : public system::IInputSystem {
   /// active callback blocks the guest's input, and without keyboard-and-mouse
   /// emulation (host UI reads the keyboard through window events).
   X_RESULT GetHostPadState(uint32_t user_index, X_INPUT_STATE* out_state);
+  /// Merged physical extra/raw button state (paddles, L4/R4, MISC1..6, touchpad,
+  /// unmapped BTN0..63, raw Xbox buttons & triggers) for host UI & bind capture.
+  X_RESULT GetHostPadExtraState(uint32_t user_index, PadExtraState* out_extra);
+  /// Suppresses host pad-chord triggers while an interactive bind prompt is recording.
+  void SetChordCaptureSuppressed(bool suppressed) {
+    chord_capture_suppressed_.store(suppressed, std::memory_order_relaxed);
+  }
   X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration);
   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
 
@@ -116,6 +123,7 @@ class InputSystem : public system::IInputSystem {
   dualsense::CarTelemetry telemetry_;
   std::chrono::steady_clock::time_point telemetry_time_ = {};
   std::atomic<bool> feedback_driving_{true};
+  std::atomic<bool> chord_capture_suppressed_{false};
 };
 
 /// Create a default InputSystem with SDL + NOP drivers.

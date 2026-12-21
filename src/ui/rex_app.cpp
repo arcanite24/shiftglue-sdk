@@ -424,15 +424,25 @@ bool ReXApp::SetupPresentation() {
   window_->AddListener(this);
   window_->AddInputListener(this, 0);
 
-  if (REXCVAR_GET(fullscreen)) {
-    window_->SetFullscreen(true);
+  {
+    const std::string mode = REXCVAR_GET(display_mode);
+    const bool start_fs = (mode == "borderless" || mode == "fullscreen") &&
+                          (!rex::cvar::HasNonDefaultValue("fullscreen") || REXCVAR_GET(fullscreen) ||
+                           rex::cvar::HasNonDefaultValue("display_mode"));
+    if (start_fs) {
+      window_->SetFullscreen(true);
+    }
   }
   rex::cvar::RegisterChangeCallback("fullscreen", [this](std::string_view, std::string_view value) {
-    if (window_) {
-      window_->SetFullscreen(rex::string::from_string<bool>(value, false));
-    }
+    const bool fs = rex::string::from_string<bool>(value, false);
+    app_context().CallInUIThreadDeferred([this, fs] {
+      if (window_) {
+        window_->SetFullscreen(fs);
+      }
+    });
   });
-  for (const char* name : {"window_width", "window_height", "monitor"}) {
+  for (const char* name :
+       {"window_width", "window_height", "monitor", "display_mode", "host_display_refresh_rate"}) {
     rex::cvar::RegisterChangeCallback(name, [this](std::string_view, std::string_view) {
       // Deferred: the callback runs under the cvar registry lock, and a size
       // change arrives as two writes.

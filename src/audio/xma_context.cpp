@@ -1120,6 +1120,24 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   }
 
   if (!IsValidFrameSize(packet_info.current_frame_size_)) {
+    // Retail XMA2 packets (e.g. FH1 radio FSB streams) can end with trailing 0x0000
+    // padding or 0x7FFF terminators after valid frames even when the packet header's
+    // frame count claims another frame. Once past the packet's first frame, treat
+    // zero/max-length terminators as end-of-packet and advance cleanly without stalling.
+    if (packet_info.frame_count_ > 0 &&
+        relative_offset > std::max(kBitsPerPacketHeader, packet_first_frame_offset) &&
+        (packet_info.current_frame_size_ == 0 ||
+         packet_info.current_frame_size_ == xma::kMaxFrameLength)) {
+      XmaPacketHandle next_packet;
+      uint32_t next_input_offset =
+          GetNextPacketReadOffset(data, next_packet_index, current_input_packet_count, &next_packet);
+      if ((next_packet.valid() && next_packet.buffer_index != data->current_buffer) ||
+          !next_packet.valid()) {
+        SwapInputBuffer(data);
+      }
+      data->input_buffer_read_offset = next_input_offset;
+      return;
+    }
     AssembledXmaPayload invalid_frame;
     invalid_frame.status = packet_info.current_frame_size_ == 0
                                ? XmaPayloadStatus::kZeroLength

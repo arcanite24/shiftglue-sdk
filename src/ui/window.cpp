@@ -35,6 +35,16 @@ REXCVAR_DEFINE_INT32(window_height, 0, "UI/Window",
 // above apply live the same way, through ApplyConfiguredSizeAndMonitor.
 REXCVAR_DEFINE_BOOL(fullscreen, true, "UI/Window", "Start the window in fullscreen mode");
 
+REXCVAR_DEFINE_STRING(display_mode, "borderless", "UI/Window",
+                      "Display presentation mode: windowed, borderless, fullscreen (exclusive)")
+    .allowed({"windowed", "borderless", "fullscreen"})
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_DOUBLE(host_display_refresh_rate, 0.0, "UI/Window",
+                      "Target refresh rate in Hz for exclusive fullscreen (0 = desktop native)")
+    .range(0.0, 500.0)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_INT32(monitor, 0, "UI/Window",
                      "Monitor index to display on (0 = default, 1 = primary, 2 = "
                      "second monitor, etc.)")

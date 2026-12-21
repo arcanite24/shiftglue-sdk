@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include <rex/input/input_driver.h>
+#include <rex/input/sdl/hid_direct.h>
 #include <rex/input/sdl/wheel_mapping.h>
 #include <rex/input/xinputd_ffb.h>
 
@@ -63,6 +65,7 @@ class SDLInputDriver final : public InputDriver,
 
   void EnumerateDevices(std::vector<DeviceInfo>& out) override;
   X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override;
+  X_RESULT GetDeviceExtraState(DeviceId id, PadExtraState* out_extra) override;
   X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t flags,
                                  X_INPUT_CAPABILITIES* out_caps) override;
   X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) override;
@@ -122,6 +125,14 @@ class SDLInputDriver final : public InputDriver,
     float tilt_rad = 0.0f;  // counter-clockwise roll seen from the player
     float tilt_centre_rad = 0.0f;
     uint64_t gyro_timestamp_ns = 0;
+    // Host-only extra/raw buttons (paddles, L4/R4, MISC1..6, touchpad, unmapped joystick buttons).
+    uint32_t extra_buttons = 0;
+    uint64_t raw_buttons = 0;
+    uint64_t mapped_raw_button_mask = 0;
+    bool guide_held = false;
+#if defined(_WIN32)
+    std::shared_ptr<VendorHidExtraReader> vendor_hid;
+#endif
   };
 
   // A joystick opened raw for the wheel: the steering base or a device one of
@@ -182,6 +193,7 @@ class SDLInputDriver final : public InputDriver,
   void OnControllerDeviceRemovedLocked(const SDL_Event& event);
   void OnControllerDeviceAxisMotionLocked(const SDL_Event& event);
   void OnControllerDeviceButtonChangedLocked(const SDL_Event& event);
+  void OnJoystickButtonChangedLocked(const SDL_Event& event);
   void OnControllerSensorLocked(const SDL_Event& event);
   void UpdateSensorsLocked(ControllerState& controller);
   // Slack triggers and the player colour; `stop_rumble` also stops the

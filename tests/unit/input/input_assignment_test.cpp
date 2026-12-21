@@ -5,8 +5,12 @@
 #include <memory>
 #include <vector>
 
+#include <rex/cvar.h>
 #include <rex/input/device_assignment.h>
 #include <rex/input/input_system.h>
+#include <rex/input/nop/nop_input_driver.h>
+#include <rex/input/pad_remap.h>
+#include <rex/ui/keybinds.h>
 
 // The X_STATUS_* / X_ERROR_* macros cast through these unqualified, so
 // FakeDriver cannot match the base class signatures without them.
@@ -66,6 +70,24 @@ class FakeDriver final : public InputDriver {
     states_[static_cast<DeviceId>(id)].gamepad.buttons = buttons;
   }
 
+  void SetExtra(uint64_t id, uint32_t extra_buttons, uint64_t raw_buttons = 0) {
+    auto& e = extras_[static_cast<DeviceId>(id)];
+    e.extra_buttons = extra_buttons;
+    e.raw_buttons = raw_buttons;
+  }
+
+  X_RESULT GetDeviceExtraState(DeviceId id, rex::input::PadExtraState* out_extra) override {
+    auto it = states_.find(id);
+    if (it == states_.end()) {
+      return X_ERROR_DEVICE_NOT_CONNECTED;
+    }
+    *out_extra = extras_[id];
+    out_extra->raw_xbuttons = uint16_t(it->second.gamepad.buttons);
+    out_extra->left_trigger = it->second.gamepad.left_trigger;
+    out_extra->right_trigger = it->second.gamepad.right_trigger;
+    return X_ERROR_SUCCESS;
+  }
+
   void QueueKeystroke(uint64_t id, uint16_t vk) {
     X_INPUT_KEYSTROKE ks = {};
     ks.virtual_key = vk;
@@ -112,6 +134,7 @@ class FakeDriver final : public InputDriver {
  private:
   std::vector<DeviceInfo> devices_;
   std::map<DeviceId, X_INPUT_STATE> states_;
+  std::map<DeviceId, rex::input::PadExtraState> extras_;
   std::map<DeviceId, X_INPUT_KEYSTROKE> keystrokes_;
 };
 
@@ -262,4 +285,105 @@ TEST_CASE("A synthetic device does not push the first pad off guest user 0", "[i
   REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
   REQUIRE(static_cast<uint16_t>(state.gamepad.buttons) == X_INPUT_GAMEPAD_B);
   REQUIRE(system->GetState(1, &state) == X_ERROR_DEVICE_NOT_CONNECTED);
+}
+
+TEST_CASE("ParsePadChord and MatchPadChordTerm support paddles, L4/R4, raw buttons and alternatives",
+          "[input]") {
+  using namespace rex::input;
+  const auto terms = ParsePadChord("L4, BACK+RB, BTN14+LT");
+  REQUIRE(terms.size() == 3);
+  REQUIRE(FormatPadChordTerm(terms[0]) == "L4");
+  REQUIRE(FormatPadChordTerm(terms[1]) == "RB+BACK");
+  REQUIRE(FormatPadChordTerm(terms[2]) == "BTN14+LT");
+  REQUIRE(FormatPadChordDisplay("L4,BACK+RB") == "L4 / RB + BACK");
+
+  PadExtraState s = {};
+  REQUIRE_FALSE(MatchPadChordTerm(terms[0], s));
+  s.extra_buttons = kPadExtraL4;
+  REQUIRE(MatchPadChordTerm(terms[0], s));
+  REQUIRE_FALSE(MatchPadChordTerm(terms[1], s));
+
+  s = {};
+  s.raw_buttons = (uint64_t(1) << 14);
+  s.left_trigger = 128;
+  REQUIRE(MatchPadChordTerm(terms[2], s));
+  REQUIRE(ParsePadChord("INVALID_TOKEN").empty());
+}
+
+TEST_CASE("Extra buttons trigger host chords without leaking into guest X_INPUT_STATE", "[input]") {
+  using namespace rex::input;
+  auto owned = std::make_unique<FakeDriver>();
+  FakeDriver* driver = owned.get();
+  auto system = std::make_unique<InputSystem>(nullptr);
+  system->AddDriver(std::move(owned));
+  system->SetDeviceAssignment(std::make_unique<SlotAssignment>());
+
+  driver->Add(1);
+  driver->SetButtons(1, X_INPUT_GAMEPAD_A);
+  driver->SetExtra(1, kPadExtraL4, uint64_t(1) << 15);
+
+  PadExtraState extra = {};
+  REQUIRE(system->GetHostPadExtraState(0, &extra) == X_ERROR_SUCCESS);
+  REQUIRE((extra.extra_buttons & kPadExtraL4) != 0);
+  REQUIRE((extra.raw_buttons & (uint64_t(1) << 15)) != 0);
+  REQUIRE((extra.raw_xbuttons & X_INPUT_GAMEPAD_A) != 0);
+
+  // Guest state still sees A untouched while L4 is pressed and bound.
+  rex::cvar::SetFlagByName("pad_chord_renderer_toggle", "L4");
+  X_INPUT_STATE state = {};
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  REQUIRE(static_cast<uint16_t>(state.gamepad.buttons) == X_INPUT_GAMEPAD_A);
+
+  // Suppression pauses chord firing during interactive capture without touching extra state.
+  system->SetChordCaptureSuppressed(true);
+  REQUIRE(system->GetHostPadExtraState(0, &extra) == X_ERROR_SUCCESS);
+  REQUIRE((extra.extra_buttons & kPadExtraL4) != 0);
+  system->SetChordCaptureSuppressed(false);
+  rex::cvar::SetFlagByName("pad_chord_renderer_toggle", "");
+}
+
+TEST_CASE("Pad chord fires strictly once per press even with NopInputDriver and idle pads",
+          "[input]") {
+  using namespace rex::input;
+  auto owned = std::make_unique<FakeDriver>();
+  FakeDriver* driver = owned.get();
+  auto system = std::make_unique<InputSystem>(nullptr);
+  system->AddDriver(std::move(owned));
+  system->AddDriver(std::make_unique<NopInputDriver>(nullptr));
+  system->SetDeviceAssignment(std::make_unique<SharedAssignment>());
+
+  driver->Add(1);  // active pad
+  driver->Add(2);  // second idle physical pad
+
+  int fire_count = 0;
+  rex::ui::RegisterBind("bind_renderer_toggle", "", "Test toggle", [&] { ++fire_count; });
+  rex::cvar::SetFlagByName("pad_chord_renderer_toggle", "L4");
+
+  // Ensure initial released state.
+  X_INPUT_STATE state = {};
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  REQUIRE(fire_count == 0);
+
+  // Hold L4 across 20 consecutive polls (guest + host): must fire strictly once!
+  driver->SetExtra(1, kPadExtraL4, 0);
+  for (int i = 0; i < 20; ++i) {
+    REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+    REQUIRE(system->GetHostPadState(0, &state) == X_ERROR_SUCCESS);
+  }
+  REQUIRE(fire_count == 1);
+
+  // Release L4, poll, then press a second time: must fire a second time and no more.
+  driver->SetExtra(1, 0, 0);
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  driver->SetExtra(1, kPadExtraL4, 0);
+  for (int i = 0; i < 10; ++i) {
+    REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  }
+  REQUIRE(fire_count == 2);
+
+  // Release while leaving capture clean.
+  driver->SetExtra(1, 0, 0);
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  rex::cvar::SetFlagByName("pad_chord_renderer_toggle", "");
+  rex::ui::UnregisterBind("bind_renderer_toggle");
 }

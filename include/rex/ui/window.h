@@ -16,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <rex/platform.h>
 #include <rex/ui/menu_item.h>
@@ -151,6 +152,25 @@ class Window {
     kAutoHidden,
     kHidden,
   };
+
+  struct DisplayModeInfo {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    float refresh_hz = 0.0f;
+  };
+
+  struct DisplayMonitorInfo {
+    uint32_t index = 0;  // 1-based display index matching `monitor` cvar.
+    std::string name;
+    uint32_t desktop_width = 0;
+    uint32_t desktop_height = 0;
+    float desktop_refresh_hz = 0.0f;
+    bool is_primary = false;
+    std::vector<DisplayModeInfo> modes;
+  };
+
+  virtual std::vector<DisplayMonitorInfo> EnumerateDisplays() const { return {}; }
+  virtual DisplayMonitorInfo GetCurrentDisplayInfo() const { return {}; }
 
   static std::unique_ptr<Window> Create(WindowedAppContext& app_context,
                                         const std::string_view title,

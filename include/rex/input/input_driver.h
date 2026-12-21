@@ -39,6 +39,24 @@ class InputDriver {
   virtual void EnumerateDevices(std::vector<DeviceInfo>& out) = 0;
 
   virtual X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) = 0;
+  virtual X_RESULT GetDeviceExtraState(DeviceId id, PadExtraState* out_extra) {
+    if (!out_extra) {
+      return X_ERROR_BAD_ARGUMENTS;
+    }
+    *out_extra = {};
+    X_INPUT_STATE state = {};
+    const bool prev = host_read_;
+    host_read_ = true;
+    const X_RESULT result = GetDeviceState(id, &state);
+    host_read_ = prev;
+    if (result != X_ERROR_SUCCESS) {
+      return result;
+    }
+    out_extra->raw_xbuttons = uint16_t(state.gamepad.buttons);
+    out_extra->left_trigger = state.gamepad.left_trigger;
+    out_extra->right_trigger = state.gamepad.right_trigger;
+    return X_ERROR_SUCCESS;
+  }
   virtual X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t flags,
                                          X_INPUT_CAPABILITIES* out_caps) = 0;
   virtual X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) = 0;

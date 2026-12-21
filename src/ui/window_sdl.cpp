@@ -229,8 +229,7 @@ bool WindowSDL::OpenImpl() {
   MoveToConfiguredMonitor();
 
   if (IsFullscreen()) {
-    // Borderless desktop fullscreen (a NULL display mode is SDL3's default).
-    SDL_SetWindowFullscreen(sdl_window_, true);
+    ApplyNewFullscreen();
   }
 #if REX_PLATFORM_MAC
   CFPreferencesSetAppValue(CFSTR("ApplePressAndHoldEnabled"), kCFBooleanFalse,
@@ -398,6 +397,8 @@ void WindowSDL::ApplyConfiguredSizeAndMonitor() {
   if (!sdl_window_) {
     return;
   }
+  const std::string mode = REXCVAR_GET(display_mode);
+  const bool want_fullscreen = (mode == "borderless" || mode == "fullscreen");
   // A fullscreen window keeps this as its windowed size.
 #if REX_PLATFORM_MAC
   SDL_SetWindowSize(sdl_window_, int(ResolveWindowWidth(default_logical_width_)),
@@ -407,19 +408,122 @@ void WindowSDL::ApplyConfiguredSizeAndMonitor() {
                     int(SizeToPhysical(ResolveWindowHeight(default_logical_height_))));
 #endif
   if (REXCVAR_GET(monitor) > 0) {
+    if (IsFullscreen()) {
+      SDL_SetWindowFullscreen(sdl_window_, false);
+    }
     MoveToConfiguredMonitor();
-  } else if (!IsFullscreen()) {
+  } else if (!want_fullscreen) {
     const SDL_DisplayID display = SDL_GetDisplayForWindow(sdl_window_);
     SDL_SetWindowPosition(sdl_window_, SDL_WINDOWPOS_CENTERED_DISPLAY(display),
                           SDL_WINDOWPOS_CENTERED_DISPLAY(display));
   }
+  SetFullscreen(want_fullscreen);
+  if (want_fullscreen) {
+    ApplyNewFullscreen();
+  }
+}
+
+std::vector<Window::DisplayMonitorInfo> WindowSDL::EnumerateDisplays() const {
+  std::vector<DisplayMonitorInfo> out;
+  int display_count = 0;
+  SDL_DisplayID* displays = SDL_GetDisplays(&display_count);
+  if (!displays || display_count <= 0) {
+    if (displays) SDL_free(displays);
+    return out;
+  }
+  const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+  out.reserve(size_t(display_count));
+  for (int i = 0; i < display_count; ++i) {
+    const SDL_DisplayID id = displays[i];
+    DisplayMonitorInfo info;
+    info.index = uint32_t(i + 1);
+    const char* raw_name = SDL_GetDisplayName(id);
+    info.name = raw_name && *raw_name ? std::string(raw_name)
+                                      : ("Display " + std::to_string(i + 1));
+    info.is_primary = (id == primary);
+    if (const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(id)) {
+      info.desktop_width = uint32_t(std::max(0, desk->w));
+      info.desktop_height = uint32_t(std::max(0, desk->h));
+      info.desktop_refresh_hz = desk->refresh_rate;
+    }
+    int mode_count = 0;
+    if (SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(id, &mode_count)) {
+      for (int m = 0; m < mode_count; ++m) {
+        if (!modes[m] || modes[m]->w <= 0 || modes[m]->h <= 0) continue;
+        DisplayModeInfo dm;
+        dm.width = uint32_t(modes[m]->w);
+        dm.height = uint32_t(modes[m]->h);
+        dm.refresh_hz = modes[m]->refresh_rate;
+        const bool dup = std::any_of(info.modes.begin(), info.modes.end(), [&](const DisplayModeInfo& e) {
+          return e.width == dm.width && e.height == dm.height &&
+                 std::fabs(e.refresh_hz - dm.refresh_hz) < 0.5f;
+        });
+        if (!dup) info.modes.push_back(dm);
+      }
+      SDL_free(modes);
+    }
+    out.push_back(std::move(info));
+  }
+  SDL_free(displays);
+  return out;
+}
+
+Window::DisplayMonitorInfo WindowSDL::GetCurrentDisplayInfo() const {
+  const auto all = EnumerateDisplays();
+  if (all.empty()) return {};
+  SDL_DisplayID active = sdl_window_ ? SDL_GetDisplayForWindow(sdl_window_) : SDL_GetPrimaryDisplay();
+  int display_count = 0;
+  SDL_DisplayID* displays = SDL_GetDisplays(&display_count);
+  size_t found = 0;
+  if (displays) {
+    for (int i = 0; i < display_count && size_t(i) < all.size(); ++i) {
+      if (displays[i] == active) {
+        found = size_t(i);
+        break;
+      }
+    }
+    SDL_free(displays);
+  }
+  return all[found];
 }
 
 void WindowSDL::ApplyNewFullscreen() {
   if (!sdl_window_) {
     return;
   }
-  SDL_SetWindowFullscreen(sdl_window_, IsFullscreen());
+  if (!IsFullscreen()) {
+    SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
+    SDL_SetWindowFullscreen(sdl_window_, false);
+    return;
+  }
+  const std::string mode = REXCVAR_GET(display_mode);
+  if (mode == "fullscreen") {
+    const SDL_DisplayID display = SDL_GetDisplayForWindow(sdl_window_);
+    int req_w = REXCVAR_GET(window_width);
+    int req_h = REXCVAR_GET(window_height);
+    if (req_w <= 0 || req_h <= 0) {
+      if (const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(display)) {
+        req_w = desk->w;
+        req_h = desk->h;
+      }
+    }
+    const float req_hz = float(REXCVAR_GET(host_display_refresh_rate));
+    SDL_DisplayMode closest = {};
+    if (req_w > 0 && req_h > 0 &&
+        SDL_GetClosestFullscreenDisplayMode(display, req_w, req_h, req_hz, true, &closest)) {
+      if (!SDL_SetWindowFullscreenMode(sdl_window_, &closest)) {
+        REXLOG_WARN("Exclusive fullscreen {}x{}@{:.1f}Hz failed ({}); falling back to borderless",
+                    closest.w, closest.h, closest.refresh_rate, SDL_GetError());
+        SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
+      }
+    } else {
+      SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
+    }
+  } else {
+    // Borderless desktop fullscreen (NULL display mode).
+    SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
+  }
+  SDL_SetWindowFullscreen(sdl_window_, true);
 }
 
 void WindowSDL::ApplyNewTitle() {

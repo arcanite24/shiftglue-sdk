@@ -100,4 +100,30 @@ struct X_INPUT_KEYSTROKE {
 };
 static_assert_size(X_INPUT_KEYSTROKE, 8);
 
+// Host-only extra controller buttons beyond Xbox 360 X_INPUT_GAMEPAD_BUTTON.
+// Never sent into X_INPUT_STATE so binding them has zero leak into guest games.
+enum PadExtraButton : uint32_t {
+  kPadExtraRightPaddle1 = 1u << 0,   // SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1 (P1)
+  kPadExtraLeftPaddle1 = 1u << 1,    // SDL_GAMEPAD_BUTTON_LEFT_PADDLE1  (P2)
+  kPadExtraRightPaddle2 = 1u << 2,   // SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2 (P3)
+  kPadExtraLeftPaddle2 = 1u << 3,    // SDL_GAMEPAD_BUTTON_LEFT_PADDLE2  (P4)
+  kPadExtraMisc1 = 1u << 4,          // Share / Capture / Mic
+  kPadExtraMisc2 = 1u << 5,          // Extra shoulder/back (e.g. 8BitDo L4/R4)
+  kPadExtraMisc3 = 1u << 6,
+  kPadExtraMisc4 = 1u << 7,
+  kPadExtraMisc5 = 1u << 8,
+  kPadExtraMisc6 = 1u << 9,
+  kPadExtraTouchpad = 1u << 10,      // PlayStation touchpad click
+  kPadExtraL4 = 1u << 11,            // Dedicated L4 back/top-shoulder button
+  kPadExtraR4 = 1u << 12,            // Dedicated R4 back/top-shoulder button
+};
+
+struct PadExtraState {
+  uint32_t extra_buttons = 0;  // PadExtraButton bitmask
+  uint64_t raw_buttons = 0;    // Unmapped joystick / vendor HID buttons (BTN0..BTN63)
+  uint16_t raw_xbuttons = 0;   // Physical X_INPUT_GAMEPAD_BUTTON bits (incl. GUIDE)
+  uint8_t left_trigger = 0;
+  uint8_t right_trigger = 0;
+};
+
 }  // namespace rex::input
