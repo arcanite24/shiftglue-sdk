@@ -467,6 +467,38 @@ bool build_crxor(BuilderContext& ctx) {
   return true;
 }
 
+bool build_crclr(BuilderContext& ctx) {
+  // crclr crD (simplified mnemonic for crxor crD, crD, crD): CR[crD] = 0
+  uint32_t crD = ctx.insn.operands[0];
+  ctx.println("\t{}.{} = 0;", ctx.cr(crD / 4), crBitName(crD));
+  return true;
+}
+
+bool build_crset(BuilderContext& ctx) {
+  // crset crD (simplified mnemonic for creqv crD, crD, crD): CR[crD] = 1
+  uint32_t crD = ctx.insn.operands[0];
+  ctx.println("\t{}.{} = 1;", ctx.cr(crD / 4), crBitName(crD));
+  return true;
+}
+
+bool build_crmove(BuilderContext& ctx) {
+  // crmove crD, crA (simplified mnemonic for cror crD, crA, crA): CR[crD] = CR[crA]
+  uint32_t crD = ctx.insn.operands[0];
+  uint32_t crA = ctx.insn.operands[1];
+  ctx.println("\t{}.{} = {}.{};", ctx.cr(crD / 4), crBitName(crD), ctx.cr(crA / 4),
+              crBitName(crA));
+  return true;
+}
+
+bool build_crnot(BuilderContext& ctx) {
+  // crnot crD, crA (simplified mnemonic for crnor crD, crA, crA): CR[crD] = !CR[crA]
+  uint32_t crD = ctx.insn.operands[0];
+  uint32_t crA = ctx.insn.operands[1];
+  ctx.println("\t{}.{} = !{}.{};", ctx.cr(crD / 4), crBitName(crD), ctx.cr(crA / 4),
+              crBitName(crA));
+  return true;
+}
+
 bool build_rotld(BuilderContext& ctx) {
   // rotld rA, rS, rB: rldcl with no mask.
   ctx.println("\t{}.u64 = __builtin_rotateleft64({}.u64, {}.u8 & 0x3F);",

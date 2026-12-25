@@ -203,6 +203,26 @@ bool build_bnectr(BuilderContext& ctx) {
   return true;
 }
 
+bool build_bnsctr(BuilderContext& ctx) {
+  ctx.println("\tif (!{}.so) {{", ctx.cr(ctx.insn.operands[0]));
+  if (ctx.config().callProbes)
+    ctx.println("\t\tREX_PROBE_INDIRECT(0x{:08X}, {}.u32);", ctx.base, ctx.ctr());
+  ctx.println("\t\tREX_CALL_INDIRECT_FUNC({}.u32);", ctx.ctr());
+  ctx.println("\t\treturn;");
+  ctx.println("\t}}");
+  return true;
+}
+
+bool build_bsoctr(BuilderContext& ctx) {
+  ctx.println("\tif ({}.so) {{", ctx.cr(ctx.insn.operands[0]));
+  if (ctx.config().callProbes)
+    ctx.println("\t\tREX_PROBE_INDIRECT(0x{:08X}, {}.u32);", ctx.base, ctx.ctr());
+  ctx.println("\t\tREX_CALL_INDIRECT_FUNC({}.u32);", ctx.ctr());
+  ctx.println("\t\treturn;");
+  ctx.println("\t}}");
+  return true;
+}
+
 //=============================================================================
 // Decrement Counter and Branch
 //=============================================================================
@@ -260,6 +280,48 @@ bool build_bdzf(BuilderContext& ctx) {
       ctx, ctx.insn.operands[1],
       fmt::format("{}.u32 == 0 && !{}.{}", ctx.ctr(), ctx.cr(ctx.insn.operands[0] / 4), bit),
       "bdzf");
+  return true;
+}
+
+bool build_bdzt(BuilderContext& ctx) {
+  auto bit = crBitName(ctx.insn.operands[0]);
+  ctx.println("\t--{}.u64;", ctx.ctr());
+  emitBranchWithBoundsCheck(
+      ctx, ctx.insn.operands[1],
+      fmt::format("{}.u32 == 0 && {}.{}", ctx.ctr(), ctx.cr(ctx.insn.operands[0] / 4), bit),
+      "bdzt");
+  return true;
+}
+
+bool build_bdnzflr(BuilderContext& ctx) {
+  auto bit = crBitName(ctx.insn.operands[0]);
+  ctx.println("\t--{}.u64;", ctx.ctr());
+  ctx.println("\tif ({}.u32 != 0 && !{}.{}) return;", ctx.ctr(), ctx.cr(ctx.insn.operands[0] / 4),
+              bit);
+  return true;
+}
+
+bool build_bdnztlr(BuilderContext& ctx) {
+  auto bit = crBitName(ctx.insn.operands[0]);
+  ctx.println("\t--{}.u64;", ctx.ctr());
+  ctx.println("\tif ({}.u32 != 0 && {}.{}) return;", ctx.ctr(), ctx.cr(ctx.insn.operands[0] / 4),
+              bit);
+  return true;
+}
+
+bool build_bdzflr(BuilderContext& ctx) {
+  auto bit = crBitName(ctx.insn.operands[0]);
+  ctx.println("\t--{}.u64;", ctx.ctr());
+  ctx.println("\tif ({}.u32 == 0 && !{}.{}) return;", ctx.ctr(), ctx.cr(ctx.insn.operands[0] / 4),
+              bit);
+  return true;
+}
+
+bool build_bdztlr(BuilderContext& ctx) {
+  auto bit = crBitName(ctx.insn.operands[0]);
+  ctx.println("\t--{}.u64;", ctx.ctr());
+  ctx.println("\tif ({}.u32 == 0 && {}.{}) return;", ctx.ctr(), ctx.cr(ctx.insn.operands[0] / 4),
+              bit);
   return true;
 }
 

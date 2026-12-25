@@ -104,11 +104,15 @@ bool build_xoris(BuilderContext& ctx);
 // Conditional Register operations
 bool build_crand(BuilderContext& ctx);
 bool build_crandc(BuilderContext& ctx);
+bool build_crclr(BuilderContext& ctx);
 bool build_creqv(BuilderContext& ctx);
+bool build_crmove(BuilderContext& ctx);
 bool build_crnand(BuilderContext& ctx);
 bool build_crnor(BuilderContext& ctx);
+bool build_crnot(BuilderContext& ctx);
 bool build_cror(BuilderContext& ctx);
 bool build_crorc(BuilderContext& ctx);
+bool build_crset(BuilderContext& ctx);
 bool build_crxor(BuilderContext& ctx);
 
 // Equivalence (XNOR)
@@ -171,15 +175,22 @@ bool build_blrl(BuilderContext& ctx);
 bool build_bctr(BuilderContext& ctx);
 bool build_bctrl(BuilderContext& ctx);
 bool build_bnectr(BuilderContext& ctx);
+bool build_bnsctr(BuilderContext& ctx);
+bool build_bsoctr(BuilderContext& ctx);
 
 // Decrement counter and branch
 bool build_bdz(BuilderContext& ctx);
 bool build_bdzf(BuilderContext& ctx);
+bool build_bdzflr(BuilderContext& ctx);
 bool build_bdzlr(BuilderContext& ctx);
+bool build_bdzt(BuilderContext& ctx);
+bool build_bdztlr(BuilderContext& ctx);
 bool build_bdnz(BuilderContext& ctx);
 bool build_bdnzf(BuilderContext& ctx);
+bool build_bdnzflr(BuilderContext& ctx);
 bool build_bdnzlr(BuilderContext& ctx);
 bool build_bdnzt(BuilderContext& ctx);
+bool build_bdnztlr(BuilderContext& ctx);
 
 // Conditional branch (eq)
 bool build_beq(BuilderContext& ctx);

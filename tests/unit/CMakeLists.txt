@@ -30,6 +30,7 @@ add_executable(unit_tests
     input/dualsense_test.cpp
     input/xinputd_ffb_test.cpp
     codegen/codegen_writer_test.cpp
+    codegen/fm4_opcodes_and_scanner_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
     codegen/host_local_lr_test.cpp

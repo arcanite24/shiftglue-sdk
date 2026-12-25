@@ -349,7 +349,7 @@ TEST_CASE("Pad chord fires strictly once per press even with NopInputDriver and 
   FakeDriver* driver = owned.get();
   auto system = std::make_unique<InputSystem>(nullptr);
   system->AddDriver(std::move(owned));
-  system->AddDriver(std::make_unique<NopInputDriver>(nullptr));
+  system->AddDriver(std::make_unique<rex::input::nop::NopInputDriver>(nullptr, 0));
   system->SetDeviceAssignment(std::make_unique<SharedAssignment>());
 
   driver->Add(1);  // active pad

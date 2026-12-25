@@ -261,6 +261,8 @@ BoundsInfo scanForBounds(const FunctionScanner& scanner, guest_addr_t bctr_addre
   constexpr int MAX_SCAN = 64;
 
   u8 cr_field = 0xFF;  // CR field from conditional branch
+  u8 scan_index_reg = expected_index_reg;
+  u32 implicit_count = 0;  // Tightest clrlwi mask bound seen so far (0 = none)
 
   for (int i = 1; i <= MAX_SCAN; ++i) {
     guest_addr_t addr = bctr_address - (i * 4);
@@ -307,8 +309,10 @@ BoundsInfo scanForBounds(const FunctionScanner& scanner, guest_addr_t bctr_addre
 
     // Look for rlwinm that sets the index register with a mask
     // clrlwi rD, rS, n = rlwinm rD, rS, 0, n, 31
-    // This bounds the value to 2^(32-n) - 1 entries
-    if (instr.opcode == Opcode::rlwinm && instr.M.RA == expected_index_reg) {
+    // This bounds the value to 2^(32-n) - 1 entries, but a tighter cmplwi
+    // check often precedes it (e.g. cmplwi r3, 5; bgt default; clrlwi r3, r3, 24).
+    // Record implicit_count and keep scanning so min(implicit_count, cmplwi_count) wins.
+    if (instr.opcode == Opcode::rlwinm && instr.M.RA == scan_index_reg) {
       u8 sh = instr.M.SH;
       u8 mb = instr.M.MB;
       u8 me = instr.M.ME;
@@ -317,17 +321,15 @@ BoundsInfo scanForBounds(const FunctionScanner& scanner, guest_addr_t bctr_addre
       // The mask clears leftmost MB bits, so max value = 2^(32-MB) - 1
       // Entry count = max value + 1 = 2^(32-MB)
       if (sh == 0 && me == 31 && mb > 0 && mb < 32) {
-        u32 implicit_count = 1u << (32 - mb);
+        u32 mask_count = 1u << (32 - mb);
         REXCODEGEN_TRACE(
-            "  [0x{:08X}] Found clrlwi/rlwinm r{}, ..., {} -> {} entries (implicit mask)", addr,
-            static_cast<u32>(expected_index_reg), mb, implicit_count);
+            "  [0x{:08X}] Found clrlwi/rlwinm r{}, r{}, {} -> {} entries (implicit mask)", addr,
+            static_cast<u32>(instr.M.RA), static_cast<u32>(instr.M.RS), mb, mask_count);
 
         // Only accept if count is reasonable (2-256 entries)
-        if (implicit_count >= 2 && implicit_count <= 256) {
-          bounds.maxEntries = implicit_count;
-          bounds.indexReg = expected_index_reg;
-          bounds.found = true;
-          break;  // Implicit bounds are definitive
+        if (mask_count >= 2 && mask_count <= 256) {
+          implicit_count = (implicit_count == 0) ? mask_count : std::min(implicit_count, mask_count);
+          scan_index_reg = instr.M.RS;
         }
       }
     }
@@ -347,12 +349,11 @@ BoundsInfo scanForBounds(const FunctionScanner& scanner, guest_addr_t bctr_addre
 
       // Prefer register match, accept CR-only match as fallback
       bool cr_matches = (cr_field != 0xFF && cmp_cr == cr_field);
-      bool reg_matches = (cmp_ra == expected_index_reg);
+      bool reg_matches = (cmp_ra == scan_index_reg);
 
-      // CRITICAL: Reject very small immediates (0 or 1) even if register matches
-      // These are likely unrelated comparisons (checking for zero/null, boolean tests)
-      // A real switch table bounds check would have immediate >= 2 (at least 3 cases)
-      if (cmp_imm <= 1) {
+      // Reject immediate 0 always. Allow 2-case jump tables (cmp_imm == 1)
+      // strictly when both the bounds-branch CR field AND the index register match.
+      if (cmp_imm == 0 || (cmp_imm == 1 && !(cr_matches && reg_matches))) {
         REXCODEGEN_TRACE(
             "  [0x{:08X}] Skipping cmpli r{}, {} (immediate too small for switch bounds)", addr,
             static_cast<u32>(cmp_ra), cmp_imm);
@@ -361,7 +362,9 @@ BoundsInfo scanForBounds(const FunctionScanner& scanner, guest_addr_t bctr_addre
 
       // Only accept if register matches, or if CR matches AND immediate is reasonable
       if (reg_matches || (cr_matches && cmp_imm > 1)) {
-        bounds.maxEntries = cmp_imm + 1;  // cmpli compares against max, so count = max + 1
+        u32 cmplwi_count = static_cast<u32>(cmp_imm) + 1;  // cmpli compares against max
+        bounds.maxEntries =
+            (implicit_count > 0) ? std::min(implicit_count, cmplwi_count) : cmplwi_count;
         bounds.indexReg = cmp_ra;
         bounds.found = true;
 
@@ -370,6 +373,16 @@ BoundsInfo scanForBounds(const FunctionScanner& scanner, guest_addr_t bctr_addre
           break;
         // If only CR matches, continue scanning for a better (register) match
       }
+    }
+  }
+
+  if (implicit_count > 0) {
+    if (!bounds.found) {
+      bounds.maxEntries = implicit_count;
+      bounds.indexReg = expected_index_reg;
+      bounds.found = true;
+    } else {
+      bounds.maxEntries = std::min(bounds.maxEntries, implicit_count);
     }
   }
 
@@ -630,14 +643,34 @@ std::optional<JumpTable> FunctionScanner::detect_jump_table(guest_addr_t bctr_ad
 
     // Step 3: Find rlwinm for shift (COMPUTED type or index scaling)
     if (!match.found_shift && instr.opcode == Opcode::rlwinm) {
+      const bool table_addrs_done = match.found_table_lis && match.found_table_addi;
+      const u8 expected_scale =
+          (match.type == JumpTableType::kAbsolute) ? 2 : (match.type == JumpTableType::kShortOffset ? 1 : 0);
       // Check if this is scaling the index (for ABSOLUTE, SHORT, or offset-based types)
       // Must check BEFORE offset shift to handle SHORTOFFSET with scaled index
-      if (match.found_load && instr.M.RA == match.index_reg) {
+      if (match.found_load && instr.M.RA == match.index_reg &&
+          (!table_addrs_done || (expected_scale != 0 && instr.M.SH == expected_scale))) {
         match.index_reg = instr.M.RS;
         match.found_shift = true;
         REXCODEGEN_TRACE("  [0x{:08X}] Found rlwinm (index scale) r{}, r{}, {}", addr,
                          static_cast<u32>(instr.M.RA), static_cast<u32>(instr.M.RS),
                          static_cast<u32>(instr.M.SH));
+        continue;
+      }
+      // If lwzx/lhzx had RA=scaled_index and RB=table (swapped from our tentative
+      // RA=table, RB=index assumption), an index-scaling rlwinm targeting table_reg
+      // before lis/addi proves table_reg is actually the scaled index register.
+      if (match.found_load && !match.found_table_lis && !match.found_table_addi &&
+          expected_scale != 0 && instr.M.SH == expected_scale &&
+          instr.M.RA == match.table_reg &&
+          !(match.found_add && match.table_reg == match.base_reg)) {
+        REXCODEGEN_TRACE(
+            "  [0x{:08X}] Found rlwinm (index scale) for tentative table_reg r{}, swapping "
+            "table/index",
+            addr, static_cast<u32>(instr.M.RA));
+        std::swap(match.table_reg, match.index_reg);
+        match.index_reg = instr.M.RS;
+        match.found_shift = true;
         continue;
       }
       // Check if this is shifting the offset (COMPUTED type)
@@ -783,8 +816,12 @@ std::optional<JumpTable> FunctionScanner::detect_jump_table(guest_addr_t bctr_ad
     // Check if we have a complete pattern
     bool table_complete = match.found_table_lis && match.found_table_addi;
     bool base_complete = !match.found_add || (match.found_base_lis && match.found_base_addi);
+    bool index_scale_pending =
+        (match.type == JumpTableType::kAbsolute || match.type == JumpTableType::kShortOffset) &&
+        !match.found_shift;
 
-    if (match.found_mtctr && match.found_load && table_complete && base_complete) {
+    if (match.found_mtctr && match.found_load && table_complete && base_complete &&
+        !index_scale_pending) {
       REXCODEGEN_TRACE("  Pattern complete at 0x{:08X}", addr);
       break;  // Pattern complete
     }
