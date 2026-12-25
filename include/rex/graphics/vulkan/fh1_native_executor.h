@@ -163,6 +163,11 @@ class Fh1NativeExecutor {
   bool IsNativeHudTransmittanceDraw() const { return native_hud_transmittance_draw_; }
   bool ShouldSkipDrawForNative3dBypass(bool memexport, bool rasterization_done,
                                        bool occlusion_query_active) const;
+  bool ConsumeFm3SceneCompositeSkip() {
+    const bool v = fm3_scene_composite_draw_;
+    fm3_scene_composite_draw_ = false;
+    return v;
+  }
   VkImageView TakeHudTransmittance(uint32_t width, uint32_t height);
   void WriteWarmLuminance(float adapted_luminance);
 

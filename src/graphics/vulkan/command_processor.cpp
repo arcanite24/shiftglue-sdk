@@ -5012,7 +5012,8 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
                       : fh1_native_executor_->TakeHudSnapshot(guest_output_width, guest_output_height);
     fh1_native_executor_->SetCameraTrackingEnabled(
         !native_bypass &&
-        (camera_wanted || ambient_occlusion || REXCVAR_GET(fh1_occlusion_grid)));
+        (camera_wanted || ambient_occlusion || REXCVAR_GET(fh1_occlusion_grid) ||
+         native_compare_hudless_wanted_ || native_compare_hud_wanted_));
     // UP-1.7: once the object slot image is the guest output's size (made
     // between frames, IssueSwap) and initialised by a camera pass.
     const bool object_motion_wanted =
@@ -8088,6 +8089,10 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
     MaybeRunMidframeHooks(pixel_shader);
     if (pixel_shader) LogPixelConstants(*register_file_, *pixel_shader);
     fh1_native_executor_->MaybeSnapshotBeforeHud(fh1_draw);
+    if (fh1_native_executor_->ConsumeFm3SceneCompositeSkip()) {
+      fh1_native_executor_->CountEvent("native_3d_bypass_skip_draw");
+      return true;
+    }
     fh1_native_executor_->PrepareTargets(fh1_draw);
     if (fh1_native_executor_->ShouldSkipDrawForNative3dBypass(
             fh1_draw.memexport, fh1_draw.rasterization_done, fh1_draw.occlusion_query_active)) {

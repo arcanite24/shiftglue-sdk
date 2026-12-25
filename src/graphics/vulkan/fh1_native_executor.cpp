@@ -2305,7 +2305,6 @@ bool Fh1NativeExecutor::ShouldSkipDrawForNative3dBypass(bool memexport, bool ras
   if (!initialized_ || (!native_3d_bypass_frame_ && !native_full_bypass_frame_)) return false;
   if (memexport) return false;
   if (native_full_bypass_frame_) return true;
-  if (fm3_scene_composite_draw_) return true;
   if (occlusion_query_active) return false;
   if (!rasterization_done) return true;
   const auto color_info =
@@ -2337,6 +2336,7 @@ void Fh1NativeExecutor::PrepareTargets(const Fh1DrawInfo& draw) {
   if (!initialized_) return;
   native_3d_skip_draw_ = false;
   native_hud_transmittance_draw_ = false;
+  fm3_scene_composite_draw_ = false;
   if (native_3d_bypass_frame_) {
     if (ShouldSkipDrawForNative3dBypass(draw.memexport, draw.rasterization_done,
                                         draw.occlusion_query_active)) {
@@ -4172,6 +4172,7 @@ void Fh1NativeExecutor::OnSwap(uint64_t frame) {
   }
   native_3d_skip_draw_ = false;
   native_hud_transmittance_draw_ = false;
+  fm3_scene_composite_draw_ = false;
   camera_depth_rows_ready_ = camera_depth_rows_;
   camera_depth_rows_ = 0;
   FinishCameraFrame();
@@ -4239,8 +4240,13 @@ void Fh1NativeExecutor::MaybeSnapshotBeforeHud(const Fh1DrawInfo& draw) {
       if (draw_uses_camera_matrix_) hud_scene_base_ = color_info.color_base;
       return;
     }
+    const std::string& listed_fm3 = REXCVAR_GET(fh1_hud_scene_pixel_shader);
+    const bool is_fm3_scene_composite =
+        draw.pixel_shader && !listed_fm3.empty() &&
+        std::strtoull(listed_fm3.c_str(), nullptr, 16) == draw.pixel_shader->ucode_data_hash();
     if (color_info.color_format != xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
-        (!native_3d_bypass_frame_ && color_info.color_base != hud_scene_base_)) {
+        (!native_3d_bypass_frame_ && !is_fm3_scene_composite &&
+         color_info.color_base != hud_scene_base_)) {
       return;
     }
   } else {
