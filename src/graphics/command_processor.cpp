@@ -2236,8 +2236,12 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   };
 
   // Stage 4 full bypass (100x perf): fast-skip pure render/HUD/state indirect buffers at
-  // any depth (>= 1) before decoding constants, shader loads, or draws.
-  if (trace_ib_depth_ >= 1 && IsNativeFullBypassActive() && !d3d_draw_open_ && !probe_mode &&
+  // any depth (>= 1) before decoding constants, shader loads, or draws. Exempt when GPU->CPU
+  // readback targets (fh1_readback_resolve_sizes / fh1_readback_enclosing_sizes, e.g. FM3
+  // vinyl liveries, road strips, and car thumbnails) are configured so offscreen readback
+  // renders are never dropped; pure-3D nested IBs are still fast-skipped below.
+  const bool stage4_full_skip = IsNativeFullBypassActive() && !HasNativeReadbackTargets();
+  if (trace_ib_depth_ >= 1 && stage4_full_skip && !d3d_draw_open_ && !probe_mode &&
       !ib_stats_enabled && !template_stats && !d3d_census_decoder::Active() && count > 0) {
     const uint32_t* words = memory_->TranslatePhysical<const uint32_t*>(ptr);
     bool safe = (words != nullptr);
@@ -2329,15 +2333,20 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
         regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
     const auto mode_control = regs.Get<reg::RB_MODECONTROL>();
     const auto depth_ctrl = regs.Get<reg::RB_DEPTHCONTROL>();
-    const bool is_hud_or_ui_fmt =
-        color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10 ||
+    const bool is_rgba8_fmt =
         color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
         color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+    const bool is_hud_or_ui_fmt =
+        (!IsNativeFullBypassActive() &&
+         color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10) ||
+        is_rgba8_fmt;
+    const bool allow_depth_prepass =
+        depth_ctrl.stencil_enable || (HasNativeReadbackTargets() && depth_ctrl.z_write_enable);
     const bool pure_3d_state =
-        IsNativeFullBypassActive() ||
+        stage4_full_skip ||
         (mode_control.edram_mode != xenos::EdramMode::kCopy &&
          (!is_hud_or_ui_fmt ||
-          (mode_control.edram_mode != xenos::EdramMode::kColorDepth && !depth_ctrl.stencil_enable)));
+          (mode_control.edram_mode != xenos::EdramMode::kColorDepth && !allow_depth_prepass)));
     if (pure_3d_state) {
       const uint32_t* words = memory_->TranslatePhysical<const uint32_t*>(ptr);
       bool safe = (words != nullptr);
@@ -2345,7 +2354,9 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
         auto hit = [&](uint32_t reg) { return reg >= first && reg <= last; };
         return hit(XE_GPU_REG_RB_SURFACE_INFO) || hit(XE_GPU_REG_RB_COLOR_INFO) ||
                hit(XE_GPU_REG_RB_COLOR_MASK) || hit(XE_GPU_REG_RB_DEPTHCONTROL) ||
-               hit(XE_GPU_REG_RB_MODECONTROL);
+               hit(XE_GPU_REG_RB_MODECONTROL) || hit(XE_GPU_REG_RB_COPY_CONTROL) ||
+               hit(XE_GPU_REG_RB_COPY_DEST_BASE) || hit(XE_GPU_REG_RB_COPY_DEST_PITCH) ||
+               hit(XE_GPU_REG_RB_COPY_DEST_INFO);
       };
       uint32_t i = 0;
       while (safe && i < count) {
@@ -2793,8 +2804,8 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
   }
   uint32_t base_index = (packet & 0x7FFF);
   uint32_t write_one_reg = (packet >> 15) & 0x1;
-  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
-      !d3d_census_decoder::Active()) {
+  if (IsNativeFullBypassActive() && !HasNativeReadbackTargets() && !d3d_draw_open_ &&
+      !replay_probe.capturing && !d3d_census_decoder::Active()) {
     const uint32_t last_reg = write_one_reg ? base_index : (base_index + count - 1u);
     if ((base_index >= 0x4000u && last_reg < 0x6000u) ||
         (base_index >= 0x2000u && last_reg < 0x2400u)) {
@@ -3141,7 +3152,8 @@ bool CommandProcessor::ExecutePacketType3_INTERRUPT(memory::RingBuffer* reader, 
 
   // generate interrupt from the command stream
   uint32_t cpu_mask = reader->ReadAndSwap<uint32_t>();
-  if (record_split_ && IsNativeFullBypassActive() && !session_probe::Enabled() &&
+  if (record_split_ && IsNativeFullBypassActive() && !HasNativeReadbackTargets() &&
+      !session_probe::Enabled() &&
 #if defined(REXGLUE_ENABLE_CS_PROBES)
       !REXCVAR_GET(gpu_true_fence_completion) && !REXCVAR_GET(gpu_async_fence_completion) &&
 #endif
@@ -3562,8 +3574,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader
   // generate an event that creates a write to memory when completed
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
   // Writeback initiator (skip during Stage 4 full bypass where no Xenos draws consume it).
-  if (!IsNativeFullBypassActive() || d3d_draw_open_ || replay_probe.capturing ||
-      d3d_census_decoder::Active()) {
+  if (!IsNativeFullBypassActive() || HasNativeReadbackTargets() || d3d_draw_open_ ||
+      replay_probe.capturing || d3d_census_decoder::Active()) {
     PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
   }
   if (count == 1) {
@@ -3584,8 +3596,9 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
   uint32_t value = reader->ReadAndSwap<uint32_t>();
 
   // Writeback initiator (skip during Stage 4 full bypass where no Xenos draws consume it).
-  const bool stage4_fast = IsNativeFullBypassActive() && !d3d_draw_open_ &&
-                           !replay_probe.capturing && !d3d_census_decoder::Active();
+  const bool stage4_fast = IsNativeFullBypassActive() && !HasNativeReadbackTargets() &&
+                           !d3d_draw_open_ && !replay_probe.capturing &&
+                           !d3d_census_decoder::Active();
   if (!stage4_fast) {
     PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
   }
@@ -3654,8 +3667,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* re
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
   uint32_t address = reader->ReadAndSwap<uint32_t>();
   // Writeback initiator (skip during Stage 4 full bypass).
-  if (!IsNativeFullBypassActive() || d3d_draw_open_ || replay_probe.capturing ||
-      d3d_census_decoder::Active()) {
+  if (!IsNativeFullBypassActive() || HasNativeReadbackTargets() || d3d_draw_open_ ||
+      replay_probe.capturing || d3d_census_decoder::Active()) {
     PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
   }
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
@@ -4206,8 +4219,8 @@ bool CommandProcessor::ConstantPacketRange(const memory::RingBuffer& reader, uin
 
 bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, uint32_t packet,
                                                     uint32_t count) {
-  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
-      !d3d_census_decoder::Active()) {
+  if (IsNativeFullBypassActive() && !HasNativeReadbackTargets() && !d3d_draw_open_ &&
+      !replay_probe.capturing && !d3d_census_decoder::Active()) {
     reader->AdvanceRead(count * sizeof(uint32_t));
     return true;
   }
@@ -4219,13 +4232,18 @@ bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, 
       const auto color_info =
           dregs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
       const auto depth_ctrl = dregs.Get<reg::RB_DEPTHCONTROL>();
-      const bool is_hud_or_ui_fmt =
-          color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10 ||
+      const bool is_rgba8_fmt =
           color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
           color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+      const bool is_hud_or_ui_fmt =
+          (!IsNativeFullBypassActive() &&
+           color_info.color_format ==
+               xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10) ||
+          is_rgba8_fmt;
+      const bool allow_depth_prepass =
+          depth_ctrl.stencil_enable || (HasNativeReadbackTargets() && depth_ctrl.z_write_enable);
       if (!is_hud_or_ui_fmt ||
-          (mode_control.edram_mode != xenos::EdramMode::kColorDepth &&
-           !depth_ctrl.stencil_enable)) {
+          (mode_control.edram_mode != xenos::EdramMode::kColorDepth && !allow_depth_prepass)) {
         reader->AdvanceRead(count * sizeof(uint32_t));
         return true;
       }
@@ -4257,8 +4275,8 @@ bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, 
 
 bool CommandProcessor::ExecutePacketType3_DRAW_INDX_2(memory::RingBuffer* reader, uint32_t packet,
                                                       uint32_t count) {
-  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
-      !d3d_census_decoder::Active()) {
+  if (IsNativeFullBypassActive() && !HasNativeReadbackTargets() && !d3d_draw_open_ &&
+      !replay_probe.capturing && !d3d_census_decoder::Active()) {
     reader->AdvanceRead(count * sizeof(uint32_t));
     return true;
   }
@@ -4270,13 +4288,18 @@ bool CommandProcessor::ExecutePacketType3_DRAW_INDX_2(memory::RingBuffer* reader
       const auto color_info =
           dregs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
       const auto depth_ctrl = dregs.Get<reg::RB_DEPTHCONTROL>();
-      const bool is_hud_or_ui_fmt =
-          color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10 ||
+      const bool is_rgba8_fmt =
           color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
           color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+      const bool is_hud_or_ui_fmt =
+          (!IsNativeFullBypassActive() &&
+           color_info.color_format ==
+               xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10) ||
+          is_rgba8_fmt;
+      const bool allow_depth_prepass =
+          depth_ctrl.stencil_enable || (HasNativeReadbackTargets() && depth_ctrl.z_write_enable);
       if (!is_hud_or_ui_fmt ||
-          (mode_control.edram_mode != xenos::EdramMode::kColorDepth &&
-           !depth_ctrl.stencil_enable)) {
+          (mode_control.edram_mode != xenos::EdramMode::kColorDepth && !allow_depth_prepass)) {
         reader->AdvanceRead(count * sizeof(uint32_t));
         return true;
       }
@@ -4306,8 +4329,8 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT(memory::RingBuffer* reade
   uint32_t index = offset_type & 0x7FF;
   uint32_t type = (offset_type >> 16) & 0xFF;
   uint32_t count_registers = count - 1;
-  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
-      !d3d_census_decoder::Active() &&
+  if (IsNativeFullBypassActive() && !HasNativeReadbackTargets() && !d3d_draw_open_ &&
+      !replay_probe.capturing && !d3d_census_decoder::Active() &&
       (type <= 3u ||
        (type == 4u &&
         (0x2000u + index + (count_registers ? count_registers - 1u : 0u)) < 0x2400u))) {
@@ -4343,8 +4366,8 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT2(memory::RingBuffer* read
   uint32_t offset_type = reader->ReadAndSwap<uint32_t>();
   uint32_t index = offset_type & 0xFFFF;
   const uint32_t n = count - 1u;
-  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
-      !d3d_census_decoder::Active()) {
+  if (IsNativeFullBypassActive() && !HasNativeReadbackTargets() && !d3d_draw_open_ &&
+      !replay_probe.capturing && !d3d_census_decoder::Active()) {
     const uint32_t last = n ? (index + n - 1u) : index;
     if ((index >= 0x4000u && last < 0x6000u) || (index >= 0x2000u && last < 0x2400u)) {
       reader->AdvanceRead(n * sizeof(uint32_t));
@@ -4365,8 +4388,8 @@ bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer* 
   uint32_t size_dwords = reader->ReadAndSwap<uint32_t>();
   size_dwords &= 0xFFF;
   uint32_t type = (offset_type >> 16) & 0xFF;
-  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
-      !d3d_census_decoder::Active() &&
+  if (IsNativeFullBypassActive() && !HasNativeReadbackTargets() && !d3d_draw_open_ &&
+      !replay_probe.capturing && !d3d_census_decoder::Active() &&
       (type <= 3u ||
        (type == 4u && (0x2000u + index + (size_dwords ? size_dwords - 1u : 0u)) < 0x2400u))) {
     return true;
@@ -4416,8 +4439,8 @@ bool CommandProcessor::ExecutePacketType3_SET_SHADER_CONSTANTS(memory::RingBuffe
   uint32_t offset_type = reader->ReadAndSwap<uint32_t>();
   uint32_t index = offset_type & 0xFFFF;
   const uint32_t n = count - 1u;
-  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
-      !d3d_census_decoder::Active()) {
+  if (IsNativeFullBypassActive() && !HasNativeReadbackTargets() && !d3d_draw_open_ &&
+      !replay_probe.capturing && !d3d_census_decoder::Active()) {
     const uint32_t last = n ? (index + n - 1u) : index;
     if ((index >= 0x4000u && last < 0x6000u) || (index >= 0x2000u && last < 0x2400u)) {
       reader->AdvanceRead(n * sizeof(uint32_t));
@@ -4445,8 +4468,8 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader, ui
     assert_unhandled_case(shader_type);
     return false;
   }
-  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
-      !d3d_census_decoder::Active()) {
+  if (IsNativeFullBypassActive() && !HasNativeReadbackTargets() && !d3d_draw_open_ &&
+      !replay_probe.capturing && !d3d_census_decoder::Active()) {
     return true;
   }
   if (!record_split_ && d3d_skip_visible_ && d3d_census_decoder::Active() &&
@@ -4566,8 +4589,8 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD_IMMEDIATE(memory::RingBuffer* 
     assert_unhandled_case(shader_type);
     return false;
   }
-  if (IsNativeFullBypassActive() && !d3d_draw_open_ && !replay_probe.capturing &&
-      !d3d_census_decoder::Active()) {
+  if (IsNativeFullBypassActive() && !HasNativeReadbackTargets() && !d3d_draw_open_ &&
+      !replay_probe.capturing && !d3d_census_decoder::Active()) {
     reader->AdvanceRead(size_dwords * sizeof(uint32_t));
     return true;
   }

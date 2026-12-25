@@ -164,6 +164,9 @@ class Fh1NativeExecutor {
   bool IsNativeFullBypassActive() const {
     return native_full_bypass_frame_.load(std::memory_order_acquire);
   }
+  bool HasReadbackTargetsConfigured() const {
+    return readback_targets_configured_.load(std::memory_order_acquire);
+  }
   bool IsNativeHudTransmittanceDraw() const { return native_hud_transmittance_draw_; }
   bool ShouldSkipDrawForNative3dBypass(bool memexport, bool rasterization_done,
                                        bool occlusion_query_active) const;
@@ -522,6 +525,10 @@ class Fh1NativeExecutor {
   // A range is dropped after fh1_readback_enclosing_frames without one; one
   // declared again within fh1_readback_resolve_quiet_frames after the frames
   // that build it is a render target, not read back.
+  void RefreshReadbackTargetsConfigured();
+  void ParseReadbackEnclosingSizesIfChanged();
+  bool MatchesReadbackEnclosing(uint32_t image_base, uint32_t image_width, uint32_t image_height,
+                                uint32_t extent_start, uint32_t extent_length);
   bool IsReadbackEnclosed(uint32_t image_base, uint32_t image_width, uint32_t image_height,
                           uint32_t extent_start, uint32_t extent_length);
   struct ReadbackEnclosing {
@@ -1027,6 +1034,7 @@ class Fh1NativeExecutor {
   std::atomic<bool> native_3d_bypass_frame_{false};
   std::atomic<bool> native_full_bypass_requested_{false};
   std::atomic<bool> native_full_bypass_frame_{false};
+  std::atomic<bool> readback_targets_configured_{false};
   bool native_3d_skip_draw_ = false;
   bool native_hud_transmittance_draw_ = false;
   bool fm3_scene_composite_draw_ = false;

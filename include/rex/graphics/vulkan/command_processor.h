@@ -240,6 +240,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool IsNative3dBypassActive() const override;
   void SetNativeFullBypassActive(bool active) override;
   bool IsNativeFullBypassActive() const override;
+  bool HasNativeReadbackTargets() const override;
   void WriteFh1WarmLuminance(float adapted_luminance) override;
   uint64_t TakeBarrierBatchCount() { return std::exchange(barrier_batch_count_, 0); }
   uint64_t TakeRenderingBeginCount() { return std::exchange(rendering_begin_count_, 0); }

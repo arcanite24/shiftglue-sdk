@@ -3013,6 +3013,10 @@ bool VulkanCommandProcessor::IsNativeFullBypassActive() const {
                               : native_full_bypass_active_.load(std::memory_order_acquire);
 }
 
+bool VulkanCommandProcessor::HasNativeReadbackTargets() const {
+  return fh1_native_executor_ && fh1_native_executor_->HasReadbackTargetsConfigured();
+}
+
 void VulkanCommandProcessor::WriteFh1WarmLuminance(float adapted_luminance) {
   if (fh1_native_executor_) fh1_native_executor_->WriteWarmLuminance(adapted_luminance);
 }
@@ -7266,7 +7270,7 @@ void VulkanCommandProcessor::SetScissor(const VkRect2D& scissor) {
 }
 
 void VulkanCommandProcessor::OnPrimaryBufferEnd() {
-  if (IsNativeFullBypassActive() && sparse_memory_binds_.empty() &&
+  if (IsNativeFullBypassActive() && !HasNativeReadbackTargets() && sparse_memory_binds_.empty() &&
       !active_occlusion_query_.valid) {
     return;
   }

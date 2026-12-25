@@ -657,6 +657,7 @@ bool Fh1NativeExecutor::Initialize(const Fh1VulkanExecutorConfig& config) {
     return false;
   }
   tiles_.Reset();
+  RefreshReadbackTargetsConfigured();
   initialized_ = true;
 #if !defined(__ANDROID__)
   const auto& properties = command_processor_.GetVulkanDevice()->properties();
@@ -2304,7 +2305,8 @@ bool Fh1NativeExecutor::ShouldSkipDrawForNative3dBypass(bool memexport, bool ras
                                                         bool occlusion_query_active) const {
   if (!initialized_ || (!native_3d_bypass_frame_ && !native_full_bypass_frame_)) return false;
   if (memexport) return false;
-  if (native_full_bypass_frame_) return true;
+  const bool keep_readback_targets = HasReadbackTargetsConfigured();
+  if (native_full_bypass_frame_ && !keep_readback_targets) return true;
   if (occlusion_query_active) return false;
   if (!rasterization_done) return true;
   const auto color_info =
@@ -2312,10 +2314,12 @@ bool Fh1NativeExecutor::ShouldSkipDrawForNative3dBypass(bool memexport, bool ras
   const auto mode_control = register_file_.Get<reg::RB_MODECONTROL>();
   const auto depth_ctrl = register_file_.Get<reg::RB_DEPTHCONTROL>();
   const uint32_t rt0_mask = register_file_.values[XE_GPU_REG_RB_COLOR_MASK] & 0xFu;
-  const bool allow_mode = mode_control.edram_mode == xenos::EdramMode::kColorDepth ||
-                          (mode_control.edram_mode == xenos::EdramMode::kDepthOnly &&
-                           depth_ctrl.stencil_enable);
+  const bool allow_mode =
+      mode_control.edram_mode == xenos::EdramMode::kColorDepth ||
+      (mode_control.edram_mode == xenos::EdramMode::kDepthOnly &&
+       (depth_ctrl.stencil_enable || (keep_readback_targets && depth_ctrl.z_write_enable)));
   if (color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10) {
+    if (native_full_bypass_frame_) return true;
     if (!allow_mode) return true;
     if (rt0_mask == 0u && !depth_ctrl.stencil_enable && !depth_ctrl.z_write_enable) {
       return true;  // Zero-effect HUD/state draw; avoids pointless PrepareTargets/BindTargets.
@@ -2327,7 +2331,7 @@ bool Fh1NativeExecutor::ShouldSkipDrawForNative3dBypass(bool memexport, bool ras
       color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
   if (is_rgba8 && allow_mode &&
       (rt0_mask != 0u || depth_ctrl.stencil_enable || depth_ctrl.z_write_enable)) {
-    return false;  // Keep UI4 custom renderer RTTs (circular minimap & badges).
+    return false;  // Keep UI4 custom renderer RTTs (minimap/badges) and GPU->CPU readback targets.
   }
   return true;
 }
@@ -2349,7 +2353,7 @@ void Fh1NativeExecutor::PrepareTargets(const Fh1DrawInfo& draw) {
         register_file_.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
     const bool is_hud_rt =
         color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10;
-    if (!draw.memexport && is_hud_rt) {
+    if (!native_full_bypass_frame_ && !draw.memexport && is_hud_rt) {
       native_hud_transmittance_draw_ = true;
       hud_draw_ = true;
     }
@@ -3353,10 +3357,27 @@ bool Fh1NativeExecutor::NativeResolve(uint32_t& written_address, uint32_t& writt
   written_length = 0;
   if (!initialized_) return false;
   if (native_full_bypass_frame_) {
-    Count("native_full_bypass_skip_resolve");
-    return true;
-  }
-  if (native_3d_bypass_frame_) {
+    if (!HasReadbackTargetsConfigured()) {
+      Count("native_full_bypass_skip_resolve");
+      return true;
+    }
+    // Keep RGBA8 color resolves and clears so configured GPU->CPU readback
+    // targets (e.g. FM3 vinyl liveries, road strips, car thumbnails) execute
+    // and write back to guest RAM; Resolve() filters exact readback sizes.
+    const auto color_info =
+        register_file_.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
+    const auto copy_control = register_file_.Get<reg::RB_COPY_CONTROL>();
+    const bool is_rgba8 =
+        color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
+        color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+    const bool is_readback_candidate =
+        is_rgba8 && (copy_control.copy_src_select <= 3u || copy_control.color_clear_enable ||
+                     copy_control.depth_clear_enable);
+    if (!is_readback_candidate) {
+      Count("native_full_bypass_skip_resolve");
+      return true;
+    }
+  } else if (native_3d_bypass_frame_) {
     // Allow RGBA8 UI4 custom renderer RTT color resolves (circular minimap) and
     // HUD/small-RTT depth/stencil clears; skip all 3D scene and shadow resolves.
     const auto color_info =
@@ -3448,9 +3469,13 @@ bool Fh1NativeExecutor::IsReadbackResolveSize(uint32_t width, uint32_t height) {
   return std::find(readback_sizes_.begin(), readback_sizes_.end(), size) != readback_sizes_.end();
 }
 
-bool Fh1NativeExecutor::IsReadbackEnclosed(uint32_t image_base, uint32_t image_width,
-                                           uint32_t image_height, uint32_t extent_start,
-                                           uint32_t extent_length) {
+void Fh1NativeExecutor::RefreshReadbackTargetsConfigured() {
+  const bool configured = !REXCVAR_GET(fh1_readback_resolve_sizes).empty() ||
+                          !REXCVAR_GET(fh1_readback_enclosing_sizes).empty();
+  readback_targets_configured_.store(configured, std::memory_order_release);
+}
+
+void Fh1NativeExecutor::ParseReadbackEnclosingSizesIfChanged() {
   const std::string sizes = REXCVAR_GET(fh1_readback_enclosing_sizes);
   if (sizes != readback_enclosing_text_) {
     readback_enclosing_text_ = sizes;
@@ -3467,6 +3492,40 @@ bool Fh1NativeExecutor::IsReadbackEnclosed(uint32_t image_base, uint32_t image_w
       start = end + 1;
     }
   }
+}
+
+bool Fh1NativeExecutor::MatchesReadbackEnclosing(uint32_t image_base, uint32_t image_width,
+                                                 uint32_t image_height, uint32_t extent_start,
+                                                 uint32_t extent_length) {
+  ParseReadbackEnclosingSizesIfChanged();
+  if (readback_enclosing_sizes_.empty() || !extent_length) return false;
+  const uint64_t expiry = uint64_t(REXCVAR_GET(fh1_readback_enclosing_frames));
+  const uint64_t extent_end = uint64_t(extent_start) + extent_length;
+  for (const ReadbackEnclosing& e : readback_enclosings_) {
+    if (frame_ > e.last_frame + expiry) continue;
+    if (extent_start >= e.address && extent_end <= uint64_t(e.address) + e.length &&
+        e.address != image_base) {
+      return !e.recurring;
+    }
+  }
+  const uint64_t size = (uint64_t(image_width) << 32) | image_height;
+  if (std::find(readback_enclosing_sizes_.begin(), readback_enclosing_sizes_.end(), size) ==
+      readback_enclosing_sizes_.end()) {
+    return false;
+  }
+  for (const ReadbackEnclosing& e : readback_enclosings_) {
+    if (frame_ > e.last_frame + expiry) continue;
+    if (e.address == image_base) {
+      return !e.recurring;
+    }
+  }
+  return true;
+}
+
+bool Fh1NativeExecutor::IsReadbackEnclosed(uint32_t image_base, uint32_t image_width,
+                                           uint32_t image_height, uint32_t extent_start,
+                                           uint32_t extent_length) {
+  ParseReadbackEnclosingSizesIfChanged();
   if (readback_enclosing_sizes_.empty() || !extent_length) return false;
   if (image_width >= 1024 && image_height >= 1024 && readback_enclosing_seen_.size() < 16 &&
       readback_enclosing_seen_.insert(image_base).second) {
@@ -3747,7 +3806,32 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
     return false;
   }
   bool succeeded = true;
-  if (native_3d_bypass_frame_ && plan.copy) {
+  if (native_full_bypass_frame_ && plan.copy) {
+    // Stage 4 full bypass with configured GPU->CPU readback targets: keep only
+    // resolves matching fh1_readback_resolve_sizes or fh1_readback_enclosing_sizes
+    // (e.g. FM3 2048x2048/1024x1024 liveries, 32x512 road strips, 512x256/256x128
+    // car thumbnails) and skip all other copies.
+    const uint32_t rw = uint32_t(plan.x1 - plan.x0);
+    const uint32_t rh = uint32_t(plan.y1 - plan.y0);
+    const uint32_t img_w = plan.info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5;
+    const uint32_t img_h = plan.info.copy_dest_coordinate_info.height_aligned_div_32 << 5;
+    const bool keep_readback =
+        !plan.copying_depth &&
+        (IsReadbackResolveSize(rw, rh) ||
+         MatchesReadbackEnclosing(plan.info.copy_dest_base, img_w, img_h,
+                                  plan.info.copy_dest_extent_start,
+                                  plan.info.copy_dest_extent_length));
+    if (keep_readback) {
+      Count("native_full_bypass_keep_readback_resolve");
+    } else {
+      plan.copy = false;
+      Count("native_full_bypass_skip_resolve");
+      const auto copy_ctrl = regs.Get<reg::RB_COPY_CONTROL>();
+      if (!copy_ctrl.color_clear_enable && !copy_ctrl.depth_clear_enable) {
+        return true;
+      }
+    }
+  } else if (native_3d_bypass_frame_ && plan.copy) {
     // Stage 3 Native 3D bypass only needs RGBA8 UI4 custom RTT copies (minimap/badges)
     // and HUD depth/stencil clears; skip 3D depth resolves and 2_10_10_10 backbuffer
     // ResolveToMemory copies (main HUD is already captured into hud_transmittance_image_).
@@ -4158,6 +4242,7 @@ void Fh1NativeExecutor::OnSwap(uint64_t frame) {
   const bool now_3d_bypass = native_3d_bypass_requested_.load(std::memory_order_acquire);
   const bool now_full_bypass =
       now_3d_bypass && native_full_bypass_requested_.load(std::memory_order_acquire);
+  RefreshReadbackTargetsConfigured();
   native_3d_bypass_frame_.store(now_3d_bypass, std::memory_order_release);
   native_full_bypass_frame_.store(now_full_bypass, std::memory_order_release);
   if ((was_full_bypass && !now_full_bypass) ||

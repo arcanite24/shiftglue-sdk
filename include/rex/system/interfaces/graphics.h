@@ -138,8 +138,10 @@ struct NativePreSwapResult {
   float jitter_x = 0.0f;
   float jitter_y = 0.0f;
   bool cut = false;
-  // Compare mode: 0 = full native (with bypass), 1 = half-half (Xenos | Native),
-  // 2 = Xenos | amplified diff heatmap.
+  // Compare mode (0..5): 0 = full native (with bypass), 1 = half-half
+  // (Xenos | Native), 2 = HUD-less Xenos | Native split/diff, 3 = HUD-less
+  // Xenos | Native lockstep SBS, 4 = HUD-only transmittance diff/split,
+  // 5 = Stage 4 HUD lockstep SBS.
   uint32_t compare_mode = 0;
   float compare_split = 0.5f;
   bool skip_hud_composite = false;

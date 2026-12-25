@@ -138,6 +138,7 @@ class CommandProcessor {
   virtual bool IsNative3dBypassActive() const { return false; }
   virtual void SetNativeFullBypassActive(bool active) { (void)active; }
   virtual bool IsNativeFullBypassActive() const { return false; }
+  virtual bool HasNativeReadbackTargets() const { return false; }
   virtual void WriteFh1WarmLuminance(float adapted_luminance) { (void)adapted_luminance; }
   uint32_t fh1_scene_width() const {
     return fh1_scene_size_.load(std::memory_order_relaxed) & 0xFFFF;
