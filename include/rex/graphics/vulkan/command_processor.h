@@ -950,9 +950,9 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   std::vector<VkSparseMemoryBind> sparse_memory_binds_;
   std::vector<SparseBufferBind> sparse_buffer_binds_;
-  // SparseBufferBind converted to VkSparseBufferMemoryBindInfo to this buffer
-  // on submission (because pBinds should point to a place in std::vector, but
-  // it may be reallocated).
+  // Coalesced per-buffer sparse memory binds and VkSparseBufferMemoryBindInfo
+  // storage rebuilt on submission so pBinds remains stable.
+  std::vector<VkSparseMemoryBind> sparse_memory_binds_coalesced_temp_;
   std::vector<VkSparseBufferMemoryBindInfo> sparse_buffer_bind_infos_temp_;
   VkPipelineStageFlags sparse_bind_wait_stage_mask_ = 0;
 

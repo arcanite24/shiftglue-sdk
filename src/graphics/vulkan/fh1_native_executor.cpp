@@ -2307,7 +2307,7 @@ bool Fh1NativeExecutor::ShouldSkipDrawForNative3dBypass(bool memexport, bool ras
   if (memexport) return false;
   const bool keep_readback_targets = HasReadbackTargetsConfigured();
   if (native_full_bypass_frame_ && !keep_readback_targets) return true;
-  if (occlusion_query_active) return false;
+  if (!native_full_bypass_frame_ && occlusion_query_active) return false;
   if (!rasterization_done) return true;
   const auto color_info =
       register_file_.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
@@ -2334,6 +2334,13 @@ bool Fh1NativeExecutor::ShouldSkipDrawForNative3dBypass(bool memexport, bool ras
     return false;  // Keep UI4 custom renderer RTTs (minimap/badges) and GPU->CPU readback targets.
   }
   return true;
+}
+
+bool Fh1NativeExecutor::IsFm3SceneCompositePixelShader(const VulkanShader* pixel_shader) const {
+  if (!pixel_shader || REXCVAR_GET(fh1_hud_pass) != "fm3") return false;
+  const std::string& listed = REXCVAR_GET(fh1_hud_scene_pixel_shader);
+  if (listed.empty()) return false;
+  return std::strtoull(listed.c_str(), nullptr, 16) == pixel_shader->ucode_data_hash();
 }
 
 void Fh1NativeExecutor::PrepareTargets(const Fh1DrawInfo& draw) {
@@ -3873,11 +3880,14 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
     const VkDeviceSize range = VkDeviceSize(extent_start) + extent_length - offset;
     // At scale the destination is the texture cache's scaled resolve buffer
     // from the scaled destination base, which the shader addresses relative
-    // to (as the D3D12 executor's scaled resolve range).
+    // to (as the D3D12 executor's scaled resolve range). Under Stage 4 full
+    // bypass only CPU readback targets execute, so resolve directly unscaled
+    // into shared memory and avoid allocating/binding scaled_resolve_buffer_.
+    const bool resolve_scaled = scale_ > 1 && !native_full_bypass_frame_;
     VkBuffer target = config_.memory->buffer();
     VkDeviceSize target_offset = offset, target_range = range;
     uint32_t dest_base = uint32_t(plan.dest_base - offset);
-    if (scale_ > 1) {
+    if (resolve_scaled) {
       const uint32_t base = resolve_info.copy_dest_base;
       const uint32_t range_unscaled = extent_start - base + extent_length;
       uint64_t scaled_base, scaled_length, use_start, use_length;
@@ -3905,7 +3915,9 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
     direct_resolve_targets_.clear();
     const uint32_t pack = plan.dest_info & 7u;
     uint32_t direct_resolve_conversion = 0;
-    if (REXCVAR_GET(fh1_resolve_to_textures) && (pack <= 2 || pack == 4)) {
+    const bool direct_resolve_unscaled_at_scale = scale_ > 1 && !resolve_scaled;
+    if (!direct_resolve_unscaled_at_scale && REXCVAR_GET(fh1_resolve_to_textures) &&
+        (pack <= 2 || pack == 4)) {
       const xenos::TextureFormat formats[2] = {
           pack == 0   ? xenos::TextureFormat::k_8_8_8_8
           : pack == 1 ? xenos::TextureFormat::k_2_10_10_10
@@ -4001,7 +4013,8 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
       if (!ResolveToMemory(
               source, plan.resolve_key, plan.sample_select | (untile_band << 16), plan.dest_info,
               dest_base,
-              plan.dest_pitch, target, target_offset, target_range, false, direct_resolve_view,
+              plan.dest_pitch, target, target_offset, target_range,
+              direct_resolve_unscaled_at_scale, direct_resolve_view,
               direct_resolve_targets_.empty() ? 0 : direct_resolve_targets_[0].row_offset,
               direct_resolve_targets_.empty()
                   ? 0
@@ -4073,8 +4086,8 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
     }
     const bool one_off =
         listed || (scale_ > 1 && written_address && IsOneOffResolve(extent_start, extent_length));
-    bool unscaled_copy_complete = scale_ == 1 && complete;
-    if (scale_ > 1 && written_address &&
+    bool unscaled_copy_complete = !resolve_scaled && complete;
+    if (resolve_scaled && written_address &&
         (one_off || extent_length <= kUnscaledCopyMaxLength)) {
       config_.memory->RequestRange(extent_start, extent_length);
       config_.memory->Use(VulkanSharedMemory::Usage::kComputeWrite,
@@ -4095,8 +4108,9 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
       }
       if (unscaled_complete && one_off) QueueResolveReadback(extent_start, extent_length);
       unscaled_copy_complete = complete && unscaled_complete;
-    } else if (listed && complete) {
-      // Unscaled, the resolve already wrote the guest layout.
+    } else if ((listed || (scale_ > 1 && one_off)) && complete) {
+      // Unscaled (or Stage 4 full bypass resolving directly to guest layout):
+      // the resolve already wrote the guest layout.
       QueueResolveReadback(extent_start, extent_length);
     }
 
@@ -4110,8 +4124,8 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
       luminance_readback_length_.store(extent_length, std::memory_order_relaxed);
       QueueDeferredReadback(extent_start, extent_length);
     }
-    // Invalidates textures over the range (and marks it scaled at scale).
-    config_.textures->MarkRangeAsResolved(extent_start, extent_length);
+    // Invalidates textures over the range (and marks or clears scaled status).
+    config_.textures->MarkRangeAsResolved(extent_start, extent_length, resolve_scaled);
     if (REXCVAR_GET(fh1_texture_reload_probe)) {
       REXGPU_INFO("FH1 resolve dest {:08X}+{:X} pack {} rect {},{}-{},{} pitch {} direct {:08X} {}",
                   plan.dest_base, extent_length, pack, plan.x0, plan.y0, plan.x1, plan.y1,

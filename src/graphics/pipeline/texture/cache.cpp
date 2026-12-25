@@ -477,7 +477,8 @@ void TextureCache::BeginFrame() {
   ResetTextureBindings(false, true);
 }
 
-void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled) {
+void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled,
+                                       bool scaled) {
   if (length_unscaled == 0) {
     return;
   }
@@ -491,15 +492,22 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_
     uint32_t block_last = page_last >> 5;
     auto global_lock = global_critical_region_.Acquire(kTextureCacheLockSource);
     for (uint32_t i = block_first; i <= block_last; ++i) {
-      uint32_t add_bits = UINT32_MAX;
+      uint32_t mask_bits = UINT32_MAX;
       if (i == block_first) {
-        add_bits &= ~((UINT32_C(1) << (page_first & 31)) - 1);
+        mask_bits &= ~((UINT32_C(1) << (page_first & 31)) - 1);
       }
       if (i == block_last && (page_last & 31) != 31) {
-        add_bits &= (UINT32_C(1) << ((page_last & 31) + 1)) - 1;
+        mask_bits &= (UINT32_C(1) << ((page_last & 31) + 1)) - 1;
       }
-      scaled_resolve_pages_[i] |= add_bits;
-      scaled_resolve_pages_l2_[i >> 6] |= UINT64_C(1) << (i & 63);
+      if (scaled) {
+        scaled_resolve_pages_[i] |= mask_bits;
+        scaled_resolve_pages_l2_[i >> 6] |= UINT64_C(1) << (i & 63);
+      } else {
+        scaled_resolve_pages_[i] &= ~mask_bits;
+        if (scaled_resolve_pages_[i] == 0) {
+          scaled_resolve_pages_l2_[i >> 6] &= ~(UINT64_C(1) << (i & 63));
+        }
+      }
     }
   }
 

@@ -7720,6 +7720,16 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
   VulkanShader::VulkanTranslation* pixel_shader_translation;
   bool memexport_writes_possible = memexport_used_vertex || memexport_used_pixel;
 
+  // Under Stage 4 full bypass, skip FM3's 1280x720 scene-composite draw
+  // before primitive processing and texture requests so bypassed 3D HDR/post
+  // scene textures never touch shared memory or trigger sparse binds.
+  if (fh1_native_executor_ && !memexport_writes_possible &&
+      fh1_native_executor_->IsNativeFullBypassActive() &&
+      fh1_native_executor_->IsFm3SceneCompositePixelShader(pixel_shader)) {
+    fh1_native_executor_->CountEvent("native_3d_bypass_skip_draw");
+    return true;
+  }
+
   DrawCostMark(kCostAnalysis);
   // Two iterations because a submission (even the current one - in which case
   // it needs to be ended, and a new one must be started) may need to be awaited
@@ -9615,6 +9625,10 @@ void VulkanCommandProcessor::DisableHostOcclusionQueries() {
 }
 
 bool VulkanCommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_address) {
+  if (IsNativeFullBypassActive()) {
+    active_occlusion_query_ = {};
+    return true;
+  }
   if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
       occlusion_query_pool_ == VK_NULL_HANDLE || occlusion_query_readback_mapping_ == nullptr) {
     return false;
@@ -10223,17 +10237,54 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     uniform_buffer_pool_->FlushWrites();
 
     // Submit sparse binds earlier, before executing the deferred command
-    // buffer, to reduce latency.
+    // buffer, to reduce latency. Coalesce binds targeting the same VkBuffer
+    // into one VkSparseBufferMemoryBindInfo sorted by resourceOffset.
     if (!sparse_memory_binds_.empty()) {
       sparse_buffer_bind_infos_temp_.clear();
-      sparse_buffer_bind_infos_temp_.reserve(sparse_buffer_binds_.size());
-      for (const SparseBufferBind& sparse_buffer_bind : sparse_buffer_binds_) {
+      sparse_memory_binds_coalesced_temp_.clear();
+      sparse_memory_binds_coalesced_temp_.reserve(sparse_memory_binds_.size());
+      for (size_t i = 0; i < sparse_buffer_binds_.size(); ++i) {
+        const VkBuffer target_buffer = sparse_buffer_binds_[i].buffer;
+        bool already_emitted = false;
+        for (const VkSparseBufferMemoryBindInfo& existing : sparse_buffer_bind_infos_temp_) {
+          if (existing.buffer == target_buffer) {
+            already_emitted = true;
+            break;
+          }
+        }
+        if (already_emitted) {
+          continue;
+        }
+        const size_t coalesced_offset = sparse_memory_binds_coalesced_temp_.size();
+        for (size_t j = i; j < sparse_buffer_binds_.size(); ++j) {
+          if (sparse_buffer_binds_[j].buffer != target_buffer) {
+            continue;
+          }
+          const VkSparseMemoryBind* src =
+              sparse_memory_binds_.data() + sparse_buffer_binds_[j].bind_offset;
+          sparse_memory_binds_coalesced_temp_.insert(
+              sparse_memory_binds_coalesced_temp_.end(), src,
+              src + sparse_buffer_binds_[j].bind_count);
+        }
+        const size_t coalesced_count =
+            sparse_memory_binds_coalesced_temp_.size() - coalesced_offset;
+        std::sort(sparse_memory_binds_coalesced_temp_.begin() + coalesced_offset,
+                  sparse_memory_binds_coalesced_temp_.end(),
+                  [](const VkSparseMemoryBind& a, const VkSparseMemoryBind& b) {
+                    return a.resourceOffset < b.resourceOffset;
+                  });
         VkSparseBufferMemoryBindInfo& sparse_buffer_bind_info =
             sparse_buffer_bind_infos_temp_.emplace_back();
-        sparse_buffer_bind_info.buffer = sparse_buffer_bind.buffer;
-        sparse_buffer_bind_info.bindCount = sparse_buffer_bind.bind_count;
+        sparse_buffer_bind_info.buffer = target_buffer;
+        sparse_buffer_bind_info.bindCount = uint32_t(coalesced_count);
+        sparse_buffer_bind_info.pBinds = nullptr;
+      }
+      size_t running_offset = 0;
+      for (VkSparseBufferMemoryBindInfo& sparse_buffer_bind_info :
+           sparse_buffer_bind_infos_temp_) {
         sparse_buffer_bind_info.pBinds =
-            sparse_memory_binds_.data() + sparse_buffer_bind.bind_offset;
+            sparse_memory_binds_coalesced_temp_.data() + running_offset;
+        running_offset += sparse_buffer_bind_info.bindCount;
       }
       assert_false(semaphores_free_.empty());
       VkSemaphore bind_sparse_semaphore = semaphores_free_.back();
@@ -10264,8 +10315,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       }
       g_diag_bind_sparse_count.fetch_add(1u, std::memory_order_relaxed);
       if (IsNative3dBypassActive()) {
-        REXGPU_WARN("BIND_SPARSE during native bypass! binds={} frame={} sub={}",
-                    bind_sparse_info.bufferBindCount, frame_current_, GetCurrentSubmission());
+        REXGPU_WARN("BIND_SPARSE during native bypass! buffers={} ranges={} frame={} sub={}",
+                    bind_sparse_info.bufferBindCount, sparse_memory_binds_coalesced_temp_.size(),
+                    frame_current_, GetCurrentSubmission());
       }
       current_submission_wait_semaphores_.push_back(bind_sparse_semaphore);
       semaphores_free_.pop_back();

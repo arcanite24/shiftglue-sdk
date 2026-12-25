@@ -226,3 +226,41 @@ TEST_CASE("compressed textures do not select a partly owned scaled buffer",
   REQUIRE(cache.bound());
   CHECK_FALSE(cache.bound()->key().scaled_resolve);
 }
+
+TEST_CASE("unscaled resolve clears scaled ownership for Stage 4 readback coherency",
+          "[graphics][texture_cache]") {
+  RegisterFile regs;
+  TestSharedMemory memory;
+  TestTextureCache cache(regs, memory);
+  constexpr uint32_t kBase = 0x300000;
+  SetFetch(regs, 0, kBase);
+  cache.RequestTextures(1);
+  const auto* unscaled_tex = cache.bound();
+  REQUIRE(unscaled_tex);
+  CHECK_FALSE(unscaled_tex->key().scaled_resolve);
+  const uint32_t size = unscaled_tex->GetGuestBaseSize();
+
+  // Normal scaled resolve marks scaled_resolve_pages_ and selects scaled texture.
+  cache.MarkRangeAsResolved(kBase, size, true);
+  cache.RequestTextures(1);
+  REQUIRE(cache.bound());
+  CHECK(cache.bound()->key().scaled_resolve);
+
+  // Stage 4 full-bypass readback resolves directly unscaled into shared_memory
+  // without touching scaled_resolve_buffer_: must clear scaled ownership and
+  // preserve GPU-written validity so subsequent reads use shared_memory.
+  cache.MarkRangeAsResolved(kBase, size, false);
+  const auto valid_pages = memory.CountValidPages(kBase, size);
+  CHECK(valid_pages.first > 0);
+  CHECK(valid_pages.second == valid_pages.first);
+  cache.RequestTextures(1);
+  REQUIRE(cache.bound());
+  CHECK_FALSE(cache.bound()->key().scaled_resolve);
+  CHECK(cache.bound() == unscaled_tex);
+
+  // Negative control: re-marking scaled restores scaled ownership.
+  cache.MarkRangeAsResolved(kBase, size, true);
+  cache.RequestTextures(1);
+  REQUIRE(cache.bound());
+  CHECK(cache.bound()->key().scaled_resolve);
+}

@@ -29,6 +29,12 @@
 REXCVAR_DEFINE_BOOL(vulkan_sparse_shared_memory, true, "GPU/Vulkan",
                     "Use sparse shared memory on Vulkan")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(
+    vulkan_sparse_shared_memory_discrete_precommit, true, "GPU/Vulkan",
+    "On discrete GPUs with at least 4 GiB of device-local VRAM, allocate shared memory "
+    "densely up front instead of lazily binding 4 MB sparse pages during gameplay "
+    "(eliminates runtime vkQueueBindSparse stalls during Stage 4 native bypass)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_UINT32(vulkan_sparse_shared_memory_turnip, 1, "GPU/Vulkan",
                       "Sparse shared memory on Turnip: 0 never, 1 on the Adreno 740 only "
                       "(checked with Turnip gen8-v37, NN-6.1), 2 on every Adreno")
@@ -153,8 +159,96 @@ bool VulkanSharedMemory::Initialize() {
     }
   }
 
+  bool prefer_dense_discrete = false;
   if (!host_mapping_ && REXCVAR_GET(vulkan_sparse_shared_memory) && !sparse_broken &&
-      vulkan_device->properties().sparseResidencyBuffer) {
+      REXCVAR_GET(vulkan_sparse_shared_memory_discrete_precommit) &&
+      rex::cvar::GetFlagSource("vulkan_sparse_shared_memory") == rex::cvar::Source::kDefault) {
+    const auto& ifn = vulkan_device->vulkan_instance()->functions();
+    VkPhysicalDeviceProperties phys_props = {};
+    VkPhysicalDeviceMemoryProperties mem_props = {};
+    ifn.vkGetPhysicalDeviceProperties(vulkan_device->physical_device(), &phys_props);
+    ifn.vkGetPhysicalDeviceMemoryProperties(vulkan_device->physical_device(), &mem_props);
+    if (phys_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+      VkDeviceSize device_local_bytes = 0;
+      for (uint32_t i = 0; i < mem_props.memoryHeapCount; ++i) {
+        if (mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+          device_local_bytes += mem_props.memoryHeaps[i].size;
+        }
+      }
+      if (device_local_bytes >= (VkDeviceSize(4) << 30)) {
+        prefer_dense_discrete = true;
+        REXGPU_INFO(
+            "Shared memory: using dense {} MB buffer on discrete GPU ({} MB device-local VRAM) "
+            "to avoid runtime vkQueueBindSparse stalls",
+            kBufferSize >> 20, device_local_bytes >> 20);
+      }
+    }
+  }
+
+  auto try_create_dense_buffer = [&]() -> bool {
+    VkBufferCreateInfo dense_create_info = buffer_create_info;
+    dense_create_info.flags &= ~sparse_flags;
+    if (dfn.vkCreateBuffer(device, &dense_create_info, nullptr, &buffer_) != VK_SUCCESS) {
+      REXGPU_ERROR("Shared memory: Failed to create the {} MB Vulkan buffer", kBufferSize >> 20);
+      return false;
+    }
+    VkMemoryRequirements buffer_memory_requirements;
+    dfn.vkGetBufferMemoryRequirements(device, buffer_, &buffer_memory_requirements);
+    if (!rex::bit_scan_forward(
+            buffer_memory_requirements.memoryTypeBits & vulkan_device->memory_types().device_local,
+            &buffer_memory_type_)) {
+      REXGPU_ERROR(
+          "Shared memory: Failed to get a device-local Vulkan memory type for "
+          "the buffer");
+      dfn.vkDestroyBuffer(device, buffer_, nullptr);
+      buffer_ = VK_NULL_HANDLE;
+      return false;
+    }
+    VkMemoryAllocateInfo buffer_memory_allocate_info;
+    VkMemoryAllocateInfo* buffer_memory_allocate_info_last = &buffer_memory_allocate_info;
+    buffer_memory_allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    buffer_memory_allocate_info.pNext = nullptr;
+    buffer_memory_allocate_info.allocationSize = buffer_memory_requirements.size;
+    buffer_memory_allocate_info.memoryTypeIndex = buffer_memory_type_;
+    VkMemoryDedicatedAllocateInfo buffer_memory_dedicated_allocate_info;
+    if (vulkan_device->extensions().ext_1_1_KHR_dedicated_allocation) {
+      buffer_memory_allocate_info_last->pNext = &buffer_memory_dedicated_allocate_info;
+      buffer_memory_allocate_info_last =
+          reinterpret_cast<VkMemoryAllocateInfo*>(&buffer_memory_dedicated_allocate_info);
+      buffer_memory_dedicated_allocate_info.sType =
+          VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+      buffer_memory_dedicated_allocate_info.pNext = nullptr;
+      buffer_memory_dedicated_allocate_info.image = VK_NULL_HANDLE;
+      buffer_memory_dedicated_allocate_info.buffer = buffer_;
+    }
+    VkDeviceMemory buffer_memory;
+    if (dfn.vkAllocateMemory(device, &buffer_memory_allocate_info, nullptr, &buffer_memory) !=
+        VK_SUCCESS) {
+      REXGPU_WARN(
+          "Shared memory: Failed to allocate {} MB of dense memory for the Vulkan "
+          "buffer",
+          kBufferSize >> 20);
+      dfn.vkDestroyBuffer(device, buffer_, nullptr);
+      buffer_ = VK_NULL_HANDLE;
+      return false;
+    }
+    if (dfn.vkBindBufferMemory(device, buffer_, buffer_memory, 0) != VK_SUCCESS) {
+      REXGPU_ERROR("Shared memory: Failed to bind memory to the Vulkan buffer");
+      dfn.vkFreeMemory(device, buffer_memory, nullptr);
+      dfn.vkDestroyBuffer(device, buffer_, nullptr);
+      buffer_ = VK_NULL_HANDLE;
+      return false;
+    }
+    buffer_memory_.push_back(buffer_memory);
+    return true;
+  };
+
+  if (prefer_dense_discrete) {
+    (void)try_create_dense_buffer();
+  }
+
+  if (!host_mapping_ && buffer_ == VK_NULL_HANDLE && REXCVAR_GET(vulkan_sparse_shared_memory) &&
+      !sparse_broken && vulkan_device->properties().sparseResidencyBuffer) {
     if (dfn.vkCreateBuffer(device, &buffer_create_info, nullptr, &buffer_) == VK_SUCCESS) {
       VkMemoryRequirements buffer_memory_requirements;
       dfn.vkGetBufferMemoryRequirements(device, buffer_, &buffer_memory_requirements);
@@ -197,53 +291,7 @@ bool VulkanSharedMemory::Initialize() {
         "memory usage may increase significantly because a full {} MB buffer "
         "will be created",
         kBufferSize >> 20);
-    buffer_create_info.flags &= ~sparse_flags;
-    if (dfn.vkCreateBuffer(device, &buffer_create_info, nullptr, &buffer_) != VK_SUCCESS) {
-      REXGPU_ERROR("Shared memory: Failed to create the {} MB Vulkan buffer", kBufferSize >> 20);
-      Shutdown();
-      return false;
-    }
-    VkMemoryRequirements buffer_memory_requirements;
-    dfn.vkGetBufferMemoryRequirements(device, buffer_, &buffer_memory_requirements);
-    if (!rex::bit_scan_forward(
-            buffer_memory_requirements.memoryTypeBits & vulkan_device->memory_types().device_local,
-            &buffer_memory_type_)) {
-      REXGPU_ERROR(
-          "Shared memory: Failed to get a device-local Vulkan memory type for "
-          "the buffer");
-      Shutdown();
-      return false;
-    }
-    VkMemoryAllocateInfo buffer_memory_allocate_info;
-    VkMemoryAllocateInfo* buffer_memory_allocate_info_last = &buffer_memory_allocate_info;
-    buffer_memory_allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    buffer_memory_allocate_info.pNext = nullptr;
-    buffer_memory_allocate_info.allocationSize = buffer_memory_requirements.size;
-    buffer_memory_allocate_info.memoryTypeIndex = buffer_memory_type_;
-    VkMemoryDedicatedAllocateInfo buffer_memory_dedicated_allocate_info;
-    if (vulkan_device->extensions().ext_1_1_KHR_dedicated_allocation) {
-      buffer_memory_allocate_info_last->pNext = &buffer_memory_dedicated_allocate_info;
-      buffer_memory_allocate_info_last =
-          reinterpret_cast<VkMemoryAllocateInfo*>(&buffer_memory_dedicated_allocate_info);
-      buffer_memory_dedicated_allocate_info.sType =
-          VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
-      buffer_memory_dedicated_allocate_info.pNext = nullptr;
-      buffer_memory_dedicated_allocate_info.image = VK_NULL_HANDLE;
-      buffer_memory_dedicated_allocate_info.buffer = buffer_;
-    }
-    VkDeviceMemory buffer_memory;
-    if (dfn.vkAllocateMemory(device, &buffer_memory_allocate_info, nullptr, &buffer_memory) !=
-        VK_SUCCESS) {
-      REXGPU_ERROR(
-          "Shared memory: Failed to allocate {} MB of memory for the Vulkan "
-          "buffer",
-          kBufferSize >> 20);
-      Shutdown();
-      return false;
-    }
-    buffer_memory_.push_back(buffer_memory);
-    if (dfn.vkBindBufferMemory(device, buffer_, buffer_memory, 0) != VK_SUCCESS) {
-      REXGPU_ERROR("Shared memory: Failed to bind memory to the Vulkan buffer");
+    if (!try_create_dense_buffer()) {
       Shutdown();
       return false;
     }
