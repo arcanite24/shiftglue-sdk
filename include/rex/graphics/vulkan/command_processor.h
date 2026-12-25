@@ -486,7 +486,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool ExecuteSubmission(DeferredCommandBuffer& tape, const CommandBuffer& command_buffer,
                          const std::vector<VkSemaphore>& wait_semaphores,
                          const std::vector<VkPipelineStageFlags>& wait_stage_masks,
-                         VkFence fence);
+                         VkFence fence, int64_t* queue_lock_ns_out = nullptr);
   void StartSubmissionWorker();
   void StopSubmissionWorker();
   void SubmissionWorkerMain();

@@ -3967,7 +3967,16 @@ void Fh1NativeExecutor::OnSwap(uint64_t frame) {
   native_full_bypass_frame_.store(now_full_bypass, std::memory_order_release);
   if ((was_full_bypass && !now_full_bypass) ||
       (was_3d_bypass && !now_3d_bypass)) {
-    // Invalidate stale EDRAM / texture cache bindings before Xenos resumes Map/Pause/UI draws.
+    // Invalidate stale EDRAM tile ownership (depth/minimap tiles left behind after
+    // TrimIdle3dSurfaces) and texture cache bindings before Xenos resumes Map/Pause/UI draws.
+    tiles_.Reset();
+    for (auto& memo : prepare_memos_) memo = {};
+    for (auto& recent : recent_prepares_) recent = {};
+    for (SurfaceFront& front : surface_front_) front = SurfaceFront();
+    for (auto& [key, surface] : surfaces_) {
+      surface.pending_clears.clear();
+    }
+    pending_clear_surfaces_ = 0;
     command_processor_.ClearCaches();
   }
   if (native_3d_bypass_frame_) {

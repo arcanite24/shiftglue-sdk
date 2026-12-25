@@ -82,6 +82,9 @@ std::unique_ptr<VulkanFrameGenerator> CreateVulkanDlssFrameGenerator(const Vulka
 // UP-5.2: LSFG 3.1 from the player's own Lossless.dll, its shaders translated
 // at run time. Null unless present_lsfg_dll or present_lsfg_experimental is set.
 std::unique_ptr<VulkanFrameGenerator> CreateVulkanLsfgFrameGenerator(const VulkanDevice* device);
+// Lightweight Vulkan compute motion-vector 2x frame generator (works on every
+// Vulkan 1.1+ device including Android without external SDK runtimes).
+std::unique_ptr<VulkanFrameGenerator> CreateVulkanMvfgFrameGenerator(const VulkanDevice* device);
 
 }  // namespace vulkan
 }  // namespace ui

@@ -556,6 +556,8 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
+  SyncAxesFromSdlLocked(*controller);
+
   // Make sure packet_number is only incremented by 1, even if there have been
   // multiple updates between GetState calls. Also track `is_active` to
   // increment the packet number if it changed.
@@ -724,6 +726,7 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
   const X_INPUT_GAMEPAD* gamepad = nullptr;
   KeystrokeState* last_state = nullptr;
   if (controller) {
+    SyncAxesFromSdlLocked(*controller);
     gamepad = &controller->state.gamepad;
     last_state = &controller->keystroke;
   } else if (wheel_ && wheel_->id == id) {
@@ -992,6 +995,36 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
 
   REXLOG_INFO("SDL OnControllerDeviceAdded: connection order {}, device {}.", ordinal,
               static_cast<uint64_t>(state.id));
+  if (char* mapping = SDL_GetGamepadMapping(controller)) {
+    REXLOG_INFO("SDL pad mapping: {}", mapping);
+    SDL_free(mapping);
+  }
+}
+
+void SDLInputDriver::SyncAxesFromSdlLocked(ControllerState& controller) {
+  if (!controller.sdl) {
+    return;
+  }
+  auto invert_y = [](int16_t v) -> int16_t { return v == 0 ? int16_t(0) : static_cast<int16_t>(~v); };
+  auto& pad = controller.state.gamepad;
+  const int16_t lx = SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_LEFTX);
+  const int16_t ly = invert_y(SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_LEFTY));
+  const int16_t rx = SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_RIGHTX);
+  const int16_t ry = invert_y(SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_RIGHTY));
+  const uint8_t lt = static_cast<uint8_t>(
+      std::max<int16_t>(0, SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_LEFT_TRIGGER)) >> 7);
+  const uint8_t rt = static_cast<uint8_t>(
+      std::max<int16_t>(0, SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) >> 7);
+  if (pad.thumb_lx != lx || pad.thumb_ly != ly || pad.thumb_rx != rx || pad.thumb_ry != ry ||
+      pad.left_trigger != lt || pad.right_trigger != rt) {
+    pad.thumb_lx = lx;
+    pad.thumb_ly = ly;
+    pad.thumb_rx = rx;
+    pad.thumb_ry = ry;
+    pad.left_trigger = lt;
+    pad.right_trigger = rt;
+    controller.state_changed = true;
+  }
 }
 
 void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {

@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rex {
@@ -65,6 +66,13 @@ std::vector<UpscalerInfo> GetSpatialUpscalerInfos();
 // motion blur and depth of field. Any thread.
 bool IsTemporalUpscalerActive();
 void SetTemporalUpscalerActive(bool active);
+
+// Runtime availability of upscalers and frame generators reported by the active
+// presenter after probing hardware capabilities and external runtimes. Any thread.
+void SetAvailableUpscalers(std::vector<std::string> ids);
+bool IsUpscalerAvailable(std::string_view id);
+void SetAvailableFrameGenerators(std::vector<std::string> ids);
+bool IsFrameGeneratorAvailable(std::string_view id);
 
 // Per-frame description of a temporal upscale, for every graphics API.
 // The game camera of a frame, for a temporal upscaler's depth and motion.

@@ -10,7 +10,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstdint>
 #include <memory>
+#include <string>
 
 #include <rex/ui/immediate_drawer.h>
 #include <rex/ui/presenter.h>
@@ -25,6 +27,14 @@ class Window;
 // according to the rules of the backing graphics API.
 class GraphicsProvider {
  public:
+  struct GpuDeviceInfo {
+    std::string device_name;
+    uint32_t vendor_id = 0;
+    uint32_t device_id = 0;
+    bool is_discrete = false;
+    uint64_t vram_bytes = 0;
+  };
+
   enum class GpuVendorID {
     kAMD = 0x1002,
     kApple = 0x106B,
@@ -50,6 +60,8 @@ class GraphicsProvider {
           Presenter::FatalErrorHostGpuLossCallback) = 0;
 
   virtual std::unique_ptr<ImmediateDrawer> CreateImmediateDrawer() = 0;
+
+  virtual GpuDeviceInfo GetGpuDeviceInfo() const { return {}; }
 
  protected:
   GraphicsProvider() = default;

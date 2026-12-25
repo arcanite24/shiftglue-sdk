@@ -229,18 +229,25 @@ class Presenter {
       // where available; currently still experimental due to limited temporal
       // inputs in the presenter path.
       kFsr3,
+      // FidelityFX FSR 4 ML temporal upscaler (FP8 / INT8 / INT8 Lite via SDK 2.4+).
+      kFsr4,
       // NVIDIA DLSS Super Resolution through NGX (FSR 1 without it).
       kDlss,
+      // Intel XeSS Super Resolution through Vulkan (XMX / cross-vendor DP4a).
+      kXess,
       // Lightweight built-in Karis-weighted TAA / TAA-U (available on every Vulkan GPU).
       kTaa,
+      // Mobile-tuned 2-pass Qualcomm SGSR 2 temporal AA & upscaler (every Vulkan GPU).
+      kSgsr2,
 #endif
     };
 
 #if defined(REX_HAS_FIDELITYFX_SDK)
     // The effects fed to a temporal upscaler provider.
     static constexpr bool IsTemporalEffect(Effect effect) {
-      return effect == Effect::kFsr2 || effect == Effect::kFsr3 || effect == Effect::kDlss ||
-             effect == Effect::kTaa;
+      return effect == Effect::kFsr2 || effect == Effect::kFsr3 || effect == Effect::kFsr4 ||
+             effect == Effect::kDlss || effect == Effect::kXess || effect == Effect::kTaa ||
+             effect == Effect::kSgsr2;
     }
 #endif
 
@@ -374,7 +381,16 @@ class Presenter {
   bool RefreshGuestOutput(uint32_t frontbuffer_width, uint32_t frontbuffer_height,
                           uint32_t display_aspect_ratio_x, uint32_t display_aspect_ratio_y,
                           std::function<bool(GuestOutputRefreshContext& context)> refresher,
-                          bool pre_scaled_render = false);
+                          bool pre_scaled_render = false, bool force_letterbox = false);
+  // Authoritative per-frame override (set synchronously from the guest/runtime
+  // thread) so 16:9 loading screens and FMVs pillarbox/letterbox cleanly on
+  // non-16:9 displays even when present_letterbox is false (Ultrawide/Stretch).
+  void SetGuestOutputForceLetterbox(bool force) {
+    guest_output_force_letterbox_.store(force, std::memory_order_release);
+  }
+  bool GetGuestOutputForceLetterbox() const {
+    return guest_output_force_letterbox_.load(std::memory_order_acquire);
+  }
   // For a refresher whose GPU work is submitted later on another thread: when
   // set, the step of a refresh that follows the refresher (making the image
   // the next to present, and painting it) is handed to the deferrer instead
@@ -386,6 +402,16 @@ class Presenter {
     guest_output_publish_deferrer_ = std::move(deferrer);
   }
   bool IsGuestOutputPublishDeferred() const { return bool(guest_output_publish_deferrer_); }
+  bool HasWritableGuestOutputSlot() const {
+    // Load in_flight before acquired_and_ready so clearing in_flight after publishing
+    // ready can never hide a slot in both loads.
+    const uint8_t in_flight = guest_output_mailbox_in_flight_mask_.load(std::memory_order_acquire);
+    const uint32_t aq_and_ready =
+        guest_output_mailbox_acquired_and_ready_.load(std::memory_order_acquire);
+    const uint8_t busy =
+        uint8_t((1u << (aq_and_ready & 3u)) | (1u << ((aq_and_ready >> 2) & 3u)) | in_flight);
+    return (busy & 0x7u) != 0x7u;
+  }
   // The implementation must be callable from any thread, including from
   // multiple at the same time, and it should acquire the latest guest output
   // image via ConsumeGuestOutput.
@@ -477,6 +503,15 @@ class Presenter {
     uint32_t width;
     uint32_t height;
   };
+
+  // Pure aspect-preserving placement helper used by GetGuestOutputPaintFlow
+  // and unit tests. Never stretches when effective_letterbox is true.
+  static GuestOutputRect ComputeGuestOutputRect(uint32_t surface_width, uint32_t surface_height,
+                                                uint32_t host_rt_width, uint32_t host_rt_height,
+                                                uint32_t display_aspect_x, uint32_t display_aspect_y,
+                                                bool allow_overscan_cutoff,
+                                                int32_t safe_area_x, int32_t safe_area_y,
+                                                bool present_letterbox, bool force_letterbox);
   std::optional<GuestOutputRect> GetPaintedGuestOutputRectFromUIThread() const {
     return painted_guest_output_rect_;
   }
@@ -520,6 +555,10 @@ class Presenter {
     // True when the renderer already rendered at the target internal render scale
     // so temporal upscalers should skip redundant pre-downscaling.
     bool pre_scaled_render = false;
+    // True when the current frame must preserve its display aspect ratio with
+    // pillarbox/letterbox bars regardless of present_letterbox (e.g. 16:9
+    // loading screens, menus, and FMVs on non-16:9 displays).
+    bool force_letterbox = false;
 
     GuestOutputProperties() { SetToInactive(); }
 
@@ -534,6 +573,7 @@ class Presenter {
       display_aspect_ratio_x = 0;
       display_aspect_ratio_y = 0;
       is_8bpc = false;
+      force_letterbox = false;
     }
   };
 
@@ -1076,6 +1116,8 @@ class Presenter {
   // accessible only by the guest output refreshing - it's the image that the
   // refresher may write to.
   uint32_t guest_output_mailbox_writable_ = 1;
+  // Bitmask of mailbox slots currently queued on the deferred publish worker.
+  std::atomic<uint8_t> guest_output_mailbox_in_flight_mask_{0};
   // The guest output images may be consumed by two operations - painting, and
   // capturing to a CPU-side buffer. These two usually never happen in parallel
   // in reality though, as they're usually not even needed both at once in the
@@ -1107,10 +1149,11 @@ class Presenter {
   // Accessible only by refreshing, whether the last refresh contained an image
   // rather than being blank.
   bool guest_output_active_last_refresh_ = false;
+  std::atomic<bool> guest_output_force_letterbox_{true};
   GuestOutputPublishDeferrer guest_output_publish_deferrer_;
-  // Makes the writable image the ready one and paints it (the part of a
-  // refresh after the refresher).
-  void PublishGuestOutput();
+  // Makes the specified mailbox image the ready one and paints it (the part of
+  // a refresh after the refresher).
+  void PublishGuestOutput(uint32_t mailbox_index);
 
   // Ordered by the Z order, and then by the time of addition.
   // Note: All the iteration logic involving this Z ordering must be the same as

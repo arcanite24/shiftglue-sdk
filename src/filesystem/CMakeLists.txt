@@ -8,6 +8,7 @@ add_library(rexfilesystem OBJECT
     devices/host_path_device.cpp
     devices/host_path_entry.cpp
     devices/host_path_file.cpp
+    devices/host_path_read_cache.cpp
     devices/null_device.cpp
     devices/null_entry.cpp
     devices/null_file.cpp

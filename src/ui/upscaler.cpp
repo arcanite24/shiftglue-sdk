@@ -1,6 +1,8 @@
 #include <rex/ui/upscaler.h>
 
+#include <algorithm>
 #include <atomic>
+#include <mutex>
 
 namespace rex {
 namespace ui {
@@ -43,6 +45,9 @@ const char* GetUpscalerModeName(UpscalerMode mode) {
 
 namespace {
 std::atomic<bool> temporal_upscaler_active = false;
+std::mutex available_providers_mutex;
+std::vector<std::string> available_upscaler_ids;
+std::vector<std::string> available_frame_generator_ids;
 }  // namespace
 
 bool IsTemporalUpscalerActive() {
@@ -51,6 +56,31 @@ bool IsTemporalUpscalerActive() {
 
 void SetTemporalUpscalerActive(bool active) {
   temporal_upscaler_active.store(active, std::memory_order_relaxed);
+}
+
+void SetAvailableUpscalers(std::vector<std::string> ids) {
+  std::lock_guard<std::mutex> lock(available_providers_mutex);
+  available_upscaler_ids = std::move(ids);
+}
+
+bool IsUpscalerAvailable(std::string_view id) {
+  if (id == "bilinear" || id == "cas" || id == "fsr") {
+    return true;
+  }
+  std::lock_guard<std::mutex> lock(available_providers_mutex);
+  return std::find(available_upscaler_ids.begin(), available_upscaler_ids.end(), id) !=
+         available_upscaler_ids.end();
+}
+
+void SetAvailableFrameGenerators(std::vector<std::string> ids) {
+  std::lock_guard<std::mutex> lock(available_providers_mutex);
+  available_frame_generator_ids = std::move(ids);
+}
+
+bool IsFrameGeneratorAvailable(std::string_view id) {
+  std::lock_guard<std::mutex> lock(available_providers_mutex);
+  return std::find(available_frame_generator_ids.begin(), available_frame_generator_ids.end(),
+                   id) != available_frame_generator_ids.end();
 }
 
 std::vector<UpscalerInfo> GetSpatialUpscalerInfos() {

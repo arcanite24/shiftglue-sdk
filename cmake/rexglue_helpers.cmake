@@ -42,6 +42,15 @@ function(_rexglue_stage_dlss_runtime target_name)
     endif()
 endfunction()
 
+# Intel's XeSS runtime and licence (cmake/rexglue_xess.cmake).
+function(_rexglue_stage_xess_runtime target_name)
+    if(REXGLUE_XESS_RUNTIME_DIR AND REXGLUE_XESS_INCLUDE_DIR)
+        _rexglue_stage_upscaler_files(${target_name} "xess/${REXGLUE_XESS_VERSION}"
+            "${REXGLUE_XESS_RUNTIME_DIR}/libxess.dll"
+            "${REXGLUE_XESS_RUNTIME_DIR}/LICENSE.txt")
+    endif()
+endfunction()
+
 # The FidelityFX library the FSR provider loads, staged in
 # upscalers/fidelityfx/<version>/ beside the executable: on Windows AMD's
 # signed runtime (cmake/rexglue_ffx_api_headers.cmake), on Linux and macOS
@@ -54,7 +63,18 @@ function(_rexglue_stage_fidelityfx_runtime target_name)
         if(NOT REXGLUE_FFX_LICENSE)
             set(REXGLUE_FFX_LICENSE "${_source}/LICENSE.txt")
         endif()
-        if(REXGLUE_FIDELITYFX_RUNTIME AND REXGLUE_USE_VULKAN AND REXGLUE_FFX_RUNTIME_DLL)
+        if(REXGLUE_FIDELITYFX_RUNTIME AND REXGLUE_USE_VULKAN AND REXGLUE_FFX_RUNTIME_DIR)
+            set(_ffx_files
+                "${REXGLUE_FFX_RUNTIME_DIR}/amd_fidelityfx_loader_vk.dll"
+                "${REXGLUE_FFX_RUNTIME_DIR}/amd_fidelityfx_upscaler_vk.dll"
+                "${REXGLUE_FFX_RUNTIME_DIR}/amd_fidelityfx_framegeneration_vk.dll")
+            set(_ffx_ver "${REXGLUE_FFX_VERSION}")
+            if(NOT _ffx_ver)
+                set(_ffx_ver "2.4.0")
+            endif()
+            _rexglue_stage_upscaler_files(${target_name} "fidelityfx/${_ffx_ver}"
+                ${_ffx_files} "${REXGLUE_FFX_LICENSE}")
+        elseif(REXGLUE_FIDELITYFX_RUNTIME AND REXGLUE_USE_VULKAN AND REXGLUE_FFX_RUNTIME_DLL)
             _rexglue_stage_upscaler_files(${target_name} "fidelityfx/1.1.4"
                 "${REXGLUE_FFX_RUNTIME_DLL}" "${REXGLUE_FFX_LICENSE}")
         endif()
@@ -348,6 +368,7 @@ function(rexglue_configure_target target_name)
     endif()
     _rexglue_stage_fidelityfx_runtime(${target_name})
     _rexglue_stage_dlss_runtime(${target_name})
+    _rexglue_stage_xess_runtime(${target_name})
 endfunction()
 
 #==========================================================

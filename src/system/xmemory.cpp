@@ -424,12 +424,23 @@ void Memory::UnmapViews() {
   }
 }
 
+std::array<uint64_t, Memory::kAccessEpochBucketCount> Memory::access_epochs() const noexcept {
+  return {
+      heaps_.v00000000.access_epoch(),
+      heaps_.v40000000.access_epoch(),
+      heaps_.v80000000.access_epoch(),
+      heaps_.v90000000.access_epoch(),
+      heaps_.physical.access_epoch(),
+  };
+}
+
 void Memory::Reset() {
   heaps_.v00000000.Reset();
   heaps_.v40000000.Reset();
   heaps_.v80000000.Reset();
   heaps_.v90000000.Reset();
   heaps_.physical.Reset();
+  BumpAccessEpoch();
 }
 
 const BaseHeap* Memory::LookupHeap(uint32_t address) const {
@@ -523,6 +534,9 @@ bool Memory::RetireImageRange(uint32_t address, uint32_t size, bool release) {
 #else
   (void)release;
 #endif
+  heaps_.v80000000.BumpAccessEpoch();
+  heaps_.v90000000.BumpAccessEpoch();
+  BumpAccessEpoch();
   return true;
 #else
   (void)address;
@@ -1201,6 +1215,7 @@ void BaseHeap::Dispose() {
       page_number += page_entry.region_page_count;
     }
   }
+  BumpAccessEpoch();
 }
 
 void BaseHeap::DumpMap() {
@@ -1384,6 +1399,7 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
     }
   }
 
+  BumpAccessEpoch();
   return true;
 }
 
@@ -1392,6 +1408,7 @@ void BaseHeap::Reset() {
   std::memset(page_table_.data(), 0, sizeof(PageEntry) * page_table_.size());
   // TODO(Triang3l): Remove access callbacks from pages if this is a physical
   // memory heap.
+  BumpAccessEpoch();
 }
 
 bool BaseHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_type, uint32_t protect,
@@ -1750,6 +1767,7 @@ bool BaseHeap::Decommit(uint32_t address, uint32_t size) {
     auto& page_entry = page_table_[page_number];
     page_entry.state &= ~memory::kMemoryAllocationCommit;
   }
+  BumpAccessEpoch();
 
   if (!SyncHostPageAccess(start_page_number, end_page_number)) {
     return false;
@@ -1828,6 +1846,7 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
     page_entry.qword = 0;
     unreserved_page_count_++;
   }
+  BumpAccessEpoch();
 
   if (!SyncHostPageAccess(base_page_number, end_page_number)) {
     return false;
@@ -1911,10 +1930,19 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
     }
   }
 
-  // Perform table change.
+  // Perform table change. Only invalidate readability caches when read access
+  // is actually revoked on a previously readable page.
+  const bool keeps_read = (protect & memory::kMemoryProtectRead) != 0u;
+  bool read_revoked = false;
   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
     auto& page_entry = page_table_[page_number];
+    if (!keeps_read && (page_entry.current_protect & memory::kMemoryProtectRead) != 0u) {
+      read_revoked = true;
+    }
     page_entry.current_protect = protect;
+  }
+  if (read_revoked) {
+    BumpAccessEpoch();
   }
 
   if (!SyncHostPageAccess(start_page_number, end_page_number)) {

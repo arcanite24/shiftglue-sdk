@@ -12,6 +12,8 @@
 #include <rex/filesystem/devices/host_path_entry.h>
 #include <rex/filesystem/devices/host_path_file.h>
 
+#include "host_path_read_cache.h"
+
 #include <rex/filesystem.h>
 #include <rex/filesystem/device.h>
 #include <rex/filesystem/devices/host_path_device.h>
@@ -83,6 +85,10 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
       (desired_access & (FileAccess::kFileWriteData | FileAccess::kFileAppendData))) {
     REXFS_ERROR("Attempting to open file for write access on read-only device");
     return X_STATUS_ACCESS_DENIED;
+  }
+  X_STATUS cached_status = X_STATUS_SUCCESS;
+  if (HostPathReadCache::TryOpen(this, desired_access, out_file, &cached_status)) {
+    return cached_status;
   }
   auto file_handle = rex::filesystem::FileHandle::OpenExisting(
       host_path_, desired_access, static_cast<HostPathDevice*>(device_)->allow_share_delete());

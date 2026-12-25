@@ -156,6 +156,18 @@ uint32_t ShaderResourceId(const std::string& name) {
   return it == NameTable().end() ? 0 : it->second;
 }
 
+uint32_t SpirvFp16ShaderResourceId(const std::string& name) {
+  const uint32_t dxbc_id = ShaderResourceId(name);
+  return dxbc_id ? dxbc_id + 49u : 0u;
+}
+
+bool IsSpirvBlob(const std::vector<uint8_t>& blob) {
+  if (blob.size() < 20u || (blob.size() & 3u) != 0u) return false;
+  uint32_t magic = 0;
+  std::memcpy(&magic, blob.data(), sizeof(magic));
+  return magic == 0x07230203u;
+}
+
 std::vector<std::string> ShaderNames() {
   std::vector<std::string> names;
   for (const auto& entry : NameTable()) {
@@ -200,6 +212,41 @@ std::vector<uint8_t> TranslateShader(const std::vector<uint8_t>& dxbc) {
   std::vector<uint8_t> spirv(code.size());
   std::memcpy(spirv.data(), code.data(), code.size());
   return spirv;
+}
+
+std::vector<uint8_t> RemapSpirvBindings(const std::vector<uint8_t>& spirv) {
+  if (!IsSpirvBlob(spirv)) {
+    throw std::runtime_error("not a valid SPIR-V shader blob");
+  }
+  std::vector<uint8_t> out = spirv;
+  uint32_t* words = reinterpret_cast<uint32_t*>(out.data());
+  const size_t word_count = out.size() / sizeof(uint32_t);
+  struct BindingLoc {
+    uint32_t old_binding;
+    size_t word_index;
+  };
+  std::vector<BindingLoc> locs;
+  constexpr uint16_t kOpDecorate = 71u;
+  constexpr uint16_t kOpFunction = 54u;
+  constexpr uint32_t kDecorationBinding = 33u;
+  for (size_t i = 5u; i < word_count;) {
+    const uint32_t header = words[i];
+    const uint16_t wc = static_cast<uint16_t>(header >> 16u);
+    const uint16_t op = static_cast<uint16_t>(header & 0xFFFFu);
+    if (wc == 0u || i + wc > word_count) break;
+    if (op == kOpFunction) break;
+    if (op == kOpDecorate && wc >= 4u && words[i + 2u] == kDecorationBinding) {
+      locs.push_back({words[i + 3u], i + 3u});
+    }
+    i += wc;
+  }
+  std::stable_sort(locs.begin(), locs.end(), [](const BindingLoc& a, const BindingLoc& b) {
+    return a.old_binding < b.old_binding;
+  });
+  for (uint32_t idx = 0; idx < uint32_t(locs.size()); ++idx) {
+    words[locs[idx].word_index] = idx;
+  }
+  return out;
 }
 
 }  // namespace lsfg

@@ -58,7 +58,7 @@ REXCVAR_DEFINE_BOOL(android_gpu_driver_sysmem, true, "UI/Vulkan",
                     "system memory (TU_DEBUG=sysmem), unless TU_DEBUG is already set in "
                     "android_gpu_driver_env or the environment")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_BOOL(android_gpu_turbo, false, "UI/Vulkan",
+REXCVAR_DEFINE_BOOL(android_gpu_turbo, true, "UI/Vulkan",
                     "Run the Adreno GPU at its highest clocks while the game is shown (thermal "
                     "limits still apply); restored in the background and at exit")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);

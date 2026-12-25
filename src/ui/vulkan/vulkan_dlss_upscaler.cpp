@@ -38,10 +38,11 @@ REXCVAR_DEFINE_STRING(present_dlss_runtime, "", "UI/Presenter",
                       "Folder holding the DLSS runtime (nvngx_dlss.dll); empty searches "
                       "upscalers/dlss/<version> next to the executable, newest first");
 
-REXCVAR_DEFINE_STRING(present_dlss_preset, "default", "UI/Presenter",
-                      "DLSS preset: default (the DLSS runtime's choice per mode, and the one the "
-                      "NVIDIA app's override replaces), j, k, l or m")
-    .allowed({"default", "j", "k", "l", "m"});
+REXCVAR_DEFINE_STRING(present_dlss_preset, "auto", "UI/Presenter",
+                      "DLSS 4.5 preset: auto (K for DLAA/Quality/Balanced, M for Performance, "
+                      "L for Ultra Performance), default (runtime / NVIDIA App), j, k, l or m")
+    .allowed({"auto", "default", "j", "k", "l", "m"})
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(present_dlss_frame_generation, true, "UI/Presenter",
                     "Offer DLSS frame generation (present_frame_generation=dlss) through NGX; "
@@ -228,8 +229,21 @@ NVSDK_NGX_PerfQuality_Value PerfQualityForRatio(float ratio) {
   return NVSDK_NGX_PerfQuality_Value_UltraPerformance;
 }
 
-NVSDK_NGX_DLSS_Hint_Render_Preset PresetFromCvar() {
+NVSDK_NGX_DLSS_Hint_Render_Preset PresetFromCvar(NVSDK_NGX_PerfQuality_Value quality) {
   const std::string preset = REXCVAR_GET(present_dlss_preset);
+  if (preset == "auto") {
+    // NVIDIA DLSS 4.5 recommended per-mode Transformer mapping:
+    // K (Gen-1 Transformer) for DLAA/Quality/Balanced, M (Gen-2) for Performance,
+    // L (Gen-2) for Ultra Performance.
+    switch (quality) {
+      case NVSDK_NGX_PerfQuality_Value_MaxPerf:
+        return NVSDK_NGX_DLSS_Hint_Render_Preset_M;
+      case NVSDK_NGX_PerfQuality_Value_UltraPerformance:
+        return NVSDK_NGX_DLSS_Hint_Render_Preset_L;
+      default:
+        return NVSDK_NGX_DLSS_Hint_Render_Preset_K;
+    }
+  }
   if (preset == "j") return NVSDK_NGX_DLSS_Hint_Render_Preset_J;
   if (preset == "k") return NVSDK_NGX_DLSS_Hint_Render_Preset_K;
   if (preset == "l") return NVSDK_NGX_DLSS_Hint_Render_Preset_L;
@@ -307,7 +321,8 @@ class VulkanDlssUpscaler final : public VulkanUpscaler {
     if (!info_.available) {
       return false;
     }
-    const NVSDK_NGX_DLSS_Hint_Render_Preset preset = PresetFromCvar();
+    const float ratio = max_render_width ? float(max_output_width) / float(max_render_width) : 1.0f;
+    const NVSDK_NGX_DLSS_Hint_Render_Preset preset = PresetFromCvar(PerfQualityForRatio(ratio));
     if (feature_ && (max_render_width != render_width_ || max_render_height != render_height_ ||
                      max_output_width != output_width_ || max_output_height != output_height_ ||
                      hdr != hdr_ || preset != preset_)) {
@@ -399,13 +414,14 @@ class VulkanDlssUpscaler final : public VulkanUpscaler {
     }
     const NVSDK_NGX_PerfQuality_Value quality =
         PerfQualityForRatio(float(output_width) / float(render_width));
+    const NVSDK_NGX_DLSS_Hint_Render_Preset effective_preset = PresetFromCvar(quality);
     for (const char* name : {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
                              NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
                              NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
                              NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
                              NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance,
                              NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality}) {
-      NVSDK_NGX_Parameter_SetUI(parameters_, name, uint32_t(preset_));
+      NVSDK_NGX_Parameter_SetUI(parameters_, name, uint32_t(effective_preset));
     }
     NVSDK_NGX_DLSS_Create_Params create = {};
     create.Feature.InWidth = render_width;
@@ -672,6 +688,14 @@ std::vector<const char*> GetVulkanUpscalerInstanceExtensions() {
     return {};
   }
   std::vector<const char*> names = KeepExtensionNames(properties, count);
+  auto append_unique = [&](const std::vector<const char*>& extra) {
+    for (const char* name : extra) {
+      if (std::none_of(names.begin(), names.end(),
+                       [name](const char* other) { return !std::strcmp(name, other); })) {
+        names.push_back(name);
+      }
+    }
+  };
   if (REXCVAR_GET(present_dlss_frame_generation)) {
     NVSDK_NGX_FeatureDiscoveryInfo discovery = setup.discovery;
     discovery.FeatureID = NVSDK_NGX_Feature_FrameGeneration;
@@ -679,49 +703,47 @@ std::vector<const char*> GetVulkanUpscalerInstanceExtensions() {
     properties = nullptr;
     if (!NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements(
             &discovery, &count, &properties))) {
-      for (const char* name : KeepExtensionNames(properties, count)) {
-        if (std::none_of(names.begin(), names.end(),
-                         [name](const char* other) { return !std::strcmp(name, other); })) {
-          names.push_back(name);
-        }
-      }
+      append_unique(KeepExtensionNames(properties, count));
     }
   }
+  append_unique(GetVulkanXessInstanceExtensions());
   return names;
 }
 
 std::vector<const char*> GetVulkanUpscalerDeviceExtensions(VkInstance instance,
                                                            VkPhysicalDevice physical_device,
                                                            uint32_t vendor_id) {
-  if (vendor_id != kNvidiaVendorId) {
-    return {};
-  }
-  const NgxSetup& setup = GetNgxSetup();
-  if (!setup.runtime_found) {
-    return {};
-  }
-  uint32_t count = 0;
-  VkExtensionProperties* properties = nullptr;
-  if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(
-          instance, physical_device, &setup.discovery, &count, &properties))) {
-    return {};
-  }
-  std::vector<const char*> names = KeepExtensionNames(properties, count);
-  if (REXCVAR_GET(present_dlss_frame_generation)) {
-    NVSDK_NGX_FeatureDiscoveryInfo discovery = setup.discovery;
-    discovery.FeatureID = NVSDK_NGX_Feature_FrameGeneration;
-    count = 0;
-    properties = nullptr;
-    if (!NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(
-            instance, physical_device, &discovery, &count, &properties))) {
-      for (const char* name : KeepExtensionNames(properties, count)) {
-        if (std::none_of(names.begin(), names.end(),
-                         [name](const char* other) { return !std::strcmp(name, other); })) {
-          names.push_back(name);
+  std::vector<const char*> names;
+  auto append_unique = [&](const std::vector<const char*>& extra) {
+    for (const char* name : extra) {
+      if (std::none_of(names.begin(), names.end(),
+                       [name](const char* other) { return !std::strcmp(name, other); })) {
+        names.push_back(name);
+      }
+    }
+  };
+  if (vendor_id == kNvidiaVendorId) {
+    const NgxSetup& setup = GetNgxSetup();
+    if (setup.runtime_found) {
+      uint32_t count = 0;
+      VkExtensionProperties* properties = nullptr;
+      if (!NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(
+              instance, physical_device, &setup.discovery, &count, &properties))) {
+        append_unique(KeepExtensionNames(properties, count));
+      }
+      if (REXCVAR_GET(present_dlss_frame_generation)) {
+        NVSDK_NGX_FeatureDiscoveryInfo discovery = setup.discovery;
+        discovery.FeatureID = NVSDK_NGX_Feature_FrameGeneration;
+        count = 0;
+        properties = nullptr;
+        if (!NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(
+                instance, physical_device, &discovery, &count, &properties))) {
+          append_unique(KeepExtensionNames(properties, count));
         }
       }
     }
   }
+  append_unique(GetVulkanXessDeviceExtensions(instance, physical_device));
   return names;
 }
 
@@ -738,11 +760,14 @@ std::unique_ptr<VulkanFrameGenerator> CreateVulkanDlssFrameGenerator(const Vulka
 
 #else
 
-std::vector<const char*> GetVulkanUpscalerInstanceExtensions() { return {}; }
+std::vector<const char*> GetVulkanUpscalerInstanceExtensions() {
+  return GetVulkanXessInstanceExtensions();
+}
 
-std::vector<const char*> GetVulkanUpscalerDeviceExtensions(VkInstance, VkPhysicalDevice,
+std::vector<const char*> GetVulkanUpscalerDeviceExtensions(VkInstance instance,
+                                                           VkPhysicalDevice physical_device,
                                                            uint32_t) {
-  return {};
+  return GetVulkanXessDeviceExtensions(instance, physical_device);
 }
 
 std::unique_ptr<VulkanUpscaler> CreateVulkanDlssUpscaler(const VulkanDevice*) { return nullptr; }

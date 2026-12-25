@@ -10,6 +10,8 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -247,6 +249,11 @@ class BaseHeap {
 
   void Reset();
 
+  // Monotonically incremented whenever this heap unmaps, decommits, resets,
+  // restores, or revokes read protection on committed pages.
+  uint64_t access_epoch() const noexcept { return access_epoch_.load(std::memory_order_acquire); }
+  void BumpAccessEpoch() noexcept { access_epoch_.fetch_add(1u, std::memory_order_release); }
+
  protected:
   BaseHeap();
 
@@ -297,6 +304,7 @@ class BaseHeap {
   rex::thread::global_critical_region global_critical_region_;
   std::recursive_mutex heap_mutex_;
   std::vector<PageEntry> page_table_;
+  std::atomic<uint64_t> access_epoch_{1u};
 };
 
 // Normal heap allowing allocations from guest virtual address ranges.
@@ -415,6 +423,17 @@ class Memory {
 
   // Resets all memory to zero and resets all allocations.
   void Reset();
+
+  // Monotonically incremented whenever global guest memory resets or image
+  // ranges are retired.
+  uint64_t access_epoch() const noexcept { return access_epoch_.load(std::memory_order_acquire); }
+  void BumpAccessEpoch() noexcept { access_epoch_.fetch_add(1u, std::memory_order_release); }
+
+  // Per-heap readability epochs matching Memory::LookupHeap ranges:
+  //   0: v00000000, 1: v40000000, 2: v80000000, 3: v90000000,
+  //   4: physical (shared backing for vA0000000 / vC0000000 / vE0000000).
+  static constexpr size_t kAccessEpochBucketCount = 5u;
+  std::array<uint64_t, kAccessEpochBucketCount> access_epochs() const noexcept;
 
   // Takes all access from a range of the executable image (0x80000000-
   // 0x8FFFFFFF and its 0x90000000 alias) that nothing reads after load, such
@@ -678,6 +697,8 @@ class Memory {
     PhysicalHeap vC0000000;
     PhysicalHeap vE0000000;
   } heaps_;
+
+  std::atomic<uint64_t> access_epoch_{1u};
 
   friend class BaseHeap;
 

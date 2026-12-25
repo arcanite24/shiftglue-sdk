@@ -466,7 +466,18 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   bool ext_EXT_fragment_shader_interlock = false;
   bool ext_1_3_EXT_shader_demote_to_helper_invocation = false;
   bool ext_EXT_non_seamless_cube_map = false;
+  bool ext_EXT_mutable_descriptor_type = false;
+  bool ext_KHR_global_priority = false;
+  bool ext_EXT_global_priority = false;
+  bool ext_EXT_global_priority_query = false;
   if (with_gpu_emulation) {
+    // Request KHR/EXT global priority so the graphics/compute queue can ask
+    // WDDM for HIGH priority against background GPU compute workloads.
+    if (get_physical_device_properties2_supported) {
+      XE_UI_VULKAN_LOCAL_EXTENSION(KHR_global_priority)
+      XE_UI_VULKAN_LOCAL_EXTENSION(EXT_global_priority)
+      XE_UI_VULKAN_LOCAL_EXTENSION(EXT_global_priority_query)
+    }
     // #15.
     XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(KHR_sampler_mirror_clamp_to_edge, 1, 2)
     // #70. Must be enabled for VK_KHR_sampler_ycbcr_conversion.
@@ -488,6 +499,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(EXT_shader_demote_to_helper_invocation, 1, 3)
       // #423.
       XE_UI_VULKAN_LOCAL_EXTENSION(EXT_non_seamless_cube_map)
+      // Required by Intel XeSS Vulkan backend when supported.
+      XE_UI_VULKAN_LOCAL_EXTENSION(EXT_mutable_descriptor_type)
       // Required for non-black YCbCr border color parity with D3D12.
       XE_UI_VULKAN_STRUCT_EXTENSION(EXT_custom_border_color)
       // Required for true null descriptors in bindless texture bindings.
@@ -587,6 +600,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 
   VkPhysicalDeviceFeatures2 supported_features_2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
 
+  VulkanFeatures<VkPhysicalDeviceVulkan11Features,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES>
+      features_1_1;
   VulkanFeatures<VkPhysicalDeviceVulkan12Features,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES>
       features_1_2;
@@ -618,6 +634,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   VulkanFeatures<VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT>
       features_EXT_non_seamless_cube_map;
+  VulkanFeatures<VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT>
+      features_EXT_mutable_descriptor_type;
   VulkanFeatures<VkPhysicalDeviceCustomBorderColorFeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT>
       features_EXT_custom_border_color;
@@ -644,6 +663,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 
   if (get_physical_device_properties2_supported) {
     if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+      features_1_1.Link(supported_features_2, device_create_info);
       features_1_2.Link(supported_features_2, device_create_info);
     }
     if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0)) {
@@ -686,6 +706,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     if (ext_EXT_non_seamless_cube_map) {
       features_EXT_non_seamless_cube_map.Link(supported_features_2, device_create_info);
+    }
+    if (ext_EXT_mutable_descriptor_type) {
+      features_EXT_mutable_descriptor_type.Link(supported_features_2, device_create_info);
     }
     if (device->extensions_.ext_EXT_custom_border_color) {
       features_EXT_custom_border_color.Link(supported_features_2, device_create_info);
@@ -832,11 +855,15 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   }
   const std::vector<float> queue_priorities(max_enabled_queues_per_family, 1.0f);
   std::vector<VkDeviceQueueCreateInfo> queue_create_infos;
+  size_t gc_queue_create_info_index = SIZE_MAX;
   for (size_t queue_family_index = 0; queue_family_index < device->queue_families_.size();
        ++queue_family_index) {
     const QueueFamily& queue_family = device->queue_families_[queue_family_index];
     if (queue_family.queues.empty()) {
       continue;
+    }
+    if (queue_family_index == device->queue_family_graphics_compute_) {
+      gc_queue_create_info_index = queue_create_infos.size();
     }
     VkDeviceQueueCreateInfo& queue_create_info = queue_create_infos.emplace_back();
     queue_create_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -846,6 +873,51 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     queue_create_info.queueCount = uint32_t(queue_family.queues.size());
     queue_create_info.pQueuePriorities = queue_priorities.data();
   }
+  bool global_priority_query_supported = false;
+  bool global_priority_high_listed = false;
+  bool global_priority_high_requested = false;
+#if defined(VK_KHR_global_priority)
+  VkDeviceQueueGlobalPriorityCreateInfoKHR gc_global_priority_info = {
+      VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
+  gc_global_priority_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+  if (with_gpu_emulation && get_physical_device_properties2_supported &&
+      gc_queue_create_info_index != SIZE_MAX &&
+      (ext_KHR_global_priority || ext_EXT_global_priority)) {
+    const bool have_query_ext = ext_KHR_global_priority || ext_EXT_global_priority_query;
+    auto get_qf_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties2>(
+        ifn.vkGetInstanceProcAddr(vulkan_instance->instance(),
+                                  "vkGetPhysicalDeviceQueueFamilyProperties2"));
+    if (!get_qf_props2) {
+      get_qf_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties2>(
+          ifn.vkGetInstanceProcAddr(vulkan_instance->instance(),
+                                    "vkGetPhysicalDeviceQueueFamilyProperties2KHR"));
+    }
+    if (have_query_ext && get_qf_props2 && queue_family_count > 0) {
+      global_priority_query_supported = true;
+      std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> prio_props(queue_family_count);
+      std::vector<VkQueueFamilyProperties2> qf_props2(queue_family_count);
+      for (uint32_t i = 0; i < queue_family_count; ++i) {
+        prio_props[i] = {VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR};
+        qf_props2[i] = {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2};
+        qf_props2[i].pNext = &prio_props[i];
+      }
+      get_qf_props2(physical_device, &queue_family_count, qf_props2.data());
+      const uint32_t gc_qf = device->queue_family_graphics_compute_;
+      if (gc_qf < prio_props.size()) {
+        for (uint32_t i = 0; i < prio_props[gc_qf].priorityCount; ++i) {
+          if (prio_props[gc_qf].priorities[i] == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR) {
+            global_priority_high_listed = true;
+            break;
+          }
+        }
+      }
+    }
+    if (global_priority_high_listed) {
+      queue_create_infos[gc_queue_create_info_index].pNext = &gc_global_priority_info;
+      global_priority_high_requested = true;
+    }
+  }
+#endif
   device_create_info.queueCreateInfoCount = uint32_t(queue_create_infos.size());
   device_create_info.pQueueCreateInfos = queue_create_infos.data();
 
@@ -997,6 +1069,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   }
 
   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+    // 16-bit/8-bit/FP16/DP4a ML shader features for FSR 4.1.2 (INT8/FP8),
+    // Intel XeSS 3.0.2 (DP4a/XMX), and LSFG FP16 acceleration.
+    XE_UI_VULKAN_FEATURE_2(features_1_1, storageBuffer16BitAccess);
+    XE_UI_VULKAN_FEATURE_2(features_1_1, uniformAndStorageBuffer16BitAccess);
     if (with_gpu_emulation) {
       XE_UI_VULKAN_FEATURE_2(features_1_2, samplerMirrorClampToEdge);
 #if defined(REXGLUE_ENABLE_CS_PROBES)
@@ -1010,8 +1086,16 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       XE_UI_VULKAN_FEATURE_2(features_1_2, shaderSampledImageArrayNonUniformIndexing);
       XE_UI_VULKAN_FEATURE_2(features_1_2, drawIndirectCount);
       XE_UI_VULKAN_FEATURE_2(features_1_2, descriptorBindingSampledImageUpdateAfterBind);
+      XE_UI_VULKAN_FEATURE_2(features_1_2, descriptorBindingStorageImageUpdateAfterBind);
       XE_UI_VULKAN_FEATURE_2(features_1_2, descriptorBindingPartiallyBound);
+      XE_UI_VULKAN_FEATURE_2(features_1_2, descriptorBindingVariableDescriptorCount);
       XE_UI_VULKAN_FEATURE_2(features_1_2, descriptorBindingUpdateUnusedWhilePending);
+      XE_UI_VULKAN_FEATURE_2(features_1_2, shaderFloat16);
+      XE_UI_VULKAN_FEATURE_2(features_1_2, shaderInt8);
+      XE_UI_VULKAN_FEATURE_2(features_1_2, storageBuffer8BitAccess);
+      XE_UI_VULKAN_FEATURE_2(features_1_2, uniformAndStorageBuffer8BitAccess);
+      XE_UI_VULKAN_FEATURE_2(features_1_2, shaderSubgroupExtendedTypes);
+      XE_UI_VULKAN_FEATURE_2(features_1_2, bufferDeviceAddress);
       XE_UI_VULKAN_PROPERTY_2(properties_1_2, maxDescriptorSetUpdateAfterBindSampledImages);
       XE_UI_VULKAN_PROPERTY_2(properties_1_2, maxDescriptorSetUpdateAfterBindSamplers);
       XE_UI_VULKAN_PROPERTY_2(properties_1_2, maxPerStageDescriptorUpdateAfterBindSampledImages);
@@ -1032,6 +1116,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       XE_UI_VULKAN_FEATURE_2(features_1_3, shaderDemoteToHelperInvocation);
       XE_UI_VULKAN_FEATURE_2(features_1_3, dynamicRendering);
       XE_UI_VULKAN_FEATURE_2(features_1_3, synchronization2);
+      XE_UI_VULKAN_FEATURE_2(features_1_3, shaderIntegerDotProduct);
+      XE_UI_VULKAN_FEATURE_2(features_1_3, maintenance4);
+      XE_UI_VULKAN_FEATURE_2(features_1_3, subgroupSizeControl);
+      XE_UI_VULKAN_FEATURE_2(features_1_3, computeFullSubgroups);
     }
   } else {
     if (device->extensions_.ext_1_3_KHR_dynamic_rendering) {
@@ -1098,6 +1186,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
   }
 
+  if (ext_EXT_mutable_descriptor_type) {
+    if (with_gpu_emulation) {
+      XE_UI_VULKAN_FEATURE_2(features_EXT_mutable_descriptor_type, mutableDescriptorType)
+    }
+  }
+
   if (device->extensions_.ext_EXT_custom_border_color) {
     if (with_gpu_emulation) {
       XE_UI_VULKAN_FEATURE_2(features_EXT_custom_border_color, customBorderColors)
@@ -1137,14 +1231,30 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 
   // Create the device.
 
-  const VkResult device_create_result =
+  VkResult device_create_result =
       ifn.vkCreateDevice(physical_device, &device_create_info, nullptr, &device->device_);
+  const char* global_priority_granted = global_priority_high_requested ? "HIGH" : "MEDIUM";
+#if defined(VK_KHR_global_priority)
+  if (device_create_result == VK_ERROR_NOT_PERMITTED_EXT && global_priority_high_requested &&
+      gc_queue_create_info_index != SIZE_MAX) {
+    queue_create_infos[gc_queue_create_info_index].pNext = nullptr;
+    global_priority_granted = "MEDIUM (fallback: NOT_PERMITTED)";
+    device_create_result =
+        ifn.vkCreateDevice(physical_device, &device_create_info, nullptr, &device->device_);
+  }
+#endif
   if (device_create_result != VK_SUCCESS) {
     REXLOG_ERROR(
         "Failed to create a Vulkan logical device from the physical device "
         "'{}': {}",
         properties.deviceName, vk::to_string(vk::Result(device_create_result)));
     return nullptr;
+  }
+  if (with_gpu_emulation) {
+    REXLOG_INFO(
+        "Vulkan queue family {} global priority: {} (query_supported={}, high_listed={})",
+        device->queue_family_graphics_compute_, global_priority_granted,
+        global_priority_query_supported, global_priority_high_listed);
   }
 
   // Load device functions.

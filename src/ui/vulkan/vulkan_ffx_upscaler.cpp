@@ -31,10 +31,18 @@
 #include <rex/ui/vulkan/util.h>
 
 #if defined(REX_HAS_FFX_API) && REX_HAS_FFX_API
+#if !defined(_WIN32) && !defined(__declspec)
+#define REX_DEFINED_EMPTY_DECLSPEC 1
+#define __declspec(x)
+#endif
 #include <ffx_api/ffx_api.h>
 #include <ffx_api/ffx_framegeneration.h>
 #include <ffx_api/ffx_upscale.h>
 #include <ffx_api/vk/ffx_api_vk.h>
+#if defined(REX_DEFINED_EMPTY_DECLSPEC)
+#undef __declspec
+#undef REX_DEFINED_EMPTY_DECLSPEC
+#endif
 #if REX_PLATFORM_WIN32
 #include <windows.h>
 #else
@@ -66,6 +74,7 @@ struct FfxRuntime {
   PfnFfxQuery query = nullptr;
   PfnFfxDispatch dispatch = nullptr;
   PfnFfxConfigure configure = nullptr;
+  bool is_v2_loader = false;
   std::string source;
   std::string error;
   bool loaded() const {
@@ -102,11 +111,11 @@ const FfxRuntime& GetFfxRuntime() {
     runtime.source = "linked";
 #else
 #if REX_PLATFORM_WIN32
-    const char* const kName = "amd_fidelityfx_vk.dll";
+    const char* const kNames[] = {"amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_vk.dll"};
 #elif defined(__APPLE__)
-    const char* const kName = "libamd_fidelityfx_vk.dylib";
+    const char* const kNames[] = {"libamd_fidelityfx_loader_vk.dylib", "libamd_fidelityfx_vk.dylib"};
 #else
-    const char* const kName = "libamd_fidelityfx_vk.so";
+    const char* const kNames[] = {"libamd_fidelityfx_loader_vk.so", "libamd_fidelityfx_vk.so"};
 #endif
     std::vector<std::filesystem::path> candidates;
     const std::string configured = REXCVAR_GET(present_ffx_runtime);
@@ -128,14 +137,16 @@ const FfxRuntime& GetFfxRuntime() {
         return VersionLess(b.filename().string(), a.filename().string());
       });
       for (const std::filesystem::path& version : versions) {
-        candidates.push_back(version / kName);
+        for (const char* name : kNames) candidates.push_back(version / name);
       }
-      candidates.push_back(provider_folder / kName);
-      candidates.push_back(folder / kName);
+      for (const char* name : kNames) {
+        candidates.push_back(provider_folder / name);
+        candidates.push_back(folder / name);
+      }
 #if defined(__ANDROID__)
       // The package's native library folder, which the linker searches for
       // a bare name (thirdparty/fidelityfx-vk builds it for arm64).
-      candidates.emplace_back(kName);
+      for (const char* name : kNames) candidates.emplace_back(name);
 #endif
     }
     for (const std::filesystem::path& path : candidates) {
@@ -144,7 +155,11 @@ const FfxRuntime& GetFfxRuntime() {
         continue;
       }
 #if REX_PLATFORM_WIN32
-      HMODULE module = LoadLibraryW(path.wstring().c_str());
+      // Use LOAD_WITH_ALTERED_SEARCH_PATH so amd_fidelityfx_loader_vk.dll finds
+      // sibling amd_fidelityfx_upscaler_vk.dll / amd_fidelityfx_framegeneration_vk.dll
+      // inside upscalers/fidelityfx/<version>/ automatically.
+      HMODULE module = LoadLibraryExW(path.wstring().c_str(), nullptr,
+                                      path.has_parent_path() ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
       auto symbol = [module](const char* name) {
         return module ? reinterpret_cast<void*>(GetProcAddress(module, name)) : nullptr;
       };
@@ -164,13 +179,14 @@ const FfxRuntime& GetFfxRuntime() {
       runtime.configure = reinterpret_cast<PfnFfxConfigure>(symbol("ffxConfigure"));
       if (runtime.loaded()) {
         runtime.source = path.string();
+        runtime.is_v2_loader = (path.filename().string().find("loader") != std::string::npos);
         runtime.error.clear();
         break;
       }
       runtime.error = path.string() + " lacks the FidelityFX API entry points";
     }
     if (!runtime.loaded() && runtime.error.empty()) {
-      runtime.error = std::string(kName) + " not found";
+      runtime.error = std::string(kNames[0]) + " not found";
     }
 #endif
     if (runtime.loaded()) {
@@ -228,10 +244,10 @@ void LogFfxMessage(uint32_t type, const wchar_t* message) {
 
 class VulkanFfxUpscaler final : public VulkanUpscaler {
  public:
-  // major: 2 or 3, the FSR version this provider pins.
+  // major: 2, 3, or 4 (FSR 4 ML FP8/INT8/INT8-Lite via SDK 2.4.0+), the FSR version pinned.
   VulkanFfxUpscaler(const VulkanDevice* device, uint32_t major)
       : device_(device), major_(major) {
-    info_.id = major == 2 ? "fsr2" : "fsr3";
+    info_.id = major == 4 ? "fsr4" : (major == 2 ? "fsr2" : "fsr3");
     info_.name = "AMD FidelityFX Super Resolution " + std::to_string(major);
     info_.kind = UpscalerKind::kTemporal;
     info_.mode_mask = (1u << uint32_t(UpscalerMode::kCount)) - 1;
@@ -244,12 +260,24 @@ class VulkanFfxUpscaler final : public VulkanUpscaler {
       info_.unavailable_reason = runtime.error;
       return;
     }
-    uint64_t count = 8;
-    uint64_t ids[8] = {};
-    const char* names[8] = {};
+    const VulkanInstance* instance = device_->vulkan_instance();
+    g_get_device_proc_addr.store(reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+                                     instance->functions().vkGetInstanceProcAddr(
+                                         instance->instance(), "vkGetDeviceProcAddr")),
+                                 std::memory_order_relaxed);
+    uint64_t count = 16;
+    uint64_t ids[16] = {};
+    const char* names[16] = {};
     ffxQueryDescGetVersions query = {};
     query.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
     query.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+#if defined(FFX_API_BACKEND_ID_VK)
+    VkDeviceContext vk_dev_ctx = {device_->device(), device_->physical_device(),
+                                  GetDeviceProcAddrCompat};
+    if (runtime.is_v2_loader) {
+      query.device = &vk_dev_ctx;
+    }
+#endif
     query.outputCount = &count;
     query.versionIds = ids;
     query.versionNames = names;
@@ -257,8 +285,8 @@ class VulkanFfxUpscaler final : public VulkanUpscaler {
       info_.unavailable_reason = "the runtime lists no upscaler versions";
       return;
     }
-    // Names are "3.1.4" and the like, newest first.
-    for (uint64_t i = 0; i < std::min<uint64_t>(count, 8); ++i) {
+    // Names are "4.1.2", "3.1.4", "2.3.3" and the like, newest first.
+    for (uint64_t i = 0; i < std::min<uint64_t>(count, 16); ++i) {
       const char* name = names[i];
       if (!name) {
         continue;
@@ -312,22 +340,51 @@ class VulkanFfxUpscaler final : public VulkanUpscaler {
     create_desc.maxUpscaleSize.height = max_output_height;
     create_desc.fpMessage = LogFfxMessage;
 
-    ffxCreateBackendVKDesc backend_desc = {};
-    backend_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
-    backend_desc.vkDevice = device_->device();
-    backend_desc.vkPhysicalDevice = device_->physical_device();
     const VulkanInstance* instance = device_->vulkan_instance();
     g_get_device_proc_addr.store(reinterpret_cast<PFN_vkGetDeviceProcAddr>(
                                      instance->functions().vkGetInstanceProcAddr(
                                          instance->instance(), "vkGetDeviceProcAddr")),
                                  std::memory_order_relaxed);
-    backend_desc.vkDeviceProcAddr = GetDeviceProcAddrCompat;
-    create_desc.header.pNext = &backend_desc.header;
 
     ffxOverrideVersion override_desc = {};
     override_desc.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
     override_desc.versionId = version_id_;
+
+#if defined(FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED)
+    ffxCreateBackendVKDesc backend_desc_v2 = {};
+    ffxCreateBackendVKDesc_DEPRECATED backend_desc_v1 = {};
+#if defined(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION)
+    ffxCreateContextDescUpscaleVersion version_desc = {};
+    version_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+    version_desc.version = FFX_UPSCALER_VERSION;
+#endif
+    if (runtime.is_v2_loader) {
+      backend_desc_v2.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+      backend_desc_v2.deviceContext.vkDevice = device_->device();
+      backend_desc_v2.deviceContext.vkPhysicalDevice = device_->physical_device();
+      backend_desc_v2.deviceContext.vkDeviceProcAddr = GetDeviceProcAddrCompat;
+      create_desc.header.pNext = &backend_desc_v2.header;
+      backend_desc_v2.header.pNext = &override_desc.header;
+#if defined(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION)
+      override_desc.header.pNext = &version_desc.header;
+#endif
+    } else {
+      backend_desc_v1.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED;
+      backend_desc_v1.vkDevice = device_->device();
+      backend_desc_v1.vkPhysicalDevice = device_->physical_device();
+      backend_desc_v1.vkDeviceProcAddr = GetDeviceProcAddrCompat;
+      create_desc.header.pNext = &backend_desc_v1.header;
+      backend_desc_v1.header.pNext = &override_desc.header;
+    }
+#else
+    ffxCreateBackendVKDesc backend_desc = {};
+    backend_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+    backend_desc.vkDevice = device_->device();
+    backend_desc.vkPhysicalDevice = device_->physical_device();
+    backend_desc.vkDeviceProcAddr = GetDeviceProcAddrCompat;
+    create_desc.header.pNext = &backend_desc.header;
     backend_desc.header.pNext = &override_desc.header;
+#endif
 
     ffxContext context = nullptr;
     const ffxReturnCode_t created = runtime.create_context(&context, &create_desc.header, nullptr);
@@ -590,12 +647,24 @@ class VulkanFfxFrameGenerator final : public VulkanFrameGenerator {
       info_.unavailable_reason = runtime.error;
       return;
     }
+    const VulkanInstance* instance = device_->vulkan_instance();
+    g_get_device_proc_addr.store(reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+                                     instance->functions().vkGetInstanceProcAddr(
+                                         instance->instance(), "vkGetDeviceProcAddr")),
+                                 std::memory_order_relaxed);
     uint64_t count = 8;
     uint64_t ids[8] = {};
     const char* names[8] = {};
     ffxQueryDescGetVersions query = {};
     query.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
     query.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+#if defined(FFX_API_BACKEND_ID_VK)
+    VkDeviceContext vk_dev_ctx = {device_->device(), device_->physical_device(),
+                                  GetDeviceProcAddrCompat};
+    if (runtime.is_v2_loader) {
+      query.device = &vk_dev_ctx;
+    }
+#endif
     query.outputCount = &count;
     query.versionIds = ids;
     query.versionNames = names;
@@ -632,24 +701,45 @@ class VulkanFfxFrameGenerator final : public VulkanFrameGenerator {
     create_desc.displaySize = {display_width, display_height};
     create_desc.maxRenderSize = {max_render_width, max_render_height};
     create_desc.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
-    ffxCreateBackendVKDesc backend_desc = {};
-    backend_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
-    backend_desc.vkDevice = device_->device();
-    backend_desc.vkPhysicalDevice = device_->physical_device();
+    const FfxRuntime& runtime = GetFfxRuntime();
     const VulkanInstance* instance = device_->vulkan_instance();
     g_get_device_proc_addr.store(reinterpret_cast<PFN_vkGetDeviceProcAddr>(
                                      instance->functions().vkGetInstanceProcAddr(
                                          instance->instance(), "vkGetDeviceProcAddr")),
                                  std::memory_order_relaxed);
-    backend_desc.vkDeviceProcAddr = GetDeviceProcAddrCompat;
-    create_desc.header.pNext = &backend_desc.header;
     ffxOverrideVersion override_desc = {};
     override_desc.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
     override_desc.versionId = version_id_;
+#if defined(FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED)
+    ffxCreateBackendVKDesc backend_desc_v2 = {};
+    ffxCreateBackendVKDesc_DEPRECATED backend_desc_v1 = {};
+    if (runtime.is_v2_loader) {
+      backend_desc_v2.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+      backend_desc_v2.deviceContext.vkDevice = device_->device();
+      backend_desc_v2.deviceContext.vkPhysicalDevice = device_->physical_device();
+      backend_desc_v2.deviceContext.vkDeviceProcAddr = GetDeviceProcAddrCompat;
+      create_desc.header.pNext = &backend_desc_v2.header;
+      backend_desc_v2.header.pNext = &override_desc.header;
+    } else {
+      backend_desc_v1.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED;
+      backend_desc_v1.vkDevice = device_->device();
+      backend_desc_v1.vkPhysicalDevice = device_->physical_device();
+      backend_desc_v1.vkDeviceProcAddr = GetDeviceProcAddrCompat;
+      create_desc.header.pNext = &backend_desc_v1.header;
+      backend_desc_v1.header.pNext = &override_desc.header;
+    }
+#else
+    ffxCreateBackendVKDesc backend_desc = {};
+    backend_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+    backend_desc.vkDevice = device_->device();
+    backend_desc.vkPhysicalDevice = device_->physical_device();
+    backend_desc.vkDeviceProcAddr = GetDeviceProcAddrCompat;
+    create_desc.header.pNext = &backend_desc.header;
     backend_desc.header.pNext = &override_desc.header;
+#endif
     ffxContext context = nullptr;
     const ffxReturnCode_t created =
-        GetFfxRuntime().create_context(&context, &create_desc.header, nullptr);
+        runtime.create_context(&context, &create_desc.header, nullptr);
     if (created != FFX_API_RETURN_OK) {
       REXLOG_WARN(
           "FidelityFX: could not create the frame generation context ({}x{}, render up to "
@@ -691,28 +781,83 @@ class VulkanFfxFrameGenerator final : public VulkanFrameGenerator {
                                 int32_t(inputs.generation_width),
                                 int32_t(inputs.generation_height)};
     configure.frameID = inputs.frame_id;
-    if (runtime.configure(&context, &configure.header) != FFX_API_RETURN_OK) {
+    const ffxReturnCode_t cfg_rc = runtime.configure(&context, &configure.header);
+    if (cfg_rc != FFX_API_RETURN_OK) {
+      if (!logged_dispatch_error_) {
+        logged_dispatch_error_ = true;
+        REXLOG_WARN("FidelityFX FG: configure failed (rc={})", int32_t(cfg_rc));
+      }
       return false;
     }
-    ffxDispatchDescFrameGenerationPrepare prepare = {};
-    prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
-    prepare.frameID = inputs.frame_id;
-    prepare.commandList = command_buffer;
-    prepare.renderSize = {frame.render_width, frame.render_height};
-    prepare.jitterOffset = {frame.jitter_x, frame.jitter_y};
-    prepare.motionVectorScale = {frame.motion_vector_scale_x, frame.motion_vector_scale_y};
-    prepare.frameTimeDelta = frame.frame_delta_ms;
-    prepare.cameraNear = frame.camera_near;
-    prepare.cameraFar = frame.camera_far;
-    prepare.cameraFovAngleVertical = frame.camera_fov_y;
-    prepare.viewSpaceToMetersFactor = 1.0f;
-    prepare.depth = FfxImageResource(inputs.depth, FFX_API_RESOURCE_USAGE_READ_ONLY,
-                                     FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
-    prepare.motionVectors =
-        FfxImageResource(inputs.motion_vectors, FFX_API_RESOURCE_USAGE_READ_ONLY,
-                         FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
-    if (runtime.dispatch(&context, &prepare.header) != FFX_API_RETURN_OK) {
-      return false;
+#if defined(FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2)
+    if (runtime.is_v2_loader) {
+      ffxDispatchDescFrameGenerationPrepareV2 prepare = {};
+      prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+      prepare.frameID = inputs.frame_id;
+      prepare.flags = 0;
+      prepare.commandList = command_buffer;
+      prepare.renderSize = {frame.render_width, frame.render_height};
+      prepare.jitterOffset = {frame.jitter_x, frame.jitter_y};
+      prepare.motionVectorScale = {frame.motion_vector_scale_x, frame.motion_vector_scale_y};
+      prepare.frameTimeDelta = frame.frame_delta_ms;
+      prepare.reset = frame.reset;
+      prepare.cameraNear = frame.camera_near;
+      prepare.cameraFar = frame.camera_far;
+      prepare.cameraFovAngleVertical = frame.camera_fov_y;
+      prepare.viewSpaceToMetersFactor = 1.0f;
+      prepare.depth = FfxImageResource(inputs.depth, FFX_API_RESOURCE_USAGE_READ_ONLY,
+                                       FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+      prepare.motionVectors =
+          FfxImageResource(inputs.motion_vectors, FFX_API_RESOURCE_USAGE_READ_ONLY,
+                           FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+      prepare.cameraUp[1] = 1.0f;
+      prepare.cameraRight[0] = 1.0f;
+      prepare.cameraForward[2] = 1.0f;
+      const ffxReturnCode_t prep_rc = runtime.dispatch(&context, &prepare.header);
+      if (prep_rc != FFX_API_RETURN_OK) {
+        if (!logged_dispatch_error_) {
+          logged_dispatch_error_ = true;
+          REXLOG_WARN("FidelityFX FG: prepare V2 failed (rc={}, render={}x{})", int32_t(prep_rc),
+                      frame.render_width, frame.render_height);
+        }
+        return false;
+      }
+    } else
+#endif
+    {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+      ffxDispatchDescFrameGenerationPrepare prepare = {};
+      prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
+      prepare.frameID = inputs.frame_id;
+      prepare.commandList = command_buffer;
+      prepare.renderSize = {frame.render_width, frame.render_height};
+      prepare.jitterOffset = {frame.jitter_x, frame.jitter_y};
+      prepare.motionVectorScale = {frame.motion_vector_scale_x, frame.motion_vector_scale_y};
+      prepare.frameTimeDelta = frame.frame_delta_ms;
+      prepare.cameraNear = frame.camera_near;
+      prepare.cameraFar = frame.camera_far;
+      prepare.cameraFovAngleVertical = frame.camera_fov_y;
+      prepare.viewSpaceToMetersFactor = 1.0f;
+      prepare.depth = FfxImageResource(inputs.depth, FFX_API_RESOURCE_USAGE_READ_ONLY,
+                                       FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+      prepare.motionVectors =
+          FfxImageResource(inputs.motion_vectors, FFX_API_RESOURCE_USAGE_READ_ONLY,
+                           FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+      const ffxReturnCode_t prep_rc = runtime.dispatch(&context, &prepare.header);
+      if (prep_rc != FFX_API_RETURN_OK) {
+        if (!logged_dispatch_error_) {
+          logged_dispatch_error_ = true;
+          REXLOG_WARN("FidelityFX FG: prepare V2 failed (rc={}, render={}x{})", int32_t(prep_rc),
+                      frame.render_width, frame.render_height);
+        }
+        return false;
+      }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
     }
     ffxDispatchDescFrameGeneration dispatch = {};
     dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
@@ -729,7 +874,16 @@ class VulkanFfxFrameGenerator final : public VulkanFrameGenerator {
     dispatch.minMaxLuminance[1] = 1.0f;
     dispatch.generationRect = configure.generationRect;
     dispatch.frameID = inputs.frame_id;
-    return runtime.dispatch(&context, &dispatch.header) == FFX_API_RETURN_OK;
+    const ffxReturnCode_t fg_rc = runtime.dispatch(&context, &dispatch.header);
+    if (fg_rc != FFX_API_RETURN_OK) {
+      if (!logged_dispatch_error_) {
+        logged_dispatch_error_ = true;
+        REXLOG_WARN("FidelityFX FG: dispatch failed (rc={}, gen={}x{})", int32_t(fg_rc),
+                    inputs.generation_width, inputs.generation_height);
+      }
+      return false;
+    }
+    return true;
   }
 
   void Release() override {
@@ -751,6 +905,7 @@ class VulkanFfxFrameGenerator final : public VulkanFrameGenerator {
   uint32_t max_render_width_ = 0;
   uint32_t max_render_height_ = 0;
   std::array<uint32_t, 4> failed_request_ = {};
+  bool logged_dispatch_error_ = false;
 };
 
 }  // namespace
@@ -763,11 +918,18 @@ std::vector<std::unique_ptr<VulkanUpscaler>> CreateVulkanUpscalers(
     upscalers.push_back(std::move(dlss));
   }
 #if defined(REX_HAS_FFX_API) && REX_HAS_FFX_API
+  upscalers.push_back(std::make_unique<VulkanFfxUpscaler>(device, 4));
   upscalers.push_back(std::make_unique<VulkanFfxUpscaler>(device, 3));
   upscalers.push_back(std::make_unique<VulkanFfxUpscaler>(device, 2));
 #endif
+  if (std::unique_ptr<VulkanUpscaler> xess = CreateVulkanXessUpscaler(device)) {
+    upscalers.push_back(std::move(xess));
+  }
   if (std::unique_ptr<VulkanUpscaler> taa = CreateVulkanTaaUpscaler(device)) {
     upscalers.push_back(std::move(taa));
+  }
+  if (std::unique_ptr<VulkanUpscaler> sgsr2 = CreateVulkanSgsr2Upscaler(device)) {
+    upscalers.push_back(std::move(sgsr2));
   }
   return upscalers;
 }

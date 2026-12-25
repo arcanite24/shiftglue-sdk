@@ -154,11 +154,31 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
   return true;
 }
 
+namespace {
+
+// Probe one byte with SEH instead of VirtualQuery (~100-385 us/call on Windows
+// due to kernel VAD traversal). Only catches read access violations and
+// in-page errors; write-watch pages are PAGE_READONLY so reads succeed cleanly.
+bool ProbeHostByteReadable(const void* address) {
+  if (!address) {
+    return false;
+  }
+  __try {
+    volatile uint8_t value = *static_cast<const volatile uint8_t*>(address);
+    (void)value;
+    return true;
+  } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+               GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR)
+                  ? EXCEPTION_EXECUTE_HANDLER
+                  : EXCEPTION_CONTINUE_SEARCH) {
+    return false;
+  }
+}
+
+}  // namespace
+
 bool IsHostReadable(const void* address) {
-  size_t length = page_size();
-  PageAccess access = PageAccess::kNoAccess;
-  return QueryProtect(const_cast<void*>(address), length, access) &&
-         access != PageAccess::kNoAccess;
+  return ProbeHostByteReadable(address);
 }
 
 bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {

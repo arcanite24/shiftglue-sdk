@@ -119,6 +119,7 @@ struct NativePreSwapResult {
   void* record_user = nullptr;
   uint64_t color_image = 0;
   uint64_t color_view = 0;
+  uint64_t native_hud_view = 0;
   uint64_t depth_image = 0;
   uint64_t depth_view = 0;
   uint64_t motion_image = 0;

@@ -195,6 +195,7 @@ class SDLInputDriver final : public InputDriver,
   void OnControllerDeviceButtonChangedLocked(const SDL_Event& event);
   void OnJoystickButtonChangedLocked(const SDL_Event& event);
   void OnControllerSensorLocked(const SDL_Event& event);
+  void SyncAxesFromSdlLocked(ControllerState& controller);
   void UpdateSensorsLocked(ControllerState& controller);
   // Slack triggers and the player colour; `stop_rumble` also stops the
   // motors (the crash path, where SDL never closes the pad).

@@ -37,6 +37,8 @@ class VulkanProvider : public GraphicsProvider {
 
   std::unique_ptr<ImmediateDrawer> CreateImmediateDrawer() override;
 
+  GpuDeviceInfo GetGpuDeviceInfo() const override;
+
  private:
   explicit VulkanProvider() = default;
 

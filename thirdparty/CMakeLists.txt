@@ -225,6 +225,7 @@ endif()
 include(${PROJECT_SOURCE_DIR}/cmake/rexglue_fidelityfx.cmake)
 include(${PROJECT_SOURCE_DIR}/cmake/rexglue_ffx_api_headers.cmake)
 include(${PROJECT_SOURCE_DIR}/cmake/rexglue_dlss.cmake)
+include(${PROJECT_SOURCE_DIR}/cmake/rexglue_xess.cmake)
 
 #=============================================================================
 # imgui - Immediate mode GUI (no CMakeLists.txt, manual target)
@@ -304,6 +305,7 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
     set(SDL_PIPEWIRE_SHARED   ON  CACHE BOOL "" FORCE)
 endif()
 
+include(${PROJECT_SOURCE_DIR}/cmake/rexglue_patch_sdl3.cmake)
 add_subdirectory(sdl3)
 
 #=============================================================================

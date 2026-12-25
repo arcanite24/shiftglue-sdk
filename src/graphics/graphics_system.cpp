@@ -86,14 +86,28 @@ REXCVAR_DEFINE_BOOL(pinyon_shift_fh1_vblank_deadline_wait, true, "Pinyon Shift",
 
 namespace {
 
+constexpr uint32_t kFh1UnlockedRenderFpsCeiling = 500u;
+
 constexpr double Fh1GuestVblankHzForRenderLimit(uint32_t render_fps_limit,
                                                 double display_refresh_hz) {
   return (render_fps_limit ? double(render_fps_limit) : display_refresh_hz) *
          2.0;
 }
 
+constexpr double EffectiveFh1GuestVblankHz(uint32_t render_fps_limit,
+                                           double display_refresh_hz,
+                                           bool unlocked_present) {
+  if (render_fps_limit != 0u) return double(render_fps_limit) * 2.0;
+  return (unlocked_present ? double(kFh1UnlockedRenderFpsCeiling)
+                           : display_refresh_hz) *
+         2.0;
+}
+
 static_assert(Fh1GuestVblankHzForRenderLimit(0, 144.0) == 288.0);
 static_assert(Fh1GuestVblankHzForRenderLimit(60, 144.0) == 120.0);
+static_assert(EffectiveFh1GuestVblankHz(0, 144.0, false) == 288.0);
+static_assert(EffectiveFh1GuestVblankHz(0, 144.0, true) == 1000.0);
+static_assert(EffectiveFh1GuestVblankHz(120, 144.0, true) == 240.0);
 
 rex::graphics::CommandProcessor::SwapPostEffect ParseSwapPostEffect(
     const std::string& effect_name) {
@@ -265,6 +279,9 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         // steps a second, and where a step is expensive (race central's
         // paused screens) each frame spanned ever more vblanks.
         uint32_t render_fps_limit = UINT32_MAX;
+        bool unlocked_present = false;
+        bool auto_sim_delta_applied = false;
+        uint32_t mode_poll_div = 0u;
         uint64_t interval_ticks = 1;
         uint64_t last_frame_time = chrono::Clock::QueryGuestTickCount();
         while (vsync_worker_running_) {
@@ -274,9 +291,10 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
             continue;
           }
           uint32_t current_render_fps_limit = REXCVAR_GET(pinyon_shift_fh1_render_fps_limit);
+          const bool frame_gen = presenter_ && presenter_->IsFrameGenerating();
           // UP-4.2: with a generated frame after each real one, the game
           // renders at no more than half the refresh, so both are shown.
-          if (presenter_ && presenter_->IsFrameGenerating()) {
+          if (frame_gen) {
             const uint32_t half_refresh =
                 uint32_t(REXCVAR_GET(video_mode_refresh_rate) * 0.5 + 0.5);
             if (half_refresh &&
@@ -284,12 +302,32 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
               current_render_fps_limit = half_refresh;
             }
           }
-          if (current_render_fps_limit != render_fps_limit) {
+          bool current_unlocked = unlocked_present;
+          if ((mode_poll_div++ & 63u) == 0u || current_render_fps_limit != render_fps_limit) {
+            const std::string vsync_mode = cvar::GetFlagByName("present_vsync_mode");
+            const bool vsync_off =
+                (vsync_mode == "off") || (vsync_mode == "auto" && !cvar::Query<bool>("vsync"));
+            current_unlocked = !frame_gen && vsync_off &&
+                               (cvar::Query<int32_t>("host_present_fps_limit") == 0);
+          }
+          if (current_render_fps_limit != render_fps_limit ||
+              current_unlocked != unlocked_present) {
             render_fps_limit = current_render_fps_limit;
-            const double refresh_rate_hz = Fh1GuestVblankHzForRenderLimit(
-                render_fps_limit, REXCVAR_GET(video_mode_refresh_rate));
+            unlocked_present = current_unlocked;
+            const double refresh_rate_hz = EffectiveFh1GuestVblankHz(
+                render_fps_limit, REXCVAR_GET(video_mode_refresh_rate), unlocked_present);
             interval_ticks =
                 std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / refresh_rate_hz));
+            // Enable sub-millisecond host simulation delta automatically when unlocked
+            // above 240 FPS so whole-ms guest ticks do not cause 25-33% velocity jitter.
+            const bool high_rate =
+                (render_fps_limit == 0u && unlocked_present) || (render_fps_limit >= 240u);
+            if (high_rate && !auto_sim_delta_applied &&
+                cvar::GetFlagSource("pinyon_shift_host_simulation_delta") ==
+                    cvar::Source::kDefault) {
+              cvar::SetFlagByName("pinyon_shift_host_simulation_delta", "true");
+              auto_sim_delta_applied = true;
+            }
           }
           uint64_t current_time = chrono::Clock::QueryGuestTickCount();
           while (current_time - last_frame_time >= interval_ticks) {
@@ -312,7 +350,8 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
           }
 
           constexpr auto kVblankSpinTime = std::chrono::microseconds(500);
-          constexpr auto kVblankTimerSpinTime = std::chrono::microseconds(50);
+          const auto kVblankTimerSpinTime = unlocked_present ? std::chrono::microseconds(25)
+                                                             : std::chrono::microseconds(50);
           const uint64_t deadline_ticks = last_frame_time + interval_ticks;
           const uint64_t remaining_ticks = deadline_ticks - current_time;
           const double guest_time_scalar = std::max(0.001, chrono::Clock::guest_time_scalar());

@@ -377,6 +377,10 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
 
   OnPostSetup();
 
+#if REX_PLATFORM_ANDROID
+  rex::ui::vulkan::SetAndroidGpuTurbo(true);
+#endif
+
   return true;
 }
 
@@ -608,6 +612,9 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   (void)e;
   REXLOG_INFO("Window closing, shutting down...");
   shutting_down_.store(true, std::memory_order_release);
+#if REX_PLATFORM_ANDROID
+  rex::ui::vulkan::SetAndroidGpuTurbo(false);
+#endif
   if (runtime_ && runtime_->kernel_state()) {
     runtime_->kernel_state()->TerminateTitle();
   }
@@ -669,6 +676,9 @@ void ReXApp::OnRestored(ui::UIEvent& e) {
 }
 
 void ReXApp::OnDestroy() {
+#if REX_PLATFORM_ANDROID
+  rex::ui::vulkan::SetAndroidGpuTurbo(false);
+#endif
   // Notify subclass before cleanup
   OnShutdown();
 

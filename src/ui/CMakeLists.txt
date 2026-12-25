@@ -41,8 +41,11 @@ set(REXUI_VULKAN_SOURCES
     vulkan/ui_samplers.cpp
     vulkan/vulkan_dlss_upscaler.cpp
     vulkan/vulkan_ffx_upscaler.cpp
+    vulkan/vulkan_xess_upscaler.cpp
     vulkan/vulkan_taa_upscaler.cpp
+    vulkan/vulkan_sgsr2_upscaler.cpp
     vulkan/vulkan_lsfg_frame_generator.cpp
+    vulkan/vulkan_mvfg_frame_generator.cpp
     vulkan/vulkan_device.cpp
     vulkan/vulkan_immediate_drawer.cpp
     vulkan/vulkan_instance.cpp
@@ -181,6 +184,11 @@ if(REXGLUE_USE_VULKAN AND REXGLUE_DLSS_INCLUDE_DIR AND REXGLUE_DLSS_LIBRARY)
     target_include_directories(rexui PRIVATE "${REXGLUE_DLSS_INCLUDE_DIR}")
     target_compile_definitions(rexui PRIVATE REX_HAS_DLSS=1)
     target_link_libraries(rexui PRIVATE "${REXGLUE_DLSS_LIBRARY}")
+endif()
+# The Intel XeSS provider, when the build opted in (cmake/rexglue_xess.cmake).
+if(REXGLUE_USE_VULKAN AND REXGLUE_XESS_INCLUDE_DIR)
+    target_include_directories(rexui PRIVATE "${REXGLUE_XESS_INCLUDE_DIR}")
+    target_compile_definitions(rexui PRIVATE REX_HAS_XESS=1)
 endif()
 
 if(REXGLUE_USE_VULKAN)

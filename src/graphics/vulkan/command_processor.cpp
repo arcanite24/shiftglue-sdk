@@ -595,6 +595,13 @@ void main() {
     return;
   }
   vec3 scene_rgb = texelFetch(u_scene, ivec2(p), 0).rgb;
+  if (pc.compare_mode == 6u) {
+    vec4 hud_pm = texelFetch(u_hud, ivec2(p), 0);
+    float a = clamp(hud_pm.a, 0.0, 1.0);
+    vec3 comp = clamp(hud_pm.rgb + scene_rgb * (1.0 - a), 0.0, 1.0);
+    imageStore(u_out, ivec2(p), vec4(comp, a));
+    return;
+  }
   vec4 hud;
   if (pc.compare_mode == 0u) {
     vec2 out_uv = (vec2(p) + 0.5) / vec2(max(pc.extent, uvec2(1u)));
@@ -654,6 +661,14 @@ void main() {
 }
 )";
 }
+
+namespace {
+constexpr size_t kDiagSubmitRing = 64u;
+std::atomic<uint64_t> g_diag_sub_id[kDiagSubmitRing]{};
+std::atomic<int64_t> g_diag_sub_done_ns[kDiagSubmitRing]{};
+std::atomic<uint32_t> g_diag_sub_wait_sems[kDiagSubmitRing]{};
+std::atomic<uint32_t> g_diag_bind_sparse_count{0};
+}  // namespace
 
 void LockBorrowedVulkanQueue(void* user, uint32_t queue_index) {
   auto* vd = static_cast<const ui::vulkan::VulkanDevice*>(user);
@@ -2808,7 +2823,17 @@ void VulkanCommandProcessor::NotifyNativeSceneDeviceReady() {
       reinterpret_cast<void*>(vd->vulkan_instance()->functions().vkGetInstanceProcAddr);
   info.graphics_queue_family = qf;
   info.graphics_queue = qs.empty() ? nullptr : qs[0]->queue;
-  info.transfer_queue = qs.size() >= 2 ? qs[1]->queue : nullptr;
+  // Do not expose a second queue from the same graphics/compute family as
+  // transfer_queue by default: on Windows/NVIDIA WDDM, concurrent submits across
+  // q=0 and q=1 in family=0 can trigger 50-250 ms cross-queue fence-signaling
+  // stalls in CheckSubmissionFenceAndDeviceLoss (WaitForFences). Off-thread
+  // uploads serialize onto q=0 under qs[0]->mutex unless explicitly opted in.
+  const char* sec_q_env = std::getenv("SHIFT_ENABLE_SECONDARY_QUEUE");
+  const bool enable_sec_q = (sec_q_env && sec_q_env[0] == '1');
+  info.transfer_queue = (enable_sec_q && qs.size() > 1) ? qs[1]->queue : nullptr;
+  REXGPU_INFO("Native Vulkan queues: family={} count={} graphics={} transfer={} same={}", qf,
+              qs.size(), info.graphics_queue, info.transfer_queue,
+              info.graphics_queue == info.transfer_queue);
   info.queue_lock_user = const_cast<ui::vulkan::VulkanDevice*>(vd);
   info.lock_queue = &LockBorrowedVulkanQueue;
   info.unlock_queue = &UnlockBorrowedVulkanQueue;
@@ -4446,9 +4471,11 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
         [this](std::function<void()> step) { DeferPresentStep(std::move(step)); });
     present_deferred_presenter_ = presenter;
   }
-  // The presenter's previous step owns its mailbox until it has run; it has
-  // nearly always run a frame later.
-  if (present_steps_done_.load(std::memory_order_acquire) != present_steps_queued_) {
+  // Allow up to 2 frames of CPU/submission overlap matching kMaxFramesInFlight=3
+  // and kGuestOutputMailboxSize=3; only drain if the queue depth hits 2 or no
+  // writable mailbox slot is free.
+  if (present_steps_queued_ - present_steps_done_.load(std::memory_order_acquire) >= 2 ||
+      (presenter->IsGuestOutputPublishDeferred() && !presenter->HasWritableGuestOutputSlot())) {
     AwaitSubmissionWorker();
   }
 
@@ -4479,17 +4506,35 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
   SwapPostEffect swap_post_effect = GetActualSwapPostEffect();
 
   // Obtain the actual swap source texture size (resolution-scaled if it's a
-  // resolve destination, or not otherwise).
-  uint32_t frontbuffer_width_scaled, frontbuffer_height_scaled;
-  uint32_t frontbuffer_width_unscaled = 0, frontbuffer_height_unscaled = 0;
-  xenos::TextureFormat frontbuffer_format;
+  // resolve destination, or not otherwise). Under Stage 4 full bypass, defer
+  // RequestSwapTexture so we skip guest frontbuffer lookup/upload/barrier
+  // completely unless on_prepare_swap falls back or requests a compare mode.
+  uint32_t frontbuffer_width_scaled = frontbuffer_width;
+  uint32_t frontbuffer_height_scaled = frontbuffer_height;
+  uint32_t frontbuffer_width_unscaled = frontbuffer_width;
+  uint32_t frontbuffer_height_unscaled = frontbuffer_height;
+  xenos::TextureFormat frontbuffer_format = xenos::TextureFormat::k_2_10_10_10;
   bool swap_source_needs_rb_swap = false;
-  VkImageView swap_texture_view = texture_cache_->RequestSwapTexture(
-      frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format,
-      &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
+  static thread_local bool had_native_full_bypass = false;
   const bool native_bridge_may_produce = native_3d_bypass_active_.load(std::memory_order_acquire);
+  const bool skip_eager_swap_texture = native_bridge_may_produce && IsNativeFullBypassActive();
+  VkImageView swap_texture_view = VK_NULL_HANDLE;
+  if (skip_eager_swap_texture) {
+    had_native_full_bypass = true;
+  } else {
+    swap_texture_view = texture_cache_->RequestSwapTexture(
+        frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format,
+        &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
+    if (swap_texture_view != VK_NULL_HANDLE) {
+      had_native_full_bypass = false;
+    }
+  }
   if (swap_texture_view == VK_NULL_HANDLE && !native_bridge_may_produce) {
-    REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
+    if (had_native_full_bypass) {
+      REXGPU_WARN("XELOG_GPU PRESENT: skipping swap after Stage 4 bypass exit (no Xenos frontbuffer)");
+    } else {
+      REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
+    }
     return;
   }
   // The swap gamma / FXAA pass samples source texels by pixel index, but swap
@@ -4682,6 +4727,11 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
     }
     if (active_bridge.on_prepare_swap(active_bridge.user, req, native_res) && native_res.active &&
         native_res.record_callback && native_res.color_view != 0) {
+      if (skip_eager_swap_texture && native_res.compare_mode != 0u) {
+        swap_texture_view = texture_cache_->RequestSwapTexture(
+            frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format,
+            &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
+      }
       SubmitBarriers(true);
       bool bracket_native_gpu = false;
       uint32_t native_query_base = 0u;
@@ -4756,6 +4806,13 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
                                    guest_output_height, swap_idx, native_res.compare_mode,
                                    split_px);
         swap_texture_view = native_composited_view_;
+      } else if (!native_res.skip_hud_composite && native_res.native_hud_view != 0 &&
+                 EnsureNativeHudComposite(guest_output_width, guest_output_height) &&
+                 BeginSubmission(true)) {
+        DispatchNativeHudComposite(native_scene_view,
+                                   reinterpret_cast<VkImageView>(native_res.native_hud_view),
+                                   guest_output_width, guest_output_height, swap_idx, 6u, 0u);
+        swap_texture_view = native_composited_view_;
       } else if (!native_res.skip_hud_composite && hud_trans_view != VK_NULL_HANDLE &&
                  EnsureNativeHudComposite(guest_output_width, guest_output_height) &&
                  BeginSubmission(true)) {
@@ -4769,10 +4826,37 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
       swap_source_needs_rb_swap = false;
       frontbuffer_format = xenos::TextureFormat::k_2_10_10_10;
     } else if (swap_texture_view == VK_NULL_HANDLE) {
-      REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
-      return;
+      if (skip_eager_swap_texture) {
+        swap_texture_view = texture_cache_->RequestSwapTexture(
+            frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format,
+            &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
+        if (swap_texture_view != VK_NULL_HANDLE) {
+          guest_output_width = get_active_swap_dimension(
+              frontbuffer_width, frontbuffer_width_unscaled, frontbuffer_width_scaled);
+          guest_output_height = get_active_swap_dimension(
+              frontbuffer_height, frontbuffer_height_unscaled, frontbuffer_height_scaled);
+        }
+      }
+      if (swap_texture_view != VK_NULL_HANDLE) {
+        had_native_full_bypass = false;
+      } else {
+        if (had_native_full_bypass) {
+          REXGPU_WARN(
+              "XELOG_GPU PRESENT: skipping swap after Stage 4 bypass exit (no Xenos frontbuffer)");
+        } else {
+          REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
+        }
+        return;
+      }
     }
   }
+
+  const bool is_native_3d = native_res.active && native_res.render_width > 0u &&
+                            native_res.render_height > 0u && native_res.compare_mode == 0u;
+  const bool is_native_fmv = native_res.active && native_res.render_width == 0u &&
+                             native_res.render_height == 0u && native_res.compare_mode == 0u;
+  const bool force_letterbox =
+      is_native_fmv || (!is_native_3d && presenter->GetGuestOutputForceLetterbox());
 
   presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
@@ -5759,7 +5843,7 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
         ++presented_output_frames_;
         return true;
       },
-      native_res.pre_scaled_render);
+      native_res.pre_scaled_render, force_letterbox);
 
   // End the frame even if did not present for any reason (the image refresher
   // was not called), to prevent leaking per-frame resources.
@@ -6688,6 +6772,10 @@ void VulkanCommandProcessor::SetScissor(const VkRect2D& scissor) {
 }
 
 void VulkanCommandProcessor::OnPrimaryBufferEnd() {
+  if (IsNativeFullBypassActive() && sparse_memory_binds_.empty() &&
+      !active_occlusion_query_.valid) {
+    return;
+  }
   if (REXCVAR_GET(vulkan_submit_on_primary_buffer_end) && submission_open_ &&
       CanEndSubmissionImmediately()) {
     EndSubmission(false);
@@ -9121,13 +9209,36 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     // synchronization scope all commands that occur earlier in submission
     // order."
     const auto wait_start = std::chrono::steady_clock::now();
+    const uint32_t fence_count = uint32_t(await_submission - submission_completed_);
+    // All submissions are ordered on the single graphics queue, so waiting on
+    // the latest fence covers all earlier submissions in queue order.
     VkResult wait_result =
-        vulkan_device->WaitForFences(uint32_t(await_submission - submission_completed_),
-                                     submissions_in_flight_fences_.data(), VK_TRUE);
-    PERF_counter_add(kGpuThreadFenceWaitNs,
-                     std::chrono::duration_cast<std::chrono::nanoseconds>(
-                         std::chrono::steady_clock::now() - wait_start)
-                         .count());
+        vulkan_device->WaitForFences(1, &submissions_in_flight_fences_[fence_count - 1], VK_TRUE);
+    const int64_t wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - wait_start)
+                                .count();
+    PERF_counter_add(kGpuThreadFenceWaitNs, wait_ns);
+    if (wait_ns >= 20'000'000) {
+      const size_t slot = size_t(await_submission % kDiagSubmitRing);
+      const uint64_t rec_id = g_diag_sub_id[slot].load(std::memory_order_acquire);
+      const int64_t done_ns = g_diag_sub_done_ns[slot].load(std::memory_order_relaxed);
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      const double since_sub_ms =
+          (rec_id == await_submission && done_ns > 0) ? double(now_ns - done_ns) / 1e6 : -1.0;
+      const uint32_t wait_sems =
+          (rec_id == await_submission) ? g_diag_sub_wait_sems[slot].load(std::memory_order_relaxed)
+                                       : 0u;
+      REXGPU_WARN(
+          "FENCE_WAIT[9127:WaitForFences] {:.2f} ms since_submit={:.2f} ms "
+          "wait_sems={} sparse_total={} await={} completed={} count={} frame={} "
+          "worker_sub={} res={}",
+          double(wait_ns) / 1e6, since_sub_ms, wait_sems,
+          g_diag_bind_sparse_count.load(std::memory_order_relaxed), await_submission,
+          submission_completed_, fence_count, frame_current_,
+          submission_worker_submitted_.load(std::memory_order_acquire), int32_t(wait_result));
+    }
     if (wait_result == VK_SUCCESS) {
       fences_awaited += await_submission - submission_completed_;
     } else {
@@ -9567,6 +9678,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
         REXGPU_ERROR("Failed to submit Vulkan sparse binds");
         return false;
       }
+      g_diag_bind_sparse_count.fetch_add(1u, std::memory_order_relaxed);
+      if (IsNative3dBypassActive()) {
+        REXGPU_WARN("BIND_SPARSE during native bypass! binds={} frame={} sub={}",
+                    bind_sparse_info.bufferBindCount, frame_current_, GetCurrentSubmission());
+      }
       current_submission_wait_semaphores_.push_back(bind_sparse_semaphore);
       semaphores_free_.pop_back();
       current_submission_wait_stage_masks_.push_back(sparse_bind_wait_stage_mask_);
@@ -9683,7 +9799,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
 bool VulkanCommandProcessor::ExecuteSubmission(
     DeferredCommandBuffer& tape, const CommandBuffer& command_buffer,
     const std::vector<VkSemaphore>& wait_semaphores,
-    const std::vector<VkPipelineStageFlags>& wait_stage_masks, VkFence fence) {
+    const std::vector<VkPipelineStageFlags>& wait_stage_masks, VkFence fence,
+    int64_t* queue_lock_ns_out) {
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
@@ -9726,9 +9843,24 @@ bool VulkanCommandProcessor::ExecuteSubmission(
   submit_info.pSignalSemaphores = nullptr;
   VkResult submit_result;
   {
+    const auto lock_start = std::chrono::steady_clock::now();
     ui::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device->AcquireQueue(vulkan_device->queue_family_graphics_compute(), 0);
+    const auto submit_start = std::chrono::steady_clock::now();
     submit_result = dfn.vkQueueSubmit(queue_acquisition.queue(), 1, &submit_info, fence);
+    const auto submit_end = std::chrono::steady_clock::now();
+    const int64_t lock_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(submit_start - lock_start).count();
+    if (queue_lock_ns_out) {
+      *queue_lock_ns_out = lock_ns;
+    }
+    const double lock_ms = double(lock_ns) / 1e6;
+    const double submit_ms =
+        std::chrono::duration<double, std::milli>(submit_end - submit_start).count();
+    if (lock_ms >= 10.0 || submit_ms >= 10.0) {
+      REXGPU_WARN("EXECUTE_SUBMISSION queue_lock={:.2f} ms vkQueueSubmit={:.2f} ms frame={} res={}",
+                  lock_ms, submit_ms, frame_current_, int32_t(submit_result));
+    }
   }
   if (submit_result != VK_SUCCESS) {
     REXGPU_ERROR("Failed to submit a Vulkan command buffer: {}", int32_t(submit_result));
@@ -9996,18 +10128,39 @@ void VulkanCommandProcessor::SubmissionWorkerMain() {
     lock.unlock();
     const auto busy_start = std::chrono::steady_clock::now();
     int64_t external_callback_ns = 0;
+    int64_t queue_lock_ns = 0;
     if (job.tape) {
+      const uint32_t wait_sems_count = uint32_t(job.wait_semaphores.size());
       ExecuteSubmission(*job.tape, job.command_buffer, job.wait_semaphores, job.wait_stage_masks,
-                        job.fence);
+                        job.fence, &queue_lock_ns);
       external_callback_ns = job.tape->last_external_callback_ns();
       job.tape->Reset();
+      const size_t slot = size_t(job.submission % kDiagSubmitRing);
+      const int64_t done_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+      g_diag_sub_wait_sems[slot].store(wait_sems_count, std::memory_order_relaxed);
+      g_diag_sub_done_ns[slot].store(done_ns, std::memory_order_relaxed);
+      g_diag_sub_id[slot].store(job.submission, std::memory_order_release);
     } else if (job.callback) {
       job.callback();
     }
     const int64_t busy_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - busy_start)
                                 .count();
-    PERF_counter_add(kGpuSubmissionBusyNs, std::max<int64_t>(0, busy_ns - external_callback_ns));
+    if (busy_ns >= 20'000'000) {
+      REXGPU_WARN(
+          "SUBMISSION_WORKER busy={:.2f} ms ext={:.2f} ms lock={:.2f} ms net={:.2f} ms "
+          "has_tape={} sub={} frame={}",
+          double(busy_ns) / 1e6, double(external_callback_ns) / 1e6, double(queue_lock_ns) / 1e6,
+          double(std::max<int64_t>(0, busy_ns - external_callback_ns - queue_lock_ns)) / 1e6,
+          job.tape ? 1 : 0, job.submission, frame_current_);
+    }
+    if (job.tape) {
+      PERF_counter_add(
+          kGpuSubmissionBusyNs,
+          std::max<int64_t>(0, busy_ns - external_callback_ns - queue_lock_ns));
+    }
     lock.lock();
     if (job.tape) {
       submission_free_tapes_.push_back(std::move(job.tape));
@@ -10049,10 +10202,16 @@ void VulkanCommandProcessor::AwaitSubmissionWorkerSubmitted(uint64_t submission)
   submission_worker_progress_.wait(lock, [this, submission]() {
     return submission_worker_submitted_.load(std::memory_order_relaxed) >= submission;
   });
-  PERF_counter_add(kGpuThreadFenceWaitNs,
-                   std::chrono::duration_cast<std::chrono::nanoseconds>(
-                       std::chrono::steady_clock::now() - wait_start)
-                       .count());
+  const int64_t wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - wait_start)
+                              .count();
+  PERF_counter_add(kGpuThreadFenceWaitNs, wait_ns);
+  if (wait_ns >= 20'000'000) {
+    REXGPU_WARN(
+        "FENCE_WAIT[10052:AwaitWorkerSubmitted] {:.2f} ms target_sub={} worker_sub={} frame={}",
+        double(wait_ns) / 1e6, submission,
+        submission_worker_submitted_.load(std::memory_order_relaxed), frame_current_);
+  }
 }
 
 VkPipeline VulkanCommandProcessor::AwaitPendingGraphicsPipeline(void* handle) const {
@@ -10075,10 +10234,15 @@ void VulkanCommandProcessor::AwaitSubmissionWorker() {
   std::unique_lock<std::mutex> lock(submission_worker_mutex_);
   submission_worker_idle_.wait(
       lock, [this]() { return submission_jobs_.empty() && !submission_worker_busy_; });
-  PERF_counter_add(kGpuThreadFenceWaitNs,
-                   std::chrono::duration_cast<std::chrono::nanoseconds>(
-                       std::chrono::steady_clock::now() - wait_start)
-                       .count());
+  const int64_t wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - wait_start)
+                              .count();
+  PERF_counter_add(kGpuThreadFenceWaitNs, wait_ns);
+  if (wait_ns >= 20'000'000) {
+    REXGPU_WARN("FENCE_WAIT[10078:AwaitWorkerIdle] {:.2f} ms frame={} pres_done={} pres_queued={}",
+                double(wait_ns) / 1e6, frame_current_,
+                present_steps_done_.load(std::memory_order_relaxed), present_steps_queued_);
+  }
 }
 
 void VulkanCommandProcessor::BeginFrameGpuTiming() {

@@ -58,11 +58,12 @@ REXCVAR_DEFINE_INT32(present_safe_area_y, 90, "UI/Presenter",
 #if defined(REX_HAS_FIDELITYFX_SDK)
 REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
                       "Guest output effect: bilinear, cas (sharpen, and resample when "
-                      "downscaling), fsr (FSR 1 upscale with RCAS sharpening), fsr2 and fsr3 "
+                      "downscaling), fsr (FSR 1 upscale with RCAS sharpening), fsr2, fsr3 and fsr4 "
                       "(temporal FSR through the FidelityFX runtime), dlss (DLSS through NGX), "
-                      "taa (built-in Karis-weighted TAA / TAA-U); "
+                      "xess (Intel XeSS Vulkan), taa (built-in Karis-weighted TAA / TAA-U), "
+                      "sgsr2 (Qualcomm SGSR 2 mobile-tuned temporal AA / upscaler); "
                       "FSR 1 when the temporal upscaler is unavailable")
-    .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3", "dlss", "taa"});
+    .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3", "fsr4", "dlss", "xess", "taa", "sgsr2"});
 
 REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
                       rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessDefault,
@@ -122,11 +123,20 @@ GuestOutputPaintConfig::Effect ParsePresentEffect(const std::string& effect_name
   if (lowered == "fsr3") {
     return GuestOutputPaintConfig::Effect::kFsr3;
   }
+  if (lowered == "fsr4") {
+    return GuestOutputPaintConfig::Effect::kFsr4;
+  }
   if (lowered == "dlss") {
     return GuestOutputPaintConfig::Effect::kDlss;
   }
+  if (lowered == "xess") {
+    return GuestOutputPaintConfig::Effect::kXess;
+  }
   if (lowered == "taa") {
     return GuestOutputPaintConfig::Effect::kTaa;
+  }
+  if (lowered == "sgsr2") {
+    return GuestOutputPaintConfig::Effect::kSgsr2;
   }
 #endif
   return GuestOutputPaintConfig::Effect::kBilinear;
@@ -513,17 +523,32 @@ bool Presenter::RefreshGuestOutput(
     uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
     uint32_t display_aspect_ratio_y,
     std::function<bool(GuestOutputRefreshContext& context)> refresher,
-    bool pre_scaled_render) {
-  GuestOutputProperties& writable_properties =
-      guest_output_properties_[guest_output_mailbox_writable_];
+    bool pre_scaled_render, bool force_letterbox) {
+  // Load in_flight before acquired_and_ready so clearing in_flight after publishing
+  // ready can never hide a slot in both loads.
+  const uint8_t in_flight = guest_output_mailbox_in_flight_mask_.load(std::memory_order_acquire);
+  const uint32_t aq_and_ready =
+      guest_output_mailbox_acquired_and_ready_.load(std::memory_order_acquire);
+  const uint8_t busy =
+      uint8_t((1u << (aq_and_ready & 3u)) | (1u << ((aq_and_ready >> 2) & 3u)) | in_flight);
+  uint32_t mailbox_index = guest_output_mailbox_writable_;
+  for (uint32_t i = 0; i < kGuestOutputMailboxSize; ++i) {
+    const uint32_t cand = (guest_output_mailbox_writable_ + i) % kGuestOutputMailboxSize;
+    if ((busy & (1u << cand)) == 0u) {
+      mailbox_index = cand;
+      break;
+    }
+  }
+  guest_output_mailbox_writable_ = (mailbox_index + 1u) % kGuestOutputMailboxSize;
+  GuestOutputProperties& writable_properties = guest_output_properties_[mailbox_index];
   writable_properties.frontbuffer_width = frontbuffer_width;
   writable_properties.frontbuffer_height = frontbuffer_height;
   writable_properties.display_aspect_ratio_x = display_aspect_ratio_x;
   writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
   writable_properties.is_8bpc = false;
   writable_properties.pre_scaled_render = pre_scaled_render;
+  writable_properties.force_letterbox = force_letterbox;
   bool is_active = writable_properties.IsActive();
-  const uint32_t mailbox_index = guest_output_mailbox_writable_;
   if (is_active) {
     if (!RefreshGuestOutputImpl(mailbox_index, frontbuffer_width, frontbuffer_height, refresher,
                                 writable_properties.is_8bpc)) {
@@ -531,8 +556,13 @@ bool Presenter::RefreshGuestOutput(
       // mailbox as it may be in an undefined state. Don't disable the guest
       // output either though because the failure may be something transient.
       if (guest_output_publish_deferrer_) {
-        guest_output_publish_deferrer_(
-            [this, mailbox_index]() { GuestOutputRefreshSubmitted(mailbox_index); });
+        guest_output_mailbox_in_flight_mask_.fetch_or(uint8_t(1u << mailbox_index),
+                                                      std::memory_order_release);
+        guest_output_publish_deferrer_([this, mailbox_index]() {
+          GuestOutputRefreshSubmitted(mailbox_index);
+          guest_output_mailbox_in_flight_mask_.fetch_and(uint8_t(~(1u << mailbox_index)),
+                                                         std::memory_order_release);
+        });
       }
       return false;
     }
@@ -547,19 +577,21 @@ bool Presenter::RefreshGuestOutput(
   }
 
   if (guest_output_publish_deferrer_) {
+    guest_output_mailbox_in_flight_mask_.fetch_or(uint8_t(1u << mailbox_index),
+                                                  std::memory_order_release);
     guest_output_publish_deferrer_([this, is_active, mailbox_index]() {
       if (is_active) {
         GuestOutputRefreshSubmitted(mailbox_index);
       }
-      PublishGuestOutput();
+      PublishGuestOutput(mailbox_index);
     });
   } else {
-    PublishGuestOutput();
+    PublishGuestOutput(mailbox_index);
   }
   return is_active;
 }
 
-void Presenter::PublishGuestOutput() {
+void Presenter::PublishGuestOutput(uint32_t mailbox_index) {
   // Make the new image the next to present on the host (the "ready" one),
   // replacing the one already specified as the next (dropping it instead of
   // enqueueing the new image after it) to achieve the lowest latency (also,
@@ -569,13 +601,14 @@ void Presenter::PublishGuestOutput() {
   uint32_t last_acquired_and_ready =
       guest_output_mailbox_acquired_and_ready_.load(std::memory_order_relaxed);
   // Desired acquired = current acquired (changed only by the consumers).
-  // Desired ready = current writable.
+  // Desired ready = mailbox_index.
   // memory_order_acq_rel to acquire the new writable image and to release the
   // current one (to let the consumers take it, from ready to acquired).
   while (!guest_output_mailbox_acquired_and_ready_.compare_exchange_weak(
-      last_acquired_and_ready,
-      (last_acquired_and_ready & 3) | (guest_output_mailbox_writable_ << 2),
+      last_acquired_and_ready, (last_acquired_and_ready & 3) | (mailbox_index << 2),
       std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+  guest_output_mailbox_in_flight_mask_.fetch_and(uint8_t(~(1u << mailbox_index)),
+                                                 std::memory_order_release);
   const uint32_t published_acquired = last_acquired_and_ready & 3;
   const uint32_t replaced_ready = (last_acquired_and_ready >> 2) & 3;
   if (replaced_ready != published_acquired) {
@@ -583,26 +616,6 @@ void Presenter::PublishGuestOutput() {
   }
   guest_output_refresh_sequence_.fetch_add(1, std::memory_order_release);
   PROFILE_PRESENT_QUEUE_DEPTH(1);
-  // Now, it's known that `ready == writable` on the host presentation side.
-  // Take the next `writable` with this assumption about its current value in
-  // mind.
-  uint32_t last_acquired = last_acquired_and_ready & 3;
-  if (last_acquired == guest_output_mailbox_writable_) {
-    // The new image has already been acquired by the time the compare-exchange
-    // loop has finished (acquired == ready == currently writable).
-    // It's a valid situation from the ownership perspective, and the semantics
-    // of the weak compare-exchange explicitly permit spurious `false` results.
-    // (3 - a - b) % 3 cannot be used here, as (3 - a - a) % 3 results in `a` -
-    // the same index.
-    // Take any free image. Preferably using + 1, not ^ 1, so if the guest needs
-    // to await any GPU work referencing the image, it will wait for the frame 3
-    // frames ago, not 2, if this happens repeatedly.
-    guest_output_mailbox_writable_ = (guest_output_mailbox_writable_ + 1) % 3;
-  } else {
-    // Take the image other than the last acquired one and the new one,
-    // currently not accessible to the host presentation.
-    guest_output_mailbox_writable_ = (3 - last_acquired - guest_output_mailbox_writable_) % 3;
-  }
 
   // Trigger the presentation on the host.
   PaintResult paint_result = PaintResult::kNotPresented;
@@ -852,6 +865,105 @@ std::unique_lock<std::mutex> Presenter::ConsumeGuestOutput(
   return std::move(consumer_lock);
 }
 
+Presenter::GuestOutputRect Presenter::ComputeGuestOutputRect(
+    uint32_t surface_width, uint32_t surface_height, uint32_t host_rt_width,
+    uint32_t host_rt_height, uint32_t display_aspect_x, uint32_t display_aspect_y,
+    bool allow_overscan_cutoff, int32_t safe_area_x, int32_t safe_area_y,
+    bool present_letterbox, bool force_letterbox) {
+  GuestOutputRect rect = {};
+  if (!surface_width || !surface_height || !host_rt_width || !host_rt_height ||
+      !display_aspect_x || !display_aspect_y) {
+    return rect;
+  }
+
+  // Multiplication-division rounding to the nearest.
+  auto rescale_unsigned = [](uint32_t value, uint32_t new_scale, uint32_t old_scale) -> uint32_t {
+    return uint32_t((uint64_t(value) * new_scale + (old_scale >> 1)) / old_scale);
+  };
+  auto rescale_signed = [](int32_t value, uint32_t new_scale, uint32_t old_scale) -> int32_t {
+    return int32_t((int64_t(value) * new_scale + int32_t(old_scale >> 1) * (value < 0 ? -1 : 1)) /
+                   old_scale);
+  };
+
+  const bool effective_letterbox = present_letterbox || force_letterbox;
+  uint32_t output_width, output_height;
+  if (uint64_t(surface_width) * display_aspect_y > uint64_t(surface_height) * display_aspect_x) {
+    const uint32_t present_safe_area =
+        (allow_overscan_cutoff && !force_letterbox && safe_area_y > 0 && safe_area_y < 100)
+            ? uint32_t(safe_area_y)
+            : 100;
+    output_height = rescale_unsigned(surface_width, display_aspect_y, display_aspect_x);
+    bool letterbox = false;
+    if (output_height * present_safe_area > surface_height * 100) {
+      output_height = rescale_unsigned(surface_height, 100, present_safe_area);
+      letterbox = true;
+    }
+    if (letterbox && effective_letterbox) {
+      output_width = rescale_unsigned(surface_height * 100, display_aspect_x,
+                                      display_aspect_y * present_safe_area);
+      rect.x = (int32_t(surface_width) - int32_t(output_width)) / 2;
+    } else {
+      output_width = surface_width;
+      rect.x = 0;
+    }
+    rect.y = (int32_t(surface_height) - int32_t(output_height)) / 2;
+  } else {
+    const uint32_t present_safe_area =
+        (allow_overscan_cutoff && !force_letterbox && safe_area_x > 0 && safe_area_x < 100)
+            ? uint32_t(safe_area_x)
+            : 100;
+    output_width = rescale_unsigned(surface_height, display_aspect_x, display_aspect_y);
+    bool letterbox = false;
+    if (output_width * present_safe_area > surface_width * 100) {
+      output_width = rescale_unsigned(surface_width, 100, present_safe_area);
+      letterbox = true;
+    }
+    if (letterbox && effective_letterbox) {
+      output_height = rescale_unsigned(surface_width * 100, display_aspect_y,
+                                       display_aspect_x * present_safe_area);
+      rect.y = (int32_t(surface_height) - int32_t(output_height)) / 2;
+    } else {
+      output_height = surface_height;
+      rect.y = 0;
+    }
+    rect.x = (int32_t(surface_width) - int32_t(output_width)) / 2;
+  }
+
+  if (host_rt_width != surface_width) {
+    rect.x = rescale_signed(rect.x, host_rt_width, surface_width);
+    output_width = rescale_unsigned(output_width, host_rt_width, surface_width);
+  }
+  if (host_rt_height != surface_height) {
+    rect.y = rescale_signed(rect.y, host_rt_height, surface_height);
+    output_height = rescale_unsigned(output_height, host_rt_height, surface_height);
+  }
+
+  // Guard against degenerate top-left-only placement without stretching frames
+  // that must preserve their display aspect ratio.
+  if (rect.x >= 0 && rect.y >= 0 && rect.x <= 1 && rect.y <= 1 &&
+      output_width < host_rt_width && output_height < host_rt_height) {
+    if (effective_letterbox) {
+      rect.x = (int32_t(host_rt_width) - int32_t(output_width)) / 2;
+      rect.y = (int32_t(host_rt_height) - int32_t(output_height)) / 2;
+    } else {
+      static std::atomic<bool> logged_top_left_expand = false;
+      if (!logged_top_left_expand.exchange(true)) {
+        REXLOG_WARN(
+            "Presenter: expanding guest output from {}x{} to host render target "
+            "{}x{} to avoid top-left-only presentation",
+            output_width, output_height, host_rt_width, host_rt_height);
+      }
+      rect.x = 0;
+      rect.y = 0;
+      output_width = host_rt_width;
+      output_height = host_rt_height;
+    }
+  }
+  rect.width = output_width;
+  rect.height = output_height;
+  return rect;
+}
+
 Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
     const GuestOutputProperties& properties, uint32_t host_rt_width, uint32_t host_rt_height,
     uint32_t max_rt_width, uint32_t max_rt_height, const GuestOutputPaintConfig& config) const {
@@ -877,145 +989,22 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
 
   flow.properties = properties;
 
-  // Multiplication-division rounding to the nearest.
-  auto rescale_unsigned = [](uint32_t value, uint32_t new_scale, uint32_t old_scale) -> uint32_t {
-    return uint32_t((uint64_t(value) * new_scale + (old_scale >> 1)) / old_scale);
-  };
-  auto rescale_signed = [](int32_t value, uint32_t new_scale, uint32_t old_scale) -> int32_t {
-    // Plus old_scale / 2 for positive values, minus old_scale / 2 for
-    // negative values for consistent rounding for both positive and
-    // negative values (as the `/` operator rounds towards zero).
-    // Example:
-    // (-3 - 1) / 3 == -1
-    // (-2 - 1) / 3 == -1
-    // (-1 - 1) / 3 == 0
-    // ---
-    // (0 + 1) / 3 == 0
-    // (1 + 1) / 3 == 0
-    // (2 + 1) / 3 == 1
-    return int32_t((int64_t(value) * new_scale + int32_t(old_scale >> 1) * (value < 0 ? -1 : 1)) /
-                   old_scale);
-  };
-
-  // Final output location and dimensions.
-  // All host location calculations are DPI-independent, conceptually depending
-  // only on the aspect ratios, not the absolute values.
-  uint32_t output_width, output_height;
-  if (uint64_t(surface_width_in_paint_connection_) * properties.display_aspect_ratio_y >
-      uint64_t(surface_height_in_paint_connection_) * properties.display_aspect_ratio_x) {
-    // The window is wider that the source - crop along Y to preserve the aspect
-    // ratio while stretching throughout the entire surface's width, then limit
-    // the Y cropping via letterboxing or stretching along X.
-    uint32_t present_safe_area;
-    if (config.GetAllowOverscanCutoff() && REXCVAR_GET(present_safe_area_y) > 0 &&
-        REXCVAR_GET(present_safe_area_y) < 100) {
-      present_safe_area = uint32_t(REXCVAR_GET(present_safe_area_y));
-    } else {
-      present_safe_area = 100;
-    }
-    // Scale the desired width by the H:W aspect ratio (inverse of W:H) to get
-    // the height.
-    output_height =
-        rescale_unsigned(surface_width_in_paint_connection_, properties.display_aspect_ratio_y,
-                         properties.display_aspect_ratio_x);
-    bool letterbox = false;
-    if (output_height * present_safe_area > surface_height_in_paint_connection_ * 100) {
-      // Don't crop out more than the safe area margin - letterbox or stretch.
-      output_height = rescale_unsigned(surface_height_in_paint_connection_, 100, present_safe_area);
-      letterbox = true;
-    }
-    if (letterbox && REXCVAR_GET(present_letterbox)) {
-      output_width = rescale_unsigned(surface_height_in_paint_connection_ * 100,
-                                      properties.display_aspect_ratio_x,
-                                      properties.display_aspect_ratio_y * present_safe_area);
-      // output_width might have been rounded up already by rescale_unsigned, so
-      // rounding down in this division.
-      flow.output_x = (int32_t(surface_width_in_paint_connection_) - int32_t(output_width)) / 2;
-    } else {
-      output_width = surface_width_in_paint_connection_;
-      flow.output_x = 0;
-    }
-    // output_height might have been rounded up already by rescale_unsigned, so
-    // rounding down in this division.
-    flow.output_y = (int32_t(surface_height_in_paint_connection_) - int32_t(output_height)) / 2;
-  } else {
-    // The window is taller that the source - crop along X to preserve the
-    // aspect ratio while stretching throughout the entire surface's height,
-    // then limit the X cropping via letterboxing or stretching along Y.
-    uint32_t present_safe_area;
-    if (config.GetAllowOverscanCutoff() && REXCVAR_GET(present_safe_area_x) > 0 &&
-        REXCVAR_GET(present_safe_area_x) < 100) {
-      present_safe_area = uint32_t(REXCVAR_GET(present_safe_area_x));
-    } else {
-      present_safe_area = 100;
-    }
-    // Scale the desired height by the W:H aspect ratio to get the width.
-    output_width =
-        rescale_unsigned(surface_height_in_paint_connection_, properties.display_aspect_ratio_x,
-                         properties.display_aspect_ratio_y);
-    bool letterbox = false;
-    if (output_width * present_safe_area > surface_width_in_paint_connection_ * 100) {
-      // Don't crop out more than the safe area margin - letterbox or stretch.
-      output_width = rescale_unsigned(surface_width_in_paint_connection_, 100, present_safe_area);
-      letterbox = true;
-    }
-    if (letterbox && REXCVAR_GET(present_letterbox)) {
-      output_height = rescale_unsigned(surface_width_in_paint_connection_ * 100,
-                                       properties.display_aspect_ratio_y,
-                                       properties.display_aspect_ratio_x * present_safe_area);
-      // output_height might have been rounded up already by rescale_unsigned,
-      // so rounding down in this division.
-      flow.output_y = (int32_t(surface_height_in_paint_connection_) - int32_t(output_height)) / 2;
-    } else {
-      output_height = surface_height_in_paint_connection_;
-      flow.output_y = 0;
-    }
-    // output_width might have been rounded up already by rescale_unsigned, so
-    // rounding down in this division.
-    flow.output_x = (int32_t(surface_width_in_paint_connection_) - int32_t(output_width)) / 2;
-  }
-
-  // Convert the location from surface pixels (which have 1:1 aspect ratio
-  // relatively to the physical display) to render target pixels (the render
-  // target size may be arbitrary with any aspect ratio, but if it's different
-  // than the surface size, the OS is expected to stretch it to the surface
-  // boundaries), preserving the aspect ratio.
-  if (host_rt_width != surface_width_in_paint_connection_) {
-    flow.output_x =
-        rescale_signed(flow.output_x, host_rt_width, surface_width_in_paint_connection_);
-    output_width =
-        rescale_unsigned(output_width, host_rt_width, surface_width_in_paint_connection_);
-  }
-  if (host_rt_height != surface_height_in_paint_connection_) {
-    flow.output_y =
-        rescale_signed(flow.output_y, host_rt_height, surface_height_in_paint_connection_);
-    output_height =
-        rescale_unsigned(output_height, host_rt_height, surface_height_in_paint_connection_);
-  }
+  const GuestOutputRect computed_rect = ComputeGuestOutputRect(
+      surface_width_in_paint_connection_, surface_height_in_paint_connection_, host_rt_width,
+      host_rt_height, properties.display_aspect_ratio_x, properties.display_aspect_ratio_y,
+      config.GetAllowOverscanCutoff(), REXCVAR_GET(present_safe_area_x),
+      REXCVAR_GET(present_safe_area_y), REXCVAR_GET(present_letterbox),
+      properties.force_letterbox);
+  flow.output_x = computed_rect.x;
+  flow.output_y = computed_rect.y;
+  const uint32_t output_width = computed_rect.width;
+  const uint32_t output_height = computed_rect.height;
 
   // The out-of-bounds checks are needed for correct letterbox calculations.
   // Though this normally shouldn't happen, but in case of rounding issues with
   // extreme values.
-  int32_t output_right = flow.output_x + int32_t(output_width);
-  int32_t output_bottom = flow.output_y + int32_t(output_height);
-  // In rare cases (for example, when surface and render-target coordinate
-  // spaces diverge unexpectedly), the computed output may become anchored at
-  // the top-left and smaller than the host render target. This results in only
-  // a top-left region being presented with black right/bottom areas.
-  if (flow.output_x >= 0 && flow.output_y >= 0 && flow.output_x <= 1 && flow.output_y <= 1 &&
-      output_width < host_rt_width && output_height < host_rt_height) {
-    static std::atomic<bool> logged_top_left_expand = false;
-    if (!logged_top_left_expand.exchange(true)) {
-      REXLOG_WARN(
-          "Presenter: expanding guest output from {}x{} to host render target "
-          "{}x{} to avoid top-left-only presentation",
-          output_width, output_height, host_rt_width, host_rt_height);
-    }
-    output_width = host_rt_width;
-    output_height = host_rt_height;
-    output_right = int32_t(output_width);
-    output_bottom = int32_t(output_height);
-  }
+  const int32_t output_right = flow.output_x + int32_t(output_width);
+  const int32_t output_bottom = flow.output_y + int32_t(output_height);
   if (!output_width || !output_height || output_right <= 0 || output_bottom <= 0 ||
       flow.output_x >= int32_t(host_rt_width) || flow.output_y >= int32_t(host_rt_height)) {
     return flow;

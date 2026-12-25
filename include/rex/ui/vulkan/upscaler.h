@@ -63,8 +63,17 @@ std::vector<std::unique_ptr<VulkanUpscaler>> CreateVulkanUpscalers(const VulkanD
 // DLSS through NGX, or null when the build has no DLSS (REX_HAS_DLSS).
 std::unique_ptr<VulkanUpscaler> CreateVulkanDlssUpscaler(const VulkanDevice* device);
 
+// Intel XeSS Super Resolution (DP4a + XMX), or null when the build has no XeSS.
+std::unique_ptr<VulkanUpscaler> CreateVulkanXessUpscaler(const VulkanDevice* device);
+std::vector<const char*> GetVulkanXessInstanceExtensions();
+std::vector<const char*> GetVulkanXessDeviceExtensions(VkInstance instance,
+                                                       VkPhysicalDevice physical_device);
+
 // Lightweight built-in Karis-weighted TAA / TAA-U provider (every Vulkan device).
 std::unique_ptr<VulkanUpscaler> CreateVulkanTaaUpscaler(const VulkanDevice* device);
+
+// Mobile-tuned 2-pass Qualcomm SGSR 2 temporal AA & upscaler (every Vulkan device).
+std::unique_ptr<VulkanUpscaler> CreateVulkanSgsr2Upscaler(const VulkanDevice* device);
 
 // Extensions the providers need on the instance, and on a device of this
 // vendor (NGX for DLSS). Instance and device creation enable those that are

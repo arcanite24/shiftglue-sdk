@@ -168,6 +168,36 @@ std::unique_ptr<ImmediateDrawer> VulkanProvider::CreateImmediateDrawer() {
   return VulkanImmediateDrawer::Create(vulkan_device(), ui_samplers());
 }
 
+GraphicsProvider::GpuDeviceInfo VulkanProvider::GetGpuDeviceInfo() const {
+  GpuDeviceInfo info;
+  if (!vulkan_device_) return info;
+  const auto& props = vulkan_device_->properties();
+  info.device_name = props.deviceName;
+  info.vendor_id = props.vendorID;
+  info.device_id = props.deviceID;
+  if (vulkan_instance_) {
+    const auto& ifn = vulkan_instance_->functions();
+    VkPhysicalDeviceProperties raw_props = {};
+    if (ifn.vkGetPhysicalDeviceProperties) {
+      ifn.vkGetPhysicalDeviceProperties(vulkan_device_->physical_device(), &raw_props);
+      info.is_discrete = (raw_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+      if (info.device_name.empty()) {
+        info.device_name = raw_props.deviceName;
+      }
+    }
+    VkPhysicalDeviceMemoryProperties mem_props = {};
+    if (ifn.vkGetPhysicalDeviceMemoryProperties) {
+      ifn.vkGetPhysicalDeviceMemoryProperties(vulkan_device_->physical_device(), &mem_props);
+      for (uint32_t i = 0; i < mem_props.memoryHeapCount; ++i) {
+        if ((mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+          info.vram_bytes = std::max(info.vram_bytes, uint64_t(mem_props.memoryHeaps[i].size));
+        }
+      }
+    }
+  }
+  return info;
+}
+
 }  // namespace vulkan
 }  // namespace ui
 }  // namespace rex

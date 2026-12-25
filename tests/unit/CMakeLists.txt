@@ -35,6 +35,7 @@ add_executable(unit_tests
     codegen/host_local_lr_test.cpp
     codegen/register_locals_test.cpp
     filesystem/cache_mount_test.cpp
+    filesystem/host_path_read_cache_test.cpp
     graphics/native_guest_output_test.cpp
     graphics/vulkan_shader_overrides_test.cpp
     graphics/cube_lut_test.cpp

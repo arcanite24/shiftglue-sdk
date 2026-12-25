@@ -652,35 +652,62 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
                        header.magic == specialized_storage_magic &&
                        header.version_swapped == pipeline_storage_version_swapped;
     std::unordered_set<uint64_t> loaded;
+    bool needs_rewrite = !valid;
     if (valid) {
-      SpecializedStoredDescription stored;
-      while (fread(&stored, sizeof(stored), 1, specialized_storage_file_)) {
-        if (XXH3_64bits(&stored.description, sizeof(stored) - sizeof(stored.hash)) !=
-            stored.hash) {
-          break;
+      rex::filesystem::Seek(specialized_storage_file_, 0, SEEK_END);
+      const int64_t told_end = rex::filesystem::Tell(specialized_storage_file_);
+      const int64_t data_offset = int64_t(sizeof(header));
+      if (told_end > data_offset &&
+          rex::filesystem::Seek(specialized_storage_file_, data_offset, SEEK_SET)) {
+        const size_t data_bytes = size_t(told_end - data_offset);
+        std::vector<uint8_t> raw(data_bytes);
+        const size_t got = fread(raw.data(), 1, data_bytes, specialized_storage_file_);
+        if (got != data_bytes) {
+          needs_rewrite = true;
         }
-        if (!loaded.insert(stored.hash).second ||
-            !ArePipelineRequirementsMet(stored.description)) {
-          continue;
+        size_t pos = 0;
+        while (pos + sizeof(SpecializedStoredDescription) <= got) {
+          SpecializedStoredDescription stored;
+          std::memcpy(&stored, raw.data() + pos, sizeof(stored));
+          pos += sizeof(stored);
+          if (XXH3_64bits(&stored.description, sizeof(stored) - sizeof(stored.hash)) !=
+              stored.hash) {
+            needs_rewrite = true;
+            break;
+          }
+          if (!loaded.insert(stored.hash).second ||
+              !ArePipelineRequirementsMet(stored.description)) {
+            needs_rewrite = true;
+            continue;
+          }
+          specialized_stored_descriptions.push_back(stored);
+          shader_translations_needed.emplace(stored.description.vertex_shader_hash,
+                                             stored.description.vertex_shader_modification);
+          if (stored.description.pixel_shader_hash) {
+            shader_translations_needed.emplace(stored.description.pixel_shader_hash,
+                                               stored.description.pixel_shader_modification);
+          }
         }
-        specialized_stored_descriptions.push_back(stored);
-        shader_translations_needed.emplace(stored.description.vertex_shader_hash,
-                                           stored.description.vertex_shader_modification);
-        if (stored.description.pixel_shader_hash) {
-          shader_translations_needed.emplace(stored.description.pixel_shader_hash,
-                                             stored.description.pixel_shader_modification);
+        if (pos != got) {
+          needs_rewrite = true;
         }
       }
     }
-    // Rewritten with the valid, distinct records.
-    rex::filesystem::TruncateStdioFile(specialized_storage_file_, 0);
-    header.magic = specialized_storage_magic;
-    header.version_swapped = pipeline_storage_version_swapped;
-    fwrite(&header, sizeof(header), 1, specialized_storage_file_);
-    for (const SpecializedStoredDescription& stored : specialized_stored_descriptions) {
-      fwrite(&stored, sizeof(stored), 1, specialized_storage_file_);
+    if (needs_rewrite) {
+      // Rewritten with the valid, distinct records.
+      rex::filesystem::TruncateStdioFile(specialized_storage_file_, 0);
+      header.magic = specialized_storage_magic;
+      header.version_swapped = pipeline_storage_version_swapped;
+      fwrite(&header, sizeof(header), 1, specialized_storage_file_);
+      for (const SpecializedStoredDescription& stored : specialized_stored_descriptions) {
+        fwrite(&stored, sizeof(stored), 1, specialized_storage_file_);
+      }
+      fflush(specialized_storage_file_);
+    } else {
+      // Switch the "a+b" stream from reading to appending safely before later
+      // fwrite() calls on the storage write thread.
+      rex::filesystem::Seek(specialized_storage_file_, 0, SEEK_END);
     }
-    fflush(specialized_storage_file_);
     if (!specialized_stored_descriptions.empty()) {
       REXGPU_INFO("VulkanPipelineCache: {} specialized pipeline descriptions in storage",
                   specialized_stored_descriptions.size());
@@ -714,20 +741,33 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       shader_storage_file_header.magic == shader_storage_magic &&
       rex::byte_swap(shader_storage_file_header.version_swapped) == ShaderStoredHeader::kVersion) {
     uint64_t shader_storage_valid_bytes = sizeof(shader_storage_file_header);
-    // Load shaders written by previous runs until the end of the file or until
-    // a corrupted one is detected.
-    ShaderStoredHeader shader_header;
+    // Load shaders written by previous runs in one sequential read instead of
+    // thousands of tiny fread calls, stopping at EOF or a corrupted record.
+    rex::filesystem::Seek(shader_storage_file_, 0, SEEK_END);
+    const int64_t told_end = rex::filesystem::Tell(shader_storage_file_);
+    const int64_t payload_offset = int64_t(sizeof(shader_storage_file_header));
+    std::vector<uint8_t> shader_blob;
+    if (told_end > payload_offset &&
+        rex::filesystem::Seek(shader_storage_file_, payload_offset, SEEK_SET)) {
+      const size_t payload_bytes = size_t(told_end - payload_offset);
+      shader_blob.resize(payload_bytes);
+      shader_blob.resize(fread(shader_blob.data(), 1, payload_bytes, shader_storage_file_));
+    }
+    size_t blob_pos = 0;
     std::vector<uint32_t> ucode_dwords;
     ucode_dwords.reserve(0xFFFF);
-    while (true) {
-      if (!fread(&shader_header, sizeof(shader_header), 1, shader_storage_file_)) {
+    while (blob_pos + sizeof(ShaderStoredHeader) <= shader_blob.size()) {
+      ShaderStoredHeader shader_header;
+      std::memcpy(&shader_header, shader_blob.data() + blob_pos, sizeof(shader_header));
+      blob_pos += sizeof(shader_header);
+      size_t ucode_byte_count = size_t(shader_header.ucode_dword_count) * sizeof(uint32_t);
+      if (ucode_byte_count > shader_blob.size() - blob_pos) {
         break;
       }
-      size_t ucode_byte_count = shader_header.ucode_dword_count * sizeof(uint32_t);
       ucode_dwords.resize(shader_header.ucode_dword_count);
-      if (shader_header.ucode_dword_count &&
-          !fread(ucode_dwords.data(), ucode_byte_count, 1, shader_storage_file_)) {
-        break;
+      if (ucode_byte_count) {
+        std::memcpy(ucode_dwords.data(), shader_blob.data() + blob_pos, ucode_byte_count);
+        blob_pos += ucode_byte_count;
       }
       uint64_t ucode_data_hash = XXH3_64bits(ucode_dwords.data(), ucode_byte_count);
       if (shader_header.ucode_data_hash != ucode_data_hash) {
@@ -744,7 +784,13 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       // Loaded from the current storage - don't write again.
       shader->set_ucode_storage_index(shader_storage_index_);
     }
-    rex::filesystem::TruncateStdioFile(shader_storage_file_, shader_storage_valid_bytes);
+    if (told_end < 0 || uint64_t(told_end) != shader_storage_valid_bytes) {
+      rex::filesystem::TruncateStdioFile(shader_storage_file_, shader_storage_valid_bytes);
+    } else {
+      // Switch the "a+b" stream from reading to appending safely before later
+      // fwrite() calls on the storage write thread.
+      rex::filesystem::Seek(shader_storage_file_, 0, SEEK_END);
+    }
   } else {
     rex::filesystem::TruncateStdioFile(shader_storage_file_, 0);
     shader_storage_file_header.magic = shader_storage_magic;
@@ -1261,17 +1307,16 @@ void VulkanPipelineCache::LoadVkPipelineCache() {
     return;
   }
   std::vector<uint8_t> data;
-  if (FILE* file = rex::filesystem::OpenFile(vk_pipeline_cache_path_, "rb")) {
-    fseek(file, 0, SEEK_END);
-    const long size = ftell(file);
-    fseek(file, 0, SEEK_SET);
-    if (size > 0) {
-      data.resize(size_t(size));
+  rex::filesystem::FileInfo cache_info;
+  if (rex::filesystem::GetInfo(vk_pipeline_cache_path_, &cache_info) &&
+      cache_info.type == rex::filesystem::FileInfo::Type::kFile && cache_info.total_size > 0) {
+    if (FILE* file = rex::filesystem::OpenFile(vk_pipeline_cache_path_, "rb")) {
+      data.resize(cache_info.total_size);
       if (fread(data.data(), 1, data.size(), file) != data.size()) {
         data.clear();
       }
+      fclose(file);
     }
-    fclose(file);
   }
   VkPipelineCacheCreateInfo create_info = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
   create_info.initialDataSize = data.size();
@@ -2155,8 +2200,19 @@ void VulkanPipelineCache::LoadAotPipelines(
     const std::filesystem::path& path, std::vector<PipelineStoredDescription>& descriptions,
     std::set<std::pair<uint64_t, uint64_t>>& translations_needed) {
   static_assert(sizeof(PipelineDescription) == 58 || sizeof(PipelineDescription) == 60);
+  rex::filesystem::FileInfo file_info;
+  if (!rex::filesystem::GetInfo(path, &file_info) ||
+      file_info.type != rex::filesystem::FileInfo::Type::kFile || file_info.total_size < 16) {
+    return;
+  }
   FILE* file = rex::filesystem::OpenFile(path, "rb");
   if (!file) {
+    return;
+  }
+  std::vector<uint8_t> blob(file_info.total_size);
+  const size_t got = fread(blob.data(), 1, blob.size(), file);
+  fclose(file);
+  if (got < 16) {
     return;
   }
   struct {
@@ -2166,19 +2222,27 @@ void VulkanPipelineCache::LoadAotPipelines(
     uint32_t pipeline_count;
   } header;
   size_t shader_count = 0, kept = 0, missing = 0;
-  if (fread(&header, sizeof(header), 1, file) && header.magic == 0x4F414558 &&
-      header.version == PipelineDescription::kVersion) {
-    ShaderStoredHeader shader_header;
+  std::memcpy(&header, blob.data(), sizeof(header));
+  size_t pos = sizeof(header);
+  if (header.magic == 0x4F414558 && header.version == PipelineDescription::kVersion) {
     std::vector<uint32_t> ucode;
     for (uint32_t i = 0; i < header.shader_count; ++i) {
-      if (!fread(&shader_header, sizeof(shader_header), 1, file)) {
+      if (pos + sizeof(ShaderStoredHeader) > got) {
+        break;
+      }
+      ShaderStoredHeader shader_header;
+      std::memcpy(&shader_header, blob.data() + pos, sizeof(shader_header));
+      pos += sizeof(shader_header);
+      const size_t ucode_bytes = size_t(shader_header.ucode_dword_count) * sizeof(uint32_t);
+      if (ucode_bytes > got - pos) {
         break;
       }
       ucode.resize(shader_header.ucode_dword_count);
-      if (!fread(ucode.data(), ucode.size() * sizeof(uint32_t), 1, file)) {
-        break;
+      if (ucode_bytes) {
+        std::memcpy(ucode.data(), blob.data() + pos, ucode_bytes);
+        pos += ucode_bytes;
       }
-      const uint64_t hash = XXH3_64bits(ucode.data(), ucode.size() * sizeof(uint32_t));
+      const uint64_t hash = XXH3_64bits(ucode.data(), ucode_bytes);
       if (hash != shader_header.ucode_data_hash) {
         continue;
       }
@@ -2186,8 +2250,9 @@ void VulkanPipelineCache::LoadAotPipelines(
       ++shader_count;
     }
     uint8_t record[58];
-    for (uint32_t i = 0; i < header.pipeline_count && fread(record, sizeof(record), 1, file);
-         ++i) {
+    for (uint32_t i = 0; i < header.pipeline_count && pos + sizeof(record) <= got; ++i) {
+      std::memcpy(record, blob.data() + pos, sizeof(record));
+      pos += sizeof(record);
       PipelineStoredDescription stored;
       auto* bytes = reinterpret_cast<uint8_t*>(&stored.description);
       // Hashes, modifications, render pass key and the first 32 bits; MSVC
@@ -2215,7 +2280,6 @@ void VulkanPipelineCache::LoadAotPipelines(
       ++kept;
     }
   }
-  fclose(file);
   REXGPU_INFO("VulkanPipelineCache: {} ahead-of-time pipelines from {} ({} shaders, {} pipelines "
               "without their shaders)",
               kept, rex::path_to_utf8(path), shader_count, missing);

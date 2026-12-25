@@ -26,6 +26,13 @@
 #include <rex/ui/vulkan/device.h>
 #include <rex/ui/vulkan/instance.h>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #if REX_HAS_LSFG
 #include <exception>
 #include <map>
@@ -38,18 +45,23 @@ REXCVAR_DEFINE_STRING(present_lsfg_dll, "", "UI/Presenter",
                       "Path to the player's own Lossless.dll for LSFG frame generation")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
-REXCVAR_DEFINE_BOOL(present_lsfg_experimental, false, "UI/Presenter",
-                    "Look for Lossless.dll in the Steam library folders when "
+REXCVAR_DEFINE_BOOL(present_lsfg_experimental, true, "UI/Presenter",
+                    "Auto-detect Lossless.dll in Steam library folders when "
                     "present_lsfg_dll is empty")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(present_lsfg_performance, false, "UI/Presenter",
                     "LSFG performance mode: lighter passes, softer generated frames")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_DOUBLE(present_lsfg_flow_scale, 1.0, "UI/Presenter",
                       "LSFG motion search resolution as a share of the frame (0.25 to 1)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(present_lsfg_fp16, true, "UI/Presenter",
+                    "Use native FP16 SPIR-V LSFG 3.1 shaders when supported by the GPU and "
+                    "Lossless.dll (2x-3x faster on AMD RDNA 3.5 and modern GPUs)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex {
 namespace ui {
@@ -64,11 +76,34 @@ std::string GetEnvironment(const char* name) {
   return value ? std::string(value) : std::string();
 }
 
+#if defined(_WIN32)
+void AddRegistrySteamRoot(std::vector<fs::path>& roots, HKEY hive, const wchar_t* subkey,
+                          const wchar_t* value_name) {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(hive, subkey, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+    return;
+  }
+  wchar_t buf[MAX_PATH * 2]{};
+  DWORD type = 0;
+  DWORD size = sizeof(buf) - sizeof(wchar_t);
+  if (RegQueryValueExW(key, value_name, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size) ==
+          ERROR_SUCCESS &&
+      (type == REG_SZ || type == REG_EXPAND_SZ) && buf[0] != L'\0') {
+    roots.emplace_back(fs::path(buf));
+  }
+  RegCloseKey(key);
+}
+#endif
+
 // The Steam library folders: each install's own folder, then the paths its
 // libraryfolders.vdf lists.
 std::vector<fs::path> GetSteamLibraries() {
   std::vector<fs::path> roots;
 #if defined(_WIN32)
+  AddRegistrySteamRoot(roots, HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
+  AddRegistrySteamRoot(roots, HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam",
+                       L"InstallPath");
+  AddRegistrySteamRoot(roots, HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath");
   for (const char* variable : {"ProgramFiles(x86)", "ProgramFiles"}) {
     const std::string base = GetEnvironment(variable);
     if (!base.empty()) {
@@ -184,19 +219,42 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
       return;
     }
     resources_ = lsfg::ReadRcdataResources(dll);
-    const bool performance = REXCVAR_GET(present_lsfg_performance);
+    has_quality_shaders_ = true;
+    has_perf_shaders_ = true;
+    const bool gpu_fp16 =
+        device->properties().shaderFloat16 && device->properties().storageBuffer16BitAccess;
+    has_fp16_quality_shaders_ = gpu_fp16;
+    has_fp16_perf_shaders_ = gpu_fp16;
     for (const std::string& name : lsfg::ShaderNames()) {
-      if ((name.rfind("p_", 0) == 0) != performance) {
-        continue;
-      }
+      const bool is_perf = (name.rfind("p_", 0) == 0);
       if (!resources_.count(lsfg::ShaderResourceId(name))) {
-        REXLOG_WARN("LSFG: {} has no shader {}", dll.string(), name);
-        info_.unavailable_reason = "Lossless.dll is a version this build cannot read";
-        resources_.clear();
-        return;
+        if (is_perf) {
+          has_perf_shaders_ = false;
+        } else {
+          has_quality_shaders_ = false;
+        }
+      }
+      if (gpu_fp16) {
+        const auto fp16_it = resources_.find(lsfg::SpirvFp16ShaderResourceId(name));
+        if (fp16_it == resources_.end() || !lsfg::IsSpirvBlob(fp16_it->second)) {
+          if (is_perf) {
+            has_fp16_perf_shaders_ = false;
+          } else {
+            has_fp16_quality_shaders_ = false;
+          }
+        }
       }
     }
-    REXLOG_INFO("LSFG: shaders from {} ({} resources)", dll.string(), resources_.size());
+    if (!has_quality_shaders_ && !has_perf_shaders_ && !has_fp16_quality_shaders_ &&
+        !has_fp16_perf_shaders_) {
+      REXLOG_WARN("LSFG: {} lacks required LSFG 3.1 shader resources", dll.string());
+      info_.unavailable_reason = "Lossless.dll is a version this build cannot read";
+      resources_.clear();
+      return;
+    }
+    REXLOG_INFO("LSFG: shaders from {} ({} resources, quality={} perf={} fp16_q={} fp16_p={})",
+                dll.string(), resources_.size(), has_quality_shaders_, has_perf_shaders_,
+                has_fp16_quality_shaders_, has_fp16_perf_shaders_);
     info_.available = true;
 #else
     info_.unavailable_reason = "this build has no LSFG support";
@@ -212,6 +270,16 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
       return false;
     }
     std::string error;
+    bool want_perf = REXCVAR_GET(present_lsfg_performance);
+    if (want_perf && !has_perf_shaders_ && !has_fp16_perf_shaders_) want_perf = false;
+    if (!want_perf && !has_quality_shaders_ && !has_fp16_quality_shaders_) want_perf = true;
+    const bool fp16_avail = want_perf ? has_fp16_perf_shaders_ : has_fp16_quality_shaders_;
+    const bool want_fp16 = REXCVAR_GET(present_lsfg_fp16) && fp16_avail;
+    const float want_flow = std::clamp(float(REXCVAR_GET(present_lsfg_flow_scale)), 0.25f, 1.0f);
+    if (embedded_ && (want_perf != applied_performance_ || want_flow != applied_flow_scale_ ||
+                      want_fp16 != applied_fp16_)) {
+      Release();
+    }
     if (!embedded_) {
       const VulkanInstance* instance = device_->vulkan_instance();
       lsfg::EmbeddedDevice embedded_device;
@@ -223,10 +291,22 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
       embedded_device.physical_device = device_->physical_device();
       embedded_device.queue_family = device_->queue_family_graphics_compute();
       lsfg::EmbeddedSettings settings;
-      settings.performance = REXCVAR_GET(present_lsfg_performance);
-      settings.flow_scale = float(REXCVAR_GET(present_lsfg_flow_scale));
-      // Translated as the passes ask for them; the pipelines are kept.
-      lsfg::ShaderSource source = [this](const std::string& name) {
+      settings.performance = want_perf;
+      settings.flow_scale = want_flow;
+      // Prefer native pre-compiled FP16 SPIR-V shaders when available (2x-3x faster on AMD/modern
+      // GPUs with zero DXBC translation cost), falling back to DXBC->SPIR-V FP32 otherwise.
+      lsfg::ShaderSource source = [this, want_fp16](const std::string& name) {
+        if (want_fp16) {
+          const auto it = resources_.find(lsfg::SpirvFp16ShaderResourceId(name));
+          if (it != resources_.end() && lsfg::IsSpirvBlob(it->second)) {
+            try {
+              return lsfg::RemapSpirvBindings(it->second);
+            } catch (const std::exception& exception) {
+              REXLOG_WARN("LSFG: FP16 SPIR-V {} remap failed ({}), falling back to DXBC", name,
+                          exception.what());
+            }
+          }
+        }
         const auto it = resources_.find(lsfg::ShaderResourceId(name));
         if (it == resources_.end()) {
           return std::vector<uint8_t>();
@@ -245,6 +325,11 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
         info_.unavailable_reason = "setup failed";
         return false;
       }
+      REXLOG_INFO("LSFG: pipeline ready (perf={} fp16={} flow_scale={:.2f})", want_perf, want_fp16,
+                  want_flow);
+      applied_performance_ = want_perf;
+      applied_fp16_ = want_fp16;
+      applied_flow_scale_ = want_flow;
     }
     if (!embedded_->Resize(display_width, display_height, &error)) {
       REXLOG_ERROR("LSFG: {}x{} failed: {}", display_width, display_height, error);
@@ -293,6 +378,13 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
 #if REX_HAS_LSFG
   std::map<uint32_t, std::vector<uint8_t>> resources_;
   std::unique_ptr<lsfg::Embedded> embedded_;
+  bool has_quality_shaders_ = false;
+  bool has_perf_shaders_ = false;
+  bool has_fp16_quality_shaders_ = false;
+  bool has_fp16_perf_shaders_ = false;
+  bool applied_performance_ = false;
+  bool applied_fp16_ = false;
+  float applied_flow_scale_ = 1.0f;
   bool last_generated_ = false;
 #endif
 };
