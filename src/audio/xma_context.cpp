@@ -263,6 +263,13 @@ bool XmaContext::Work() {
     return true;
   }
 
+  // Idle context awaiting guest refill or drain: neither input buffer is valid
+  // and no decoded subframes remain. Do not classify as a stall or clear
+  // output_buffer_valid when zero output blocks are written.
+  if (!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0) {
+    return true;
+  }
+
   // Minimum free blocks needed before attempting a decode.
   // Use subframe_decode_count (clamped to 1) instead of full frame size.
   const uint32_t effective_sdc = std::max(static_cast<uint32_t>(1), data.subframe_decode_count);
@@ -284,6 +291,8 @@ bool XmaContext::Work() {
     const bool previous_buffer_0_valid = data.input_buffer_0_valid != 0;
     const bool previous_buffer_1_valid = data.input_buffer_1_valid != 0;
     const uint8_t previous_remaining_subframes = current_frame_remaining_subframes_;
+    const bool previous_carry_valid = carry_valid_;
+    const uint8_t previous_loop_count = static_cast<uint8_t>(data.loop_count);
 
     Decode(&data);
     Consume(&output_rb, &data);
@@ -295,9 +304,16 @@ bool XmaContext::Work() {
                                current_frame_remaining_subframes_ != previous_remaining_subframes ||
                                data.current_buffer != previous_current_buffer ||
                                (data.input_buffer_0_valid != 0) != previous_buffer_0_valid ||
-                               (data.input_buffer_1_valid != 0) != previous_buffer_1_valid;
+                               (data.input_buffer_1_valid != 0) != previous_buffer_1_valid ||
+                               carry_valid_ != previous_carry_valid ||
+                               static_cast<uint8_t>(data.loop_count) != previous_loop_count;
     if (made_progress) {
       NoteProgress(data, output_rb, previous_input_offset);
+    } else if (data.error_status == 0 &&
+               (remaining_subframe_blocks_in_output_buffer_ <= 0 ||
+                (!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0))) {
+      // Output ring full awaiting guest drain or context went cleanly idle without error.
+      break;
     } else {
       NoteNoProgressStall(data);
       break;

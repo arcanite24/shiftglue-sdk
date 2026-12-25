@@ -598,6 +598,9 @@ TEST_CASE("XMA exhausted input retires to a clean idle state", "[audio][xma]") {
   XMA_CONTEXT_DATA idle(context_ptr);
   CHECK_FALSE(idle.IsAnyInputBufferValid());
   CHECK(idle.input_buffer_read_offset == XmaContext::kBitsPerPacketHeader);
+  CHECK(idle.output_buffer_valid == 1);
+  CHECK(context.stall_metrics().total_no_progress_stalls == 0);
+  CHECK(context.stall_metrics().total_no_space_stalls == 0);
 
   context.Release();
   heap->Release(context_address, nullptr);
@@ -668,5 +671,83 @@ TEST_CASE("XMA full-packet skip crosses to an alternate packet beyond zero", "[a
   physical_heap->Release(output_address, nullptr);
   physical_heap->Release(alternate_address, nullptr);
   physical_heap->Release(current_address, nullptr);
+  virtual_heap->Release(context_address, nullptr);
+}
+
+TEST_CASE("XMA idle context awaiting guest drain or refill is not a no-progress stall",
+          "[audio][xma][stall]") {
+  auto& memory = rex::testing::GetTestMemory();
+  auto* virtual_heap = const_cast<rex::memory::BaseHeap*>(memory.LookupHeap(0x10000000));
+  auto* physical_heap = const_cast<rex::memory::BaseHeap*>(memory.LookupHeap(0xA0000000));
+  REQUIRE(virtual_heap != nullptr);
+  REQUIRE(physical_heap != nullptr);
+
+  constexpr uint32_t kReadWrite =
+      rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite;
+  constexpr uint32_t kReserveCommit =
+      rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit;
+  uint32_t context_address = 0;
+  uint32_t input_address = 0;
+  uint32_t output_address = 0;
+  REQUIRE(virtual_heap->Alloc(4096, 4096, kReserveCommit, kReadWrite, false, &context_address));
+  REQUIRE(physical_heap->Alloc(4096, 4096, kReserveCommit, kReadWrite, false, &input_address));
+  REQUIRE(physical_heap->Alloc(4096, 4096, kReserveCommit, kReadWrite, false, &output_address));
+
+  uint8_t* input = memory.TranslatePhysical(input_address);
+  std::memset(input, 0, XmaContext::kBytesPerPacket);
+
+  auto* context_ptr = memory.TranslateVirtual(context_address);
+  XmaContext context;
+  REQUIRE(context.Setup(7, &memory, context_address) == 0);
+  context.set_is_allocated(true);
+
+  for (uint32_t ring_offset : {0u, 4u}) {
+    std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
+    XMA_CONTEXT_DATA data(context_ptr);
+    data.current_buffer = 1;
+    data.input_buffer_0_valid = 0;
+    data.input_buffer_1_valid = 0;
+    data.input_buffer_0_ptr = input_address;
+    data.input_buffer_0_packet_count = 2;
+    data.input_buffer_read_offset = XmaContext::kBitsPerPacketHeader;
+    data.output_buffer_valid = 1;
+    data.output_buffer_ptr = output_address;
+    data.output_buffer_block_count = 8;
+    data.output_buffer_read_offset = ring_offset;
+    data.output_buffer_write_offset = ring_offset;
+    data.subframe_decode_count = 4;
+    data.Store(context_ptr);
+
+    context.Enable();
+    CHECK(context.Work());
+    XMA_CONTEXT_DATA after(context_ptr);
+    CHECK(after.error_status == 0);
+    CHECK(after.output_buffer_valid == 1);
+    CHECK(after.output_buffer_read_offset == ring_offset);
+    CHECK(after.output_buffer_write_offset == ring_offset);
+    CHECK(context.stall_metrics().total_no_progress_stalls == 0);
+    CHECK(context.stall_metrics().total_no_space_stalls == 0);
+  }
+
+  // Negative control: a valid input buffer containing a malformed zeroed packet
+  // must still be detected and counted as a real no-progress stall.
+  XMA_CONTEXT_DATA corrupt(context_ptr);
+  corrupt.current_buffer = 0;
+  corrupt.input_buffer_0_valid = 1;
+  corrupt.input_buffer_0_ptr = input_address;
+  corrupt.input_buffer_0_packet_count = 1;
+  corrupt.input_buffer_read_offset = XmaContext::kBitsPerPacketHeader;
+  corrupt.output_buffer_valid = 1;
+  corrupt.Store(context_ptr);
+
+  context.Enable();
+  CHECK(context.Work());
+  XMA_CONTEXT_DATA failed(context_ptr);
+  CHECK(failed.error_status == 4);
+  CHECK(context.stall_metrics().total_no_progress_stalls == 1);
+
+  context.Release();
+  physical_heap->Release(output_address, nullptr);
+  physical_heap->Release(input_address, nullptr);
   virtual_heap->Release(context_address, nullptr);
 }
