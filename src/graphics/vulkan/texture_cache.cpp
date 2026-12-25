@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <cstddef>
 #include <cstring>
@@ -43,6 +44,11 @@
 // into directly.
 REXCVAR_DECLARE(bool, fh1_texture_reload_probe);
 REXCVAR_DECLARE(bool, texture_gamma_host_srgb);
+REXCVAR_DEFINE_BOOL(texture_guest_lod_short_mips, true, "GPU/Vulkan",
+                    "Above a draw resolution scale of 1, sample textures whose mip chain stops "
+                    "early (smallest level >= 64 texels) at the console's mip level: FM3's car "
+                    "thumbnails otherwise blend in the big car picture (a ghost car)");
+
 REXCVAR_DEFINE_BOOL(vulkan_small_texture_copy_views, true, "GPU/Vulkan",
                     "Give textures of any size with 4-byte texels the raw-bits view resolves "
                     "write directly through, not only those of 256x256 texels or more")
@@ -1253,6 +1259,19 @@ VulkanTextureCache::SamplerParameters VulkanTextureCache::GetSamplerParameters(
   parameters.mip_min_level = mip_min_level;
   bool has_mips = mip_max_level > mip_min_level;
   parameters.no_lod_bias = anisotropic_override == kNoSceneFiltering;
+  // FM3's car picture texture holds the 512x256 picture at level 0 and the
+  // 256x128 side-view thumbnail at level 1; the My Cars and car select tiles
+  // draw it small enough that the console always samples level 1. At a draw
+  // resolution scale above 1 the host's derivatives are smaller, it picked
+  // between 0 and 1 and blended the big picture in: a ghost car on every
+  // tile (FM3-ReGPU session 12, regpu-guest-lod-short-mips). Chains down to
+  // a small level keep the host's sharper choice.
+  if (REXCVAR_GET(texture_guest_lod_short_mips) && has_mips && !parameters.mip_base_map &&
+      IsDrawResolutionScaled() && fetch.dimension == xenos::DataDimension::k2DOrStacked) {
+    const uint32_t smallest = std::min(fetch.size_2d.width + 1, fetch.size_2d.height + 1) >>
+                              std::min(mip_max_level, 31u);
+    parameters.guest_lod_short_mips = smallest >= 64;
+  }
   if (anisotropic_override > -1 && anisotropic_override < 6 && has_mips &&
       !parameters.mip_base_map && min_mag_linear && mip_filter_bilinear_or_trilinear) {
     aniso_filter = xenos::AnisoFilter(anisotropic_override);
@@ -1399,7 +1418,15 @@ VkSampler VulkanTextureCache::UseSampler(SamplerParameters parameters, bool& has
     sampler_create_info.mipLodBias =
         parameters.no_lod_bias
             ? 0.0f
-            : std::clamp(float(REXCVAR_GET(texture_mip_lod_bias)), -max_bias, max_bias);
+            : std::clamp(float(command_processor_.sampler_mip_lod_bias()), -max_bias, max_bias);
+    if (parameters.guest_lod_short_mips) {
+      // The guest's own mip choice: the player's offset, without a temporal
+      // upscaler's output-size bias (these are render targets, not detail).
+      const float scale_bias = std::log2(
+          float(std::min(draw_resolution_scale_x(), draw_resolution_scale_y())));
+      sampler_create_info.mipLodBias =
+          std::clamp(float(REXCVAR_GET(texture_mip_lod_bias)) + scale_bias, -max_bias, max_bias);
+    }
   }
   if (parameters.aniso_filter != xenos::AnisoFilter::kDisabled) {
     sampler_create_info.anisotropyEnable = VK_TRUE;

@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 
+#include <rex/latency.h>
 #include <rex/dbg.h>
 #include <rex/input/device_assignment.h>
 #include <rex/input/flags.h>
@@ -304,6 +305,7 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                       [&] { return GetKeystrokeImpl(user_index, flags, out_keystroke); });
 }
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  rex::latency::NoteInputSample();
   return SessionInput(session_probe::Kind::kInputResult, session_probe::Kind::kInputState,
                       user_index, out_state, [&] { return GetMergedState(user_index, false, out_state); });
 }
@@ -446,7 +448,6 @@ X_RESULT InputSystem::GetMergedState(uint32_t user_index, bool host_pads_only,
   reads.reserve(ids.size());
   PadExtraState merged_extra = {};
   bool any_physical_pad = false;
-
   for (DeviceId id : ids) {
     auto* driver = DriverForDevice(id);
     if (!driver || (host_pads_only && driver->is_keyboard_and_mouse())) {

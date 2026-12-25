@@ -279,6 +279,11 @@ REXCVAR_DEFINE_STRING(fh1_debug_skip_draws, "", "GPU",
                       "<first>-<last>[,<first>-<last>...] counted from each frame's first draw "
                       "(bisecting a rendering fault in a frame replay)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(gpu_skip_pixel_shaders, "", "GPU",
+                      "Comma-separated guest pixel shader hashes (16 hex digits) whose draws are "
+                      "dropped, for a replacement that does their work itself (issue #5 SR-21: "
+                      "the game's bloom when the composite's POST builds its own)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_STRING(fh1_debug_null_fetch, "", "GPU",
                       "Diagnostics: <draw>:<fetch constant> - that draw of every frame sees "
                       "the texture fetch constant as invalid (a null texture)")
@@ -3085,11 +3090,13 @@ bool CommandProcessor::PredicatedOut(uint32_t packet, uint32_t opcode) const {
   // Untiled, the first tile also runs the later tiles' objects; the packets
   // predicated on a whole later tile set that tile's window offset,
   // scissors and resolve destination, and stay with their tile.
-  const bool tile_state = (bin_mask_ & 0xFFFFFFFFu) == bin_mask_ &&
-                          (bin_mask_ & ~uint64_t(3)) &&
-                          (bin_mask_ == (uint64_t(3) << rex::tzcnt(uint32_t(bin_mask_)))) &&
-                          !(rex::tzcnt(uint32_t(bin_mask_)) & 1);
-  const uint64_t select = untile_select_all_ && TilingPassOfSelect() == 0 && !tile_state
+  // A later tile's own draw runs in the first tile too, moved to the
+  // tile's screen rows once its pass has shown where they are.
+  const uint32_t tile = UntileTileOfMask();
+  const bool tile_state = tile && !((opcode == PM4_DRAW_INDX || opcode == PM4_DRAW_INDX_2) &&
+                                    UntileTileRows(tile));
+  const uint64_t select = untile_select_all_ && TilingPassOfSelect() == 0 && !tile_state &&
+                                  UntileSurface(*register_file_)
                               ? ~uint64_t(0)
                               : bin_select_;
   const bool any_pass = (select & bin_mask_) != 0;
@@ -3924,7 +3931,8 @@ void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
             "FH1 debug draw {} mode={} prim={} indices={} vs={:016X} ps={:016X} color0={:08X} "
             "surface={:08X} mask={:08X} blend0={:08X} depth={:08X} vte={:08X} "
             "window_scissor={:08X}/{:08X} copy_dest={:08X} copy_info={:08X} copy_ctrl={:08X} "
-            "stencil={:08X}/{:08X} colorcontrol={:08X} depth_info={:08X}{}",
+            "stencil={:08X}/{:08X} colorcontrol={:08X} depth_info={:08X} window_offset={:08X} "
+            "screen_scissor={:08X}/{:08X} pass={} bins={:X}/{:X}{}",
             draw_index, regs[XE_GPU_REG_RB_MODECONTROL] & 7, uint32_t(vgt_draw_initiator.prim_type),
             uint32_t(vgt_draw_initiator.num_indices),
             active_vertex_shader_ ? active_vertex_shader_->ucode_data_hash() : 0,
@@ -3936,7 +3944,9 @@ void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
             regs[XE_GPU_REG_RB_COPY_DEST_BASE], regs[XE_GPU_REG_RB_COPY_DEST_INFO],
             regs[XE_GPU_REG_RB_COPY_CONTROL], regs[XE_GPU_REG_RB_STENCILREFMASK],
             regs[XE_GPU_REG_RB_STENCILREFMASK_BF], regs[XE_GPU_REG_RB_COLORCONTROL],
-            regs[XE_GPU_REG_RB_DEPTH_INFO], textures);
+            regs[XE_GPU_REG_RB_DEPTH_INFO], regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET],
+            regs[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_TL], regs[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR],
+            TilingPassOfSelect(), bin_mask_, bin_select_, textures);
       }
       static const auto null_fetch = [] {
         uint32_t draw = UINT32_MAX, fetch = 0;
@@ -3947,7 +3957,33 @@ void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
         }
         return std::make_pair(draw, fetch);
       }();
-      if (std::any_of(skip_ranges.begin(), skip_ranges.end(), [draw_index](const auto& range) {
+      // gpu_skip_pixel_shaders, parsed again only when it changes.
+      static std::atomic<bool> skip_shaders_changed = [] {
+        rex::cvar::RegisterChangeCallback("gpu_skip_pixel_shaders",
+                                          [](std::string_view, std::string_view) {
+                                            skip_shaders_changed.store(true);
+                                          });
+        return true;
+      }();
+      static std::vector<uint64_t> skip_shaders;
+      {
+        if (skip_shaders_changed.exchange(false)) {
+          const std::string list = REXCVAR_GET(gpu_skip_pixel_shaders);
+          skip_shaders.clear();
+          for (size_t start = 0; start < list.size();) {
+            const size_t end = std::min(list.find(',', start), list.size());
+            const std::string item = list.substr(start, end - start);
+            if (!item.empty()) skip_shaders.push_back(std::strtoull(item.c_str(), nullptr, 16));
+            start = end + 1;
+          }
+        }
+      }
+      const bool skip_shader =
+          !skip_shaders.empty() && active_pixel_shader_ &&
+          std::find(skip_shaders.begin(), skip_shaders.end(),
+                    active_pixel_shader_->ucode_data_hash()) != skip_shaders.end();
+      if (skip_shader ||
+          std::any_of(skip_ranges.begin(), skip_ranges.end(), [draw_index](const auto& range) {
             return draw_index >= range.first && draw_index <= range.second;
           })) {
         draw_succeeded = true;

@@ -14,6 +14,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <rex/graphics/fh1_depth_overwrite.h>
@@ -49,6 +50,8 @@ class VulkanTextureCache;
 struct Fh1VulkanExecutorConfig {
   // fh1_untile_predicated_tiling: the screen height in guest pixels, or 0.
   uint32_t untile_height = 0;
+  // fh1_untile_msaa_mask: the guest MSAA modes whose tilings are untiled.
+  uint32_t untile_msaa_mask = 7;
   bool msaa_2x_supported = true;
   bool gamma_as_unorm16 = false;
   bool depth_float24_round = false;
@@ -164,6 +167,11 @@ class Fh1NativeExecutor {
   bool IsNativeHudTransmittanceDraw() const { return native_hud_transmittance_draw_; }
   bool ShouldSkipDrawForNative3dBypass(bool memexport, bool rasterization_done,
                                        bool occlusion_query_active) const;
+  bool ConsumeFm3SceneCompositeSkip() {
+    const bool v = fm3_scene_composite_draw_;
+    fm3_scene_composite_draw_ = false;
+    return v;
+  }
   VkImageView TakeHudTransmittance(uint32_t width, uint32_t height);
   void WriteWarmLuminance(float adapted_luminance);
 
@@ -202,6 +210,24 @@ class Fh1NativeExecutor {
   // readable from compute shaders) and camera, if the depth covers width x
   // height; null otherwise.
   VkImageView TakeCameraFrame(uint32_t width, uint32_t height, Camera& camera_out);
+  // SR-11, from a mid-frame hook before the swap: this frame's depth if every
+  // band is copied (untiled, copied now) and the last swap's camera. Unlike
+  // TakeCameraFrame it leaves the frame's copy for the swap.
+  VkImageView PeekCameraFrame(uint32_t width, uint32_t height, Camera& camera_out);
+  // SR-12: a colour resolve to `base` from a 16-bit unorm surface is also
+  // copied as it is into `image` (RGBA16 unorm), and the resolves of
+  // RGBA16 float surfaces into rows of the same texture (the scene's bands)
+  // into `band_image` (RGBA16 float) at those rows. Both stay in
+  // shader-read layout, their layouts in *layout and *band_layout. base 0
+  // or no images stops it.
+  void SetSceneCopyTarget(VkImage image, VkImageLayout* layout, VkImage band_image,
+                          VkImageLayout* band_layout, uint32_t width, uint32_t height,
+                          uint32_t base) {
+    scene_copy_ = {image, layout, band_image, band_layout, width, height, base};
+  }
+  // The exponent biases of the last resolves copied there.
+  int32_t scene_copy_exp_bias() const { return scene_copy_exp_bias_; }
+  int32_t scene_band_exp_bias() const { return scene_band_exp_bias_; }
   // UP-1.5: jitter the scene with a Halton(2, 3) sequence of this length
   // from the next frame (0: none).
   void SetJitterPhases(uint32_t phases) { jitter_phases_ = phases; }
@@ -485,6 +511,30 @@ class Fh1NativeExecutor {
   // Surfaces with pending clears.
   uint32_t pending_clear_surfaces_ = 0;
   bool IsOneOffResolve(uint32_t address, uint32_t length);
+  // fh1_readback_resolve_sizes, parsed when it changes.
+  bool IsReadbackResolveSize(uint32_t width, uint32_t height);
+  std::string readback_sizes_text_;
+  std::vector<uint64_t> readback_sizes_;
+  std::unordered_map<uint32_t, uint64_t> readback_size_frames_;
+  // fh1_readback_enclosing_sizes: a resolve of one of these sizes declares
+  // its range, and later resolves into a declared range (strips and regions
+  // resolved into tile positions inside the image) are read back with it.
+  // A range is dropped after fh1_readback_enclosing_frames without one; one
+  // declared again within fh1_readback_resolve_quiet_frames after the frames
+  // that build it is a render target, not read back.
+  bool IsReadbackEnclosed(uint32_t image_base, uint32_t image_width, uint32_t image_height,
+                          uint32_t extent_start, uint32_t extent_length);
+  struct ReadbackEnclosing {
+    uint32_t address;
+    uint32_t length;
+    uint64_t first_frame;
+    uint64_t last_frame;
+    bool recurring;
+  };
+  std::string readback_enclosing_text_;
+  std::vector<uint64_t> readback_enclosing_sizes_;
+  std::vector<ReadbackEnclosing> readback_enclosings_;
+  std::unordered_set<uint32_t> readback_enclosing_seen_;
   void QueueResolveReadback(uint32_t address, uint32_t length);
   // Small resolves the CPU reads every frame (the auto exposure's luminance,
   // #548): copied into a ring and written to guest memory once their
@@ -553,6 +603,12 @@ class Fh1NativeExecutor {
   // fh1_untile_predicated_tiling: the screen height the images hold, and the
   // last later-tile band resolved from each surface since the tiling began.
   uint32_t untile_height_ = 0;
+  // Untiled now: the target surface's MSAA mode is in fh1_untile_msaa_mask.
+  bool UntileSurface() const {
+    return untile_height_ &&
+           ((config_.untile_msaa_mask >>
+             uint32_t(register_file_.Get<reg::RB_SURFACE_INFO>().msaa_samples)) & 1);
+  }
   std::unordered_map<uint32_t, uint32_t> untile_bands_;
   bool initialized_ = false;
   // present_hdr's snapshot of the scene before the HUD: the scene target's
@@ -564,7 +620,43 @@ class Fh1NativeExecutor {
   bool hud_snapshot_taken_ = false;
   bool hud_snapshot_ready_ = false;
   Surface hud_snapshot_;
+  // fh1_hud_pass fm3: the scene under the HUD. Pending while the HUD layer is
+  // copied and the frame not yet resolved; done once this frame's is written;
+  // ready for the swap that shows it.
+  Surface hud_unblend_;
+  bool hud_unblend_pending_ = false;
+  bool hud_unblend_done_ = false;
+  bool hud_unblend_ready_ = false;
+  // Per variant: single-sampled and multisampled inputs.
+  bool hud_unblend_failed_[2] = {};
+  VkDescriptorSetLayout hud_unblend_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout hud_unblend_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline hud_unblend_pipelines_[2] = {};
+  VkDescriptorPool hud_unblend_descriptor_pool_ = VK_NULL_HANDLE;
+  std::array<VkDescriptorSet, 8> hud_unblend_sets_ = {};
+  struct SceneCopyTarget {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageLayout* layout = nullptr;
+    VkImage band_image = VK_NULL_HANDLE;
+    VkImageLayout* band_layout = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t base = 0;
+  };
+  SceneCopyTarget scene_copy_;
+  int32_t scene_copy_exp_bias_ = 0;
+  int32_t scene_band_exp_bias_ = 0;
+  void CopySceneForHost(Surface& surface, const Rect& rect, VkImage dest, VkImageLayout& layout,
+                        uint32_t dest_row);
   void DestroyHudSnapshot();
+  // The pre-HUD scene copy of a surface (fh1_hud_pass).
+  void SnapshotHudScene(Surface* surface);
+  // fh1_hud_pass fm3: the scene under FM3's HUD, from the frame and the HUD
+  // layer.
+  bool EnsureHudUnblendPipeline(bool multisampled);
+  void DestroyHudUnblendPipeline();
+  void DestroyHudUnblendImage();
+  void UnblendHudAtResolve();
 
   // UP-1.3 camera tracking (fh1_camera.cpp).
   struct CameraDraw {
@@ -608,11 +700,11 @@ class Fh1NativeExecutor {
   uint32_t current_object_slot_ = 0;
   std::vector<std::array<float, 16>> object_reprojections_;
   std::unordered_map<uint64_t, uint32_t> object_slot_by_matrix_;
-  // Draws of each mesh so far this frame, and each draw's matrix by mesh
-  // and order this frame and the last.
+  // Draws of each mesh so far this frame, and the matrices of each mesh's
+  // draws this frame and the last, in draw order.
   std::unordered_map<uint64_t, uint32_t> object_occurrences_;
-  std::unordered_map<uint64_t, std::array<float, 16>> object_current_wvp_;
-  std::unordered_map<uint64_t, std::array<float, 16>> object_previous_wvp_;
+  std::unordered_map<uint64_t, std::vector<std::array<float, 16>>> object_current_wvp_;
+  std::unordered_map<uint64_t, std::vector<std::array<float, 16>>> object_previous_wvp_;
   std::vector<std::array<float, 16>> object_reprojections_ready_;
   uint32_t AssignObjectSlot(uint64_t object, const std::array<float, 16>& wvp);
   // The first register of the draw's world-view-projection (c128 the
@@ -929,6 +1021,7 @@ class Fh1NativeExecutor {
   // Phase 4: Native 3D bypass + HUD Transmittance-Alpha capture + warm luminance.
   bool EnsureHudTransmittance(uint32_t width, uint32_t height);
   void DestroyHudTransmittance();
+  void ResolveFm3HudToTransmittance(Surface* surface);
   void TrimIdle3dSurfaces();
   std::atomic<bool> native_3d_bypass_requested_{false};
   std::atomic<bool> native_3d_bypass_frame_{false};
@@ -936,6 +1029,7 @@ class Fh1NativeExecutor {
   std::atomic<bool> native_full_bypass_frame_{false};
   bool native_3d_skip_draw_ = false;
   bool native_hud_transmittance_draw_ = false;
+  bool fm3_scene_composite_draw_ = false;
   bool hud_transmittance_cleared_ = false;
   bool hud_transmittance_has_draws_ = false;
   bool hud_transmittance_ready_ = false;

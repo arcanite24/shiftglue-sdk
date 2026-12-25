@@ -39,7 +39,7 @@ float GetUpscalerModeRatio(UpscalerMode mode);
 const char* GetUpscalerModeName(UpscalerMode mode);
 
 struct UpscalerInfo {
-  // Stable name for cvars and settings ("bilinear", "cas", "fsr", "fsr2",
+  // Stable name for cvars and settings ("bilinear", "cas", "fsr", "gsr", "fsr2",
   // "fsr3"); present_effect takes it.
   std::string id;
   // Shown to players.
@@ -65,7 +65,10 @@ std::vector<UpscalerInfo> GetSpatialUpscalerInfos();
 // provider (UP-1.6): games turn off effects that fight its history, such as
 // motion blur and depth of field. Any thread.
 bool IsTemporalUpscalerActive();
-void SetTemporalUpscalerActive(bool active);
+// render_scale: the provider's render width over its output width (1 for a
+// 1:1 pass such as DLAA, and when none is active).
+void SetTemporalUpscalerActive(bool active, float render_scale = 1.0f);
+float GetTemporalUpscalerRenderScale();
 
 // Runtime availability of upscalers and frame generators reported by the active
 // presenter after probing hardware capabilities and external runtimes. Any thread.
@@ -86,6 +89,9 @@ struct UpscalerCamera {
   // The frame's sub-pixel jitter in render pixels, as UpscalerFrame.
   float jitter_x = 0.0f;
   float jitter_y = 0.0f;
+  // Issue #5 SR-23: the reactive mask beside the depth and motion was
+  // written for this frame and is for the upscaler.
+  bool reactive = false;
 };
 
 struct UpscalerFrame {

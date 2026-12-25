@@ -6,13 +6,15 @@
  * the player sets, or the Lossless Scaling folder in their Steam libraries),
  * reads its DXBC shaders in memory, translates them to SPIR-V with DXVK's
  * compiler and runs lsfg-vk's LSFG 3.1 passes on the presenter's device, in
- * its command buffer (thirdparty/lsfg). Nothing is looked for unless
- * present_lsfg_dll or present_lsfg_experimental is set.
+ * its command buffer (thirdparty/lsfg). It is offered whenever the player
+ * has the DLL: present_lsfg_dll, or else a Lossless Scaling install in one
+ * of their Steam libraries.
  */
 
 #include <rex/ui/vulkan/frame_generator.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -42,7 +44,8 @@
 #endif
 
 REXCVAR_DEFINE_STRING(present_lsfg_dll, "", "UI/Presenter",
-                      "Path to the player's own Lossless.dll for LSFG frame generation")
+                      "Path to the player's own Lossless.dll for LSFG frame generation (empty: "
+                      "the Lossless Scaling install in the Steam library folders)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(present_lsfg_experimental, true, "UI/Presenter",
@@ -208,6 +211,7 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
     info_.id = "lsfg";
     info_.name = "Lossless Scaling frame generation";
     info_.version = "3.1";
+    info_.max_generated = 3;
     const fs::path dll = FindLosslessDll();
     if (dll.empty()) {
       info_.unavailable_reason = "no Lossless.dll found";
@@ -293,6 +297,7 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
       lsfg::EmbeddedSettings settings;
       settings.performance = want_perf;
       settings.flow_scale = want_flow;
+      settings.generation_count = generated_count_;
       // Prefer native pre-compiled FP16 SPIR-V shaders when available (2x-3x faster on AMD/modern
       // GPUs with zero DXBC translation cost), falling back to DXBC->SPIR-V FP32 otherwise.
       lsfg::ShaderSource source = [this, want_fp16](const std::string& name) {
@@ -355,14 +360,22 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
     // reset, so only a reset that follows a generated frame is a cut: the
     // warm-up frames would otherwise keep it set for good.
     const bool cut = inputs.frame.reset && last_generated_;
+    std::array<VkImage, 3> outputs = {inputs.output.image};
+    for (uint32_t k = 1; k < generated_count_; ++k) {
+      outputs[k] = inputs.extra_outputs[k - 1].image;
+    }
     last_generated_ = embedded_->Record(command_buffer, inputs.present_color.image,
-                                        inputs.output.image, !cut);
+                                        outputs.data(), !cut);
     return last_generated_;
 #else
     (void)command_buffer;
     (void)inputs;
     return false;
 #endif
+  }
+
+  void SetGeneratedCount(uint32_t count) override {
+    generated_count_ = std::clamp(count, 1u, 3u);
   }
 
   void Release() override {
@@ -375,6 +388,7 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
  private:
   const VulkanDevice* device_;
   FrameGeneratorInfo info_;
+  uint32_t generated_count_ = 1;
 #if REX_HAS_LSFG
   std::map<uint32_t, std::vector<uint8_t>> resources_;
   std::unique_ptr<lsfg::Embedded> embedded_;
@@ -392,9 +406,6 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
 }  // namespace
 
 std::unique_ptr<VulkanFrameGenerator> CreateVulkanLsfgFrameGenerator(const VulkanDevice* device) {
-  if (REXCVAR_GET(present_lsfg_dll).empty() && !REXCVAR_GET(present_lsfg_experimental)) {
-    return nullptr;
-  }
   return std::make_unique<VulkanLsfgFrameGenerator>(device);
 }
 

@@ -25,9 +25,12 @@
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
+#include <rex/latency.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/platform.h>
+#include <rex/thread.h>
+#include <rex/ui/flags.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
@@ -79,6 +82,8 @@ REXCVAR_DEFINE_UINT32(vulkan_android_swapchain_images, 4, "UI/Presenter",
     .range(2, 8)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 #endif
+REXCVAR_DECLARE(std::string, present_vsync_mode);
+
 REXCVAR_DEFINE_BOOL(present_upscaler_profile, false, "UI/Presenter",
                     "Time the temporal upscaler on the GPU and log the mean of every 300 "
                     "upscales");
@@ -110,6 +115,26 @@ REXCVAR_DEFINE_STRING(present_frame_generation, "off", "UI/Presenter",
                       "Vulkan compute motion-vector 2x frame generation for all GPUs including "
                       "Android). The swapchain is remade when it is turned on")
     .allowed({"off", "fsr3", "dlss", "lsfg", "mvfg"})
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(present_latency_log, false, "UI/Presenter",
+                    "Debug: log the time from the title's controller read to its frame on "
+                    "screen, in segments, every 5 seconds")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(present_reflex, false, "UI/Presenter",
+                    "NVIDIA Reflex (VK_NV_low_latency2): the title waits before reading the "
+                    "controller until the driver says a frame should start, so it is not "
+                    "queued behind earlier ones. NVIDIA GPUs only")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(present_reflex_boost, false, "UI/Presenter",
+                    "With present_reflex: keep the GPU clocks up (Reflex Boost)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(present_frame_generation_multiplier, 2, "UI/Presenter",
+                     "Frames shown per real one while generating: 2, or 3 and 4 with a "
+                     "provider that makes several (LSFG); the game renders at the refresh "
+                     "divided by it")
+    .range(2, 4)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(present_frame_generation_log, false, "UI/Presenter",
@@ -171,6 +196,22 @@ REXCVAR_DEFINE_DOUBLE(present_hdr_gamma, 2.2, "UI/Presenter",
     .range(0.0, 3.0)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(present_hdr_scene, false, "UI/Presenter",
+                    "On an HDR swapchain, expand highlights by the scene's own luminance where "
+                    "the swap provides it (scene_bloom with scene_host_copy: issue #5 SR-21), "
+                    "so the sun is brighter than a white wall; otherwise by how near white "
+                    "the SDR image is")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(present_hdr_scene_knee, 0.0, "UI/Presenter",
+                      "present_hdr_scene: the scene's exposed luminance, log2, where the "
+                      "expansion starts")
+    .range(-8.0, 8.0)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(present_hdr_scene_range, 4.0, "UI/Presenter",
+                      "present_hdr_scene: stops above the knee to the full expansion")
+    .range(0.25, 16.0)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(present_hdr_compare, false, "UI/Presenter",
                     "On an HDR swapchain, show the left half as SDR (piecewise sRGB at the paper "
                     "white, as Windows shows SDR content) beside the HDR right half")
@@ -217,8 +258,15 @@ struct HdrOutputConstants {
   float pattern_value;
   uint32_t output_flags;
   float size[2];
+  // present_hdr_scene: the guest output's rectangle in the stand-in, and the
+  // expansion by the scene's luminance (scene 0 where there is none).
+  float scene_rect[4];
+  uint32_t scene;
+  float scene_knee_log2;
+  float scene_range_inv;
+  float scene_padding;
 };
-static_assert(sizeof(HdrOutputConstants) == 48);
+static_assert(sizeof(HdrOutputConstants) == 80);
 
 // The active HDR swapchain is HDR10 (BT.2020 PQ), not scRGB.
 std::atomic<bool> hdr_output_pq = false;
@@ -259,6 +307,7 @@ namespace shaders {
 #include "../shaders/vulkan_spirv/guest_output_triangle_strip_rect_vs.h"
 // glslangValidator -V, from ../shaders/*.glsl.
 #include "../shaders/vulkan_spirv/frame_generation_compose_cs.h"
+#include "../shaders/vulkan_spirv/guest_output_gsr_ps.h"
 #include "../shaders/vulkan_spirv/hdr_output_ps.h"
 #include "../shaders/vulkan_spirv/hdr_ui_mask_ps.h"
 #include "../shaders/vulkan_spirv/upscale_debug_view_cs.h"
@@ -276,8 +325,10 @@ VulkanPresenter::PaintContext::Submission::~Submission() {
   if (acquire_semaphore_ != VK_NULL_HANDLE) {
     dfn.vkDestroySemaphore(device, acquire_semaphore_, nullptr);
   }
-  if (frame_generation_acquire_semaphore_ != VK_NULL_HANDLE) {
-    dfn.vkDestroySemaphore(device, frame_generation_acquire_semaphore_, nullptr);
+  for (VkSemaphore semaphore : frame_generation_acquire_semaphores_) {
+    if (semaphore != VK_NULL_HANDLE) {
+      dfn.vkDestroySemaphore(device, semaphore, nullptr);
+    }
   }
 }
 
@@ -289,10 +340,15 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
   semaphore_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
   semaphore_create_info.pNext = nullptr;
   semaphore_create_info.flags = 0;
-  if (dfn.vkCreateSemaphore(device, &semaphore_create_info, nullptr, &acquire_semaphore_) !=
-          VK_SUCCESS ||
-      dfn.vkCreateSemaphore(device, &semaphore_create_info, nullptr,
-                            &frame_generation_acquire_semaphore_) != VK_SUCCESS) {
+  bool semaphores_created =
+      dfn.vkCreateSemaphore(device, &semaphore_create_info, nullptr, &acquire_semaphore_) ==
+      VK_SUCCESS;
+  for (VkSemaphore& semaphore : frame_generation_acquire_semaphores_) {
+    semaphores_created = semaphores_created &&
+                         dfn.vkCreateSemaphore(device, &semaphore_create_info, nullptr,
+                                               &semaphore) == VK_SUCCESS;
+  }
+  if (!semaphores_created) {
     REXLOG_ERROR(
         "VulkanPresenter: Failed to create a swapchain image acquisition "
         "semaphore");
@@ -329,6 +385,10 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
 }
 
 VulkanPresenter::~VulkanPresenter() {
+  if (reflex_presenter_.load(std::memory_order_acquire) == this) {
+    rex::latency::frame_hook.store(nullptr, std::memory_order_release);
+    reflex_presenter_.store(nullptr, std::memory_order_release);
+  }
   // Retirement drains drawing and presentation before releasing their objects.
   paint_context_.DestroySwapchainAndVulkanSurface();
 
@@ -364,6 +424,7 @@ VulkanPresenter::~VulkanPresenter() {
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
 
+  util::DestroyAndNullHandle(dfn.vkDestroySemaphore, device, reflex_.semaphore);
   util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, frame_generation_compose_pipeline_);
   util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device, frame_generation_compose_pool_);
   util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, frame_generation_mask_pipeline_);
@@ -463,6 +524,14 @@ VkImageView VulkanPresenter::VulkanGuestOutputRefreshContext::motion_image_view(
   return guest_output_image_ ? guest_output_image_->motion_view() : VK_NULL_HANDLE;
 }
 
+VkImage VulkanPresenter::VulkanGuestOutputRefreshContext::reactive_image() const {
+  return guest_output_image_ ? guest_output_image_->reactive_image() : VK_NULL_HANDLE;
+}
+
+VkImageView VulkanPresenter::VulkanGuestOutputRefreshContext::reactive_image_view() const {
+  return guest_output_image_ ? guest_output_image_->reactive_view() : VK_NULL_HANDLE;
+}
+
 bool VulkanPresenter::VulkanGuestOutputRefreshContext::camera_ever_written_previously() const {
   return guest_output_image_ && guest_output_image_->camera_ever_written;
 }
@@ -476,6 +545,28 @@ void VulkanPresenter::VulkanGuestOutputRefreshContext::SetCameraWritten(
   guest_output_image_->camera_ever_written = true;
   *camera_out_ = camera;
   *camera_written_out_ = true;
+}
+
+bool VulkanPresenter::VulkanGuestOutputRefreshContext::EnsureHdrSceneImage() {
+  return guest_output_image_ && hdr_scene_set_layout_ != VK_NULL_HANDLE &&
+         guest_output_image_->EnsureHdrScene(hdr_scene_set_layout_);
+}
+
+VkImage VulkanPresenter::VulkanGuestOutputRefreshContext::hdr_scene_image() const {
+  return guest_output_image_ ? guest_output_image_->hdr_scene_image() : VK_NULL_HANDLE;
+}
+
+bool VulkanPresenter::VulkanGuestOutputRefreshContext::hdr_scene_ever_written_previously() const {
+  return guest_output_image_ && guest_output_image_->hdr_scene_ever_written;
+}
+
+void VulkanPresenter::VulkanGuestOutputRefreshContext::SetHdrSceneWritten() {
+  if (!guest_output_image_ || !hdr_scene_written_out_ ||
+      guest_output_image_->hdr_scene_image() == VK_NULL_HANDLE) {
+    return;
+  }
+  guest_output_image_->hdr_scene_ever_written = true;
+  *hdr_scene_written_out_ = true;
 }
 
 bool VulkanPresenter::EnsureUpscaleHudComposite() {
@@ -580,6 +671,15 @@ std::vector<UpscalerInfo> VulkanPresenter::GetFrameGenerators() const {
 
 std::vector<UpscalerInfo> VulkanPresenter::GetUpscalers() const {
   std::vector<UpscalerInfo> infos = GetSpatialUpscalerInfos();
+  UpscalerInfo& gsr = infos.emplace_back();
+  gsr.id = "gsr";
+  gsr.name = "Snapdragon Game Super Resolution 1";
+  gsr.version = "1.0";
+  gsr.kind = UpscalerKind::kSpatial;
+  gsr.available = SupportsGsr();
+  if (!gsr.available) {
+    gsr.unavailable_reason = "Its shader did not load";
+  }
   for (const std::unique_ptr<VulkanUpscaler>& upscaler : upscalers_) {
     infos.push_back(upscaler->info());
   }
@@ -740,6 +840,15 @@ bool VulkanPresenter::DispatchTemporalUpscaler(
     inputs.motion_vectors = {camera_source->motion_image(), camera_source->motion_view(),
                              kGuestOutputMotionFormat, source_width, source_height,
                              kCameraUsage};
+    // SR-23: only when the refresher wrote it for this frame.
+    if (camera && camera->reactive && camera_source->reactive_image() != VK_NULL_HANDLE) {
+      inputs.reactive_mask = {camera_source->reactive_image(),
+                              camera_source->reactive_view(),
+                              kGuestOutputReactiveFormat,
+                              source_width,
+                              source_height,
+                              kCameraUsage};
+    }
   }
   inputs.frame = frame;
   const uint32_t query_slot = BeginTemporalUpscaleTiming(command_buffer, upscaler, frame);
@@ -778,8 +887,9 @@ void VulkanPresenter::ReleaseFrameGenerationImages() {
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   for (FrameGenerationImage* image :
-       {&frame_generation_.color, &frame_generation_.output, &frame_generation_.final,
-        &frame_generation_.previous, &frame_generation_.debug}) {
+       {&frame_generation_.color, &frame_generation_.output, &frame_generation_.extra_outputs[0],
+        &frame_generation_.extra_outputs[1], &frame_generation_.final, &frame_generation_.previous,
+        &frame_generation_.debug}) {
     util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, image->view);
     util::DestroyAndNullHandle(dfn.vkDestroyImage, device, image->image);
     util::DestroyAndNullHandle(dfn.vkFreeMemory, device, image->memory);
@@ -831,6 +941,18 @@ static_assert(sizeof(FrameGenerationComposeConstants) == sizeof(uint32_t) * 10);
 
 }  // namespace
 
+uint32_t VulkanPresenter::WantedFrameGenerationMultiplier() const {
+  const std::string& id = REXCVAR_GET(present_frame_generation);
+  uint32_t multiplier = uint32_t(std::clamp(REXCVAR_GET(present_frame_generation_multiplier), 2,
+                                            int32_t(kMaxGeneratedFrames + 1)));
+  for (const std::unique_ptr<VulkanFrameGenerator>& candidate : frame_generators_) {
+    if (candidate->info().id == id) {
+      multiplier = std::min(multiplier, candidate->info().max_generated + 1);
+    }
+  }
+  return multiplier;
+}
+
 VulkanFrameGenerator* VulkanPresenter::GetFrameGenerator() const {
   if (!paint_context_.swapchain_frame_generation) {
     return nullptr;
@@ -865,7 +987,11 @@ bool VulkanPresenter::EnsureFrameGenerationImages(VulkanFrameGenerator* generato
   const bool debug = REXCVAR_GET(present_frame_generation_capture) == 2;
   const bool rebuild = state.generator != generator || state.extent.width != extent.width ||
                        state.extent.height != extent.height || state.color.image == VK_NULL_HANDLE;
-  if (!rebuild && (!debug || state.debug.image != VK_NULL_HANDLE)) {
+  bool extras_ready = true;
+  for (uint32_t i = 0; i + 1 < state.generated_count; ++i) {
+    extras_ready = extras_ready && state.extra_outputs[i].image != VK_NULL_HANDLE;
+  }
+  if (!rebuild && extras_ready && (!debug || state.debug.image != VK_NULL_HANDLE)) {
     return true;
   }
   paint_context_.submission_tracker.AwaitSubmissionCompletion(state.last_image_submission);
@@ -907,6 +1033,9 @@ bool VulkanPresenter::EnsureFrameGenerationImages(VulkanFrameGenerator* generato
     return dfn.vkCreateImageView(device, &view_info, nullptr, &image.view) == VK_SUCCESS;
   };
   bool created = create(state.color) && create(state.output) && create(state.final);
+  for (uint32_t i = 0; created && i + 1 < state.generated_count; ++i) {
+    created = create(state.extra_outputs[i]);
+  }
   if (created && debug) {
     created = create(state.previous) && create(state.debug);
     state.previous_valid = false;
@@ -1071,7 +1200,8 @@ void VulkanPresenter::RecordFrameGenerationInput(VkCommandBuffer command_buffer,
     constants.mode = 0;
     DispatchFrameGenerationCompose(
         command_buffer,
-        frame_generation_compose_sets_[(submission_index % PaintContext::kSubmissionCount) * 2],
+        frame_generation_compose_sets_[(submission_index % PaintContext::kSubmissionCount) *
+                                       kComposeSetsPerSubmission],
         hud->frame_view, hud->hudless_view, state.output.view,
         reinterpret_cast<const uint32_t*>(&constants));
     const VkImageMemoryBarrier barriers[2] = {
@@ -1113,11 +1243,14 @@ void VulkanPresenter::RecordFrameGenerationInput(VkCommandBuffer command_buffer,
 }
 
 bool VulkanPresenter::RecordFrameGeneration(
-    VkCommandBuffer command_buffer, VkSemaphore acquire_semaphore, uint32_t swapchain_image_index,
+    VkCommandBuffer command_buffer, const VkSemaphore* acquire_semaphores,
+    uint32_t swapchain_image_index,
     const GuestOutputImage* guest_output_image, uint64_t guest_output_refresh_serial,
     const UpscalerCamera* camera, uint32_t render_width, uint32_t render_height,
-    uint64_t submission_index, uint32_t& generated_image_index_out) {
+    uint64_t submission_index, uint32_t* generated_image_indices_out,
+    uint32_t& generated_count_out) {
   FrameGenerationState& state = frame_generation_;
+  generated_count_out = 0;
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   // Only good for this paint.
@@ -1167,6 +1300,16 @@ bool VulkanPresenter::RecordFrameGeneration(
     state.interval_ms =
         state.interval_ms > 0.0f ? state.interval_ms * 0.9f + delta_ms * 0.1f : delta_ms;
   }
+  // The generated frames are spaced by the title's frame rate, taken where
+  // it refreshes the output. Between paints it included this paint's own
+  // spacing: one late frame at LSFG 4x lengthened the spacing, the paint,
+  // and so the next interval, until it held at 11 real frames a second and
+  // 130 ms of lag where 2x ran at 58 (2026-11-18).
+  if (const float guest_interval_ms =
+          guest_output_refresh_interval_ms_.load(std::memory_order_relaxed);
+      guest_interval_ms > 0.0f) {
+    state.interval_ms = guest_interval_ms;
+  }
   state.last_real_us = now_us;
   const bool needs_camera =
       generator->info().uses_depth || generator->info().uses_motion_vectors;
@@ -1180,6 +1323,22 @@ bool VulkanPresenter::RecordFrameGeneration(
     state.reset = true;
     state.waiting = "no scene";
     return false;
+  }
+  // Generated frames per real one: the multiplier less one, as far as the
+  // provider and the swapchain's images go.
+  const uint32_t wanted_count = std::clamp<uint32_t>(
+      std::min(uint32_t(std::max(REXCVAR_GET(present_frame_generation_multiplier), 2)),
+               std::max(paint_context_.swapchain_frame_generation_multiplier, 2u)) -
+          1,
+      1, std::min(generator->info().max_generated, kMaxGeneratedFrames));
+  if (wanted_count != state.generated_count || state.generator != generator) {
+    if (wanted_count != state.generated_count && state.generator == generator) {
+      paint_context_.submission_tracker.AwaitSubmissionCompletion(state.last_image_submission);
+      generator->Release();
+    }
+    generator->SetGeneratedCount(wanted_count);
+    state.generated_count = wanted_count;
+    state.reset = true;
   }
   if (!EnsureFrameGenerationImages(generator)) {
     state.reset = true;
@@ -1197,20 +1356,32 @@ bool VulkanPresenter::RecordFrameGeneration(
     return false;
   }
 
-  // The second image, for the generated frame.
-  uint32_t generated_index = 0;
-  const VkResult acquired =
-      dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_C(10000000),
-                                acquire_semaphore, VK_NULL_HANDLE, &generated_index);
-  if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
-    ++state.skipped_no_image;
-    state.reset = true;
-    state.waiting = "no swapchain image";
-    return false;
+  // An image for each generated frame. One that cannot be had leaves the
+  // later frames out (the acquired images must all be presented).
+  uint32_t count = state.generated_count;
+  std::array<uint32_t, kMaxGeneratedFrames> generated_indices = {};
+  std::array<VkImage, kMaxGeneratedFrames> generated_targets = {};
+  for (uint32_t k = 0; k < count; ++k) {
+    const VkResult acquired =
+        dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_C(10000000),
+                                  acquire_semaphores[k], VK_NULL_HANDLE, &generated_indices[k]);
+    if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
+      if (!k) {
+        ++state.skipped_no_image;
+        state.reset = true;
+        state.waiting = "no swapchain image";
+        return false;
+      }
+      count = k;
+      break;
+    }
+    generated_targets[k] = GetPaintTargetImage(generated_indices[k]);
   }
+  auto output_image = [&state](uint32_t k) -> FrameGenerationImage& {
+    return k ? state.extra_outputs[k - 1] : state.output;
+  };
 
   const VkImage real_target = GetPaintTargetImage(swapchain_image_index);
-  const VkImage generated_target = GetPaintTargetImage(generated_index);
   const VkImageLayout target_layout = GetPaintTargetLayout();
   VkImageBlit blit = {};
   blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1267,6 +1438,17 @@ bool VulkanPresenter::RecordFrameGeneration(
                                  VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                              0, 0, nullptr, 0, nullptr, input_recorded ? 3 : 4, barriers);
   }
+  if (state.generated_count > 1) {
+    std::array<VkImageMemoryBarrier, kMaxGeneratedFrames - 1> extra_barriers;
+    for (uint32_t k = 1; k < state.generated_count; ++k) {
+      extra_barriers[k - 1] = FrameGenerationBarrier(
+          output_image(k).image, kFrameGenerationAnyAccess, VK_ACCESS_SHADER_WRITE_BIT,
+          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    }
+    dfn.vkCmdPipelineBarrier(command_buffer, kFrameGenerationAnyStage,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                             state.generated_count - 1, extra_barriers.data());
+  }
 
   constexpr VkImageUsageFlags kCameraUsage =
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
@@ -1275,6 +1457,12 @@ bool VulkanPresenter::RecordFrameGeneration(
                           extent.width,      extent.height,    kFrameGenerationImageUsage};
   inputs.output = {state.output.image, state.output.view, VK_FORMAT_R8G8B8A8_UNORM,
                    extent.width,       extent.height,     kFrameGenerationImageUsage};
+  inputs.output_count = state.generated_count;
+  for (uint32_t k = 1; k < state.generated_count; ++k) {
+    inputs.extra_outputs[k - 1] = {output_image(k).image, output_image(k).view,
+                                   VK_FORMAT_R8G8B8A8_UNORM, extent.width, extent.height,
+                                   kFrameGenerationImageUsage};
+  }
   UpscalerFrame& frame = inputs.frame;
   frame.render_width = render_width;
   frame.render_height = render_height;
@@ -1301,6 +1489,7 @@ bool VulkanPresenter::RecordFrameGeneration(
     frame.jitter_x = camera->jitter_x;
     frame.jitter_y = camera->jitter_y;
   }
+  if (frame.reset) ++state.resets;
   inputs.frame_id = ++state.frame_id;
   // The painted guest output, clipped to the swapchain.
   inputs.generation_width = extent.width;
@@ -1360,74 +1549,94 @@ bool VulkanPresenter::RecordFrameGeneration(
   // Only where painting recorded the input before the UI: the alpha is the
   // coverage then, not the opaque alpha of the effects.
   if (generated && input_recorded && EnsureFrameGenerationCompose()) {
-    const VkImageMemoryBarrier to_compose = FrameGenerationBarrier(
-        state.output.image, VK_ACCESS_SHADER_WRITE_BIT,
-        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
-        VK_IMAGE_LAYOUT_GENERAL);
+    std::array<VkImageMemoryBarrier, kMaxGeneratedFrames> to_compose;
+    for (uint32_t k = 0; k < count; ++k) {
+      to_compose[k] = FrameGenerationBarrier(
+          output_image(k).image, VK_ACCESS_SHADER_WRITE_BIT,
+          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
+          VK_IMAGE_LAYOUT_GENERAL);
+    }
     dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
-                             &to_compose);
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, count,
+                             to_compose.data());
     FrameGenerationComposeConstants constants = {};
     constants.output_size[0] = extent.width;
     constants.output_size[1] = extent.height;
     constants.mode = 1;
     // Above rounding noise in an 8-bit alpha.
     constants.threshold = 1.5f / 255.0f;
-    DispatchFrameGenerationCompose(
-        command_buffer,
-        frame_generation_compose_sets_[(submission_index % PaintContext::kSubmissionCount) * 2 +
-                                       1],
-        state.final.view, state.final.view, state.output.view,
-        reinterpret_cast<const uint32_t*>(&constants));
+    for (uint32_t k = 0; k < count; ++k) {
+      DispatchFrameGenerationCompose(
+          command_buffer,
+          frame_generation_compose_sets_[(submission_index % PaintContext::kSubmissionCount) *
+                                             kComposeSetsPerSubmission +
+                                         1 + k],
+          state.final.view, state.final.view, output_image(k).view,
+          reinterpret_cast<const uint32_t*>(&constants));
+    }
   }
 
-  // Put the generated frame into the 1st-acquired swapchain image (real_target)
-  // and the real frame into the 2nd-acquired image (generated_target) so
-  // vkQueuePresentKHR executes in strict vkAcquireNextImageKHR FIFO order.
-  // Windows DXGI Flip Model (AMD/NVIDIA/Intel Vulkan WSI) stalls out-of-order
-  // presents until the earlier index arrives, collapsing both flips onto one refresh.
+  // Put generated frames into the first `count` acquired swapchain images
+  // (real_target, generated_targets[0..count-2]) and the real frame into the
+  // last acquired image (generated_targets[count-1]) so vkQueuePresentKHR
+  // executes in strict vkAcquireNextImageKHR FIFO order. Windows DXGI Flip
+  // Model (AMD/NVIDIA/Intel Vulkan WSI) stalls out-of-order presents until the
+  // earlier index arrives, collapsing flips onto one refresh.
   if (generated) {
-    const VkImageMemoryBarrier barriers[4] = {
-        FrameGenerationBarrier(state.output.image, VK_ACCESS_SHADER_WRITE_BIT,
-                               VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-        FrameGenerationBarrier(state.final.image, VK_ACCESS_SHADER_READ_BIT,
-                               VK_ACCESS_TRANSFER_READ_BIT,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-        FrameGenerationBarrier(real_target, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-        FrameGenerationBarrier(generated_target, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-    };
+    std::array<VkImageMemoryBarrier, 2 * kMaxGeneratedFrames + 2> barriers;
+    uint32_t barrier_count = 0;
+    for (uint32_t k = 0; k < count; ++k) {
+      barriers[barrier_count++] = FrameGenerationBarrier(
+          output_image(k).image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+          VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    }
+    barriers[barrier_count++] = FrameGenerationBarrier(
+        state.final.image, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    barriers[barrier_count++] = FrameGenerationBarrier(
+        real_target, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    for (uint32_t k = 0; k < count; ++k) {
+      barriers[barrier_count++] = FrameGenerationBarrier(
+          generated_targets[k], 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
     dfn.vkCmdPipelineBarrier(command_buffer,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 4,
-                             barriers);
-    dfn.vkCmdBlitImage(command_buffer, state.output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       real_target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                       VK_FILTER_NEAREST);
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                             barrier_count, barriers.data());
+    for (uint32_t k = 0; k < count; ++k) {
+      const VkImage dst = (k == 0) ? real_target : generated_targets[k - 1];
+      dfn.vkCmdBlitImage(command_buffer, output_image(k).image,
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+    }
     dfn.vkCmdBlitImage(command_buffer, state.final.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       generated_target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                       generated_targets[count - 1], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                        VK_FILTER_NEAREST);
   } else {
-    const VkImageMemoryBarrier barriers[2] = {
-        FrameGenerationBarrier(state.final.image, VK_ACCESS_SHADER_READ_BIT,
-                               VK_ACCESS_TRANSFER_READ_BIT,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-        FrameGenerationBarrier(generated_target, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-    };
+    // Each acquired extra image gets the real frame again during warm-up.
+    std::array<VkImageMemoryBarrier, kMaxGeneratedFrames + 1> barriers;
+    uint32_t barrier_count = 0;
+    barriers[barrier_count++] = FrameGenerationBarrier(
+        state.final.image, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    for (uint32_t k = 0; k < count; ++k) {
+      barriers[barrier_count++] = FrameGenerationBarrier(
+          generated_targets[k], 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
     dfn.vkCmdPipelineBarrier(command_buffer,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2,
-                             barriers);
-    dfn.vkCmdBlitImage(command_buffer, state.final.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       generated_target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                       VK_FILTER_NEAREST);
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                             barrier_count, barriers.data());
+    for (uint32_t k = 0; k < count; ++k) {
+      dfn.vkCmdBlitImage(command_buffer, state.final.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         generated_targets[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                         VK_FILTER_NEAREST);
+    }
   }
   if (debug_grid) {
     // The rest of the grid, then the finished real frame kept for the next.
@@ -1506,20 +1715,24 @@ bool VulkanPresenter::RecordFrameGeneration(
     }
   }
   {
-    const VkImageMemoryBarrier to_present[2] = {
-        FrameGenerationBarrier(generated_target, VK_ACCESS_TRANSFER_WRITE_BIT,
-                               paint_context_.swapchain_hdr ? VK_ACCESS_SHADER_READ_BIT
-                                                            : VkAccessFlags(0),
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, target_layout),
-        FrameGenerationBarrier(real_target, VK_ACCESS_TRANSFER_WRITE_BIT,
-                               paint_context_.swapchain_hdr ? VK_ACCESS_SHADER_READ_BIT
-                                                            : VkAccessFlags(0),
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, target_layout),
-    };
+    std::array<VkImageMemoryBarrier, kMaxGeneratedFrames + 1> to_present;
+    uint32_t present_barrier_count = 0;
+    for (uint32_t k = 0; k < count; ++k) {
+      to_present[present_barrier_count++] = FrameGenerationBarrier(
+          generated_targets[k], VK_ACCESS_TRANSFER_WRITE_BIT,
+          paint_context_.swapchain_hdr ? VK_ACCESS_SHADER_READ_BIT : VkAccessFlags(0),
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, target_layout);
+    }
+    if (generated) {
+      to_present[present_barrier_count++] = FrameGenerationBarrier(
+          real_target, VK_ACCESS_TRANSFER_WRITE_BIT,
+          paint_context_.swapchain_hdr ? VK_ACCESS_SHADER_READ_BIT : VkAccessFlags(0),
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, target_layout);
+    }
     dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              paint_context_.swapchain_hdr ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
                                                           : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                             0, 0, nullptr, 0, nullptr, generated ? 2 : 1, to_present);
+                             0, 0, nullptr, 0, nullptr, present_barrier_count, to_present.data());
   }
   state.last_image_submission = submission_index;
   frame_generating_.store(generated, std::memory_order_relaxed);
@@ -1533,7 +1746,11 @@ bool VulkanPresenter::RecordFrameGeneration(
     state.reset = true;
     state.waiting = "warming up";
   }
-  generated_image_index_out = generated_index;
+  frame_generation_multiplier_.store(generated ? count + 1 : 2, std::memory_order_relaxed);
+  for (uint32_t k = 0; k < count; ++k) {
+    generated_image_indices_out[k] = generated_indices[k];
+  }
+  generated_count_out = count;
   return true;
 }
 
@@ -1564,17 +1781,18 @@ void VulkanPresenter::NoteFrameGenerationPresent(bool generated) {
   REXLOG_INFO(
       "VulkanPresenter: frame generation {} ({}): {:.1f} presents/s ({} generated), interval "
       "mean {:.2f} max {:.2f} ms, <12: {}, 12-22: {}, 22-40: {}, >40: {}; dispatched {} "
-      "(failed {}), skipped: repeat {}, no camera {}, no size {}, no image {}; real every "
-      "{:.2f} ms, generated-to-real gap {:.2f} ms",
+      "(failed {}, reset {}), skipped: repeat {}, no camera {}, no size {}, no image {}; real "
+      "every {:.2f} ms, generated-to-real gap {:.2f} ms",
       REXCVAR_GET(present_frame_generation),
       state.generator ? state.generator->info().version : std::string("-"),
       double(state.presents) / seconds, state.presents_generated,
       state.presents ? state.present_ms_sum / double(state.presents) : 0.0, state.present_ms_max,
       state.present_buckets[0], state.present_buckets[1], state.present_buckets[2],
-      state.present_buckets[3], state.generated, state.failed, state.skipped_repeat,
+      state.present_buckets[3], state.generated, state.failed, state.resets, state.skipped_repeat,
       state.skipped_no_camera, state.skipped_no_size, state.skipped_no_image, state.interval_ms,
       state.presents_generated ? state.gap_ms_sum / double(state.presents_generated) : 0.0);
   state.generated = state.failed = state.skipped_no_camera = state.skipped_no_image = 0;
+  state.resets = 0;
   state.skipped_repeat = state.skipped_no_size = 0;
   state.presents = state.presents_generated = 0;
   state.present_ms_sum = state.present_ms_max = state.gap_ms_sum = 0.0;
@@ -1583,8 +1801,225 @@ void VulkanPresenter::NoteFrameGenerationPresent(bool generated) {
   }
 }
 
+void VulkanPresenter::PollLatencyShown() {
+  LatencyState& state = latency_;
+  const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+  while (state.pending_count) {
+    LatencyFrame& frame = state.pending[state.pending_first];
+    if (frame.present_id > paint_context_.swapchain_last_present_id) {
+      // From a swapchain since remade.
+      state.pending_count = 0;
+      break;
+    }
+    if (dfn.vkWaitForPresentKHR(vulkan_device_->device(), paint_context_.swapchain,
+                                frame.present_id, 0) != VK_SUCCESS) {
+      break;
+    }
+    // Shown by now: an upper bound, late by up to the time between paints.
+    const uint64_t now_us = rex::latency::NowUs();
+    ++state.shown_frames;
+    state.queued_to_shown += double(now_us - frame.queued_us);
+    state.total_max = std::max(state.total_max, double(now_us - frame.input_us));
+    state.pending_first = (state.pending_first + 1) % state.pending.size();
+    --state.pending_count;
+  }
+}
+
+void VulkanPresenter::CloseLatencyWindow() {
+  LatencyState& state = latency_;
+  const uint64_t now_us = rex::latency::NowUs();
+  if (!state.window_start_us) {
+    state.window_start_us = now_us;
+    return;
+  }
+  if (now_us - state.window_start_us < 5000000 || !state.frames) {
+    return;
+  }
+  const double frames = double(state.frames);
+  const double to_refresh = state.input_to_refresh / frames / 1000.0;
+  const double to_paint = state.refresh_to_paint / frames / 1000.0;
+  const double to_queued = state.paint_to_queued / frames / 1000.0;
+  const double to_shown =
+      state.shown_frames ? state.queued_to_shown / double(state.shown_frames) / 1000.0 : 0.0;
+  const double queued_total = to_refresh + to_paint + to_queued;
+  state.input_to_queued_ms.store(float(queued_total), std::memory_order_relaxed);
+  state.input_to_shown_ms.store(state.shown_frames ? float(queued_total + to_shown) : 0.0f,
+                                std::memory_order_relaxed);
+  if (REXCVAR_GET(present_latency_log)) {
+    REXLOG_INFO(
+        "Latency ({} real frames, {} generated, frame generation {}): input to guest refresh {:.1f} ms, to "
+        "paint {:.1f}, to queued {:.1f}, to shown (at most) {:.1f}; total {:.1f} ms queued, "
+        "{:.1f} shown, worst {:.1f}",
+        state.frames, frame_generation_.total_generated_presents - state.window_generated,
+        REXCVAR_GET(present_frame_generation), to_refresh, to_paint, to_queued,
+        to_shown, queued_total, queued_total + to_shown, state.total_max / 1000.0);
+  }
+  ReflexReport();
+  state.frames = state.shown_frames = 0;
+  state.input_to_refresh = state.refresh_to_paint = state.paint_to_queued = 0.0;
+  state.queued_to_shown = state.total_max = 0.0;
+  state.window_start_us = now_us;
+  state.window_generated = frame_generation_.total_generated_presents;
+}
+
+std::atomic<VulkanPresenter*> VulkanPresenter::reflex_presenter_{nullptr};
+
+void VulkanPresenter::ReflexFrameHook(rex::latency::FrameEvent event) {
+  if (VulkanPresenter* presenter = reflex_presenter_.load(std::memory_order_acquire)) {
+    presenter->ReflexFrameEvent(event);
+  }
+}
+
+void VulkanPresenter::ReflexFrameEvent(rex::latency::FrameEvent event) {
+  const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  ReflexState& state = reflex_;
+  if (event == rex::latency::FrameEvent::kSwap) {
+    // The CPU part of the frame ends; its refresh comes later on the GPU
+    // thread, which takes the frame ID from here in order.
+    uint64_t frame_id = 0;
+    if (state.in_frame.exchange(false, std::memory_order_acq_rel)) {
+      frame_id = state.frame_id.load(std::memory_order_relaxed);
+      ReflexMark(VK_LATENCY_MARKER_SIMULATION_END_NV, frame_id);
+      ReflexMark(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV, frame_id);
+    }
+    // Every swap, Reflex on or not, so the refreshes stay paired with theirs
+    // when it is turned on.
+    std::lock_guard<std::mutex> lock(state.swapped_mutex);
+    if (state.swapped_count == state.swapped.size()) {
+      state.swapped_first = (state.swapped_first + 1) % state.swapped.size();
+      --state.swapped_count;
+    }
+    state.swapped[(state.swapped_first + state.swapped_count++) % state.swapped.size()] = frame_id;
+    return;
+  }
+  // The first controller read after a swap starts a frame: sleep until the
+  // driver says it should start, then mark it.
+  if (state.in_frame.load(std::memory_order_acquire)) {
+    return;
+  }
+  uint64_t wait_value = 0;
+  {
+    std::lock_guard<std::mutex> lock(paint_context_.reflex_mutex);
+    const VkSwapchainKHR swapchain = paint_context_.reflex_swapchain;
+    if (swapchain == VK_NULL_HANDLE || state.in_frame.exchange(true, std::memory_order_acq_rel)) {
+      return;
+    }
+    VkLatencySleepInfoNV sleep_info = {VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
+    sleep_info.signalSemaphore = state.semaphore;
+    sleep_info.value = state.semaphore_value + 1;
+    if (dfn.vkLatencySleepNV(device, swapchain, &sleep_info) == VK_SUCCESS) {
+      wait_value = ++state.semaphore_value;
+    }
+  }
+  if (wait_value) {
+    // Not under the lock: a resize must not wait for the sleep.
+    const uint64_t start_us = rex::latency::NowUs();
+    VkSemaphoreWaitInfo wait_info = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    wait_info.semaphoreCount = 1;
+    wait_info.pSemaphores = &state.semaphore;
+    wait_info.pValues = &wait_value;
+    dfn.vkWaitSemaphores(device, &wait_info, UINT64_C(50000000));
+    state.sleep_us.fetch_add(rex::latency::NowUs() - start_us, std::memory_order_relaxed);
+    state.sleeps.fetch_add(1, std::memory_order_relaxed);
+  }
+  const uint64_t frame_id = state.frame_id.fetch_add(1, std::memory_order_acq_rel) + 1;
+  ReflexMark(VK_LATENCY_MARKER_SIMULATION_START_NV, frame_id);
+  ReflexMark(VK_LATENCY_MARKER_INPUT_SAMPLE_NV, frame_id);
+}
+
+void VulkanPresenter::ReflexMark(VkLatencyMarkerNV marker, uint64_t frame_id) {
+  if (!frame_id) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(paint_context_.reflex_mutex);
+  if (paint_context_.reflex_swapchain == VK_NULL_HANDLE) {
+    return;
+  }
+  VkSetLatencyMarkerInfoNV marker_info = {VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV};
+  marker_info.presentID = frame_id * kReflexPresentIdStride;
+  marker_info.marker = marker;
+  vulkan_device_->functions().vkSetLatencyMarkerNV(vulkan_device_->device(),
+                                                   paint_context_.reflex_swapchain, &marker_info);
+}
+
+void VulkanPresenter::ReflexUpdate() {
+  if (reflex_.semaphore == VK_NULL_HANDLE) {
+    return;
+  }
+  const VkSwapchainKHR swapchain = paint_context_.swapchain;
+  const bool boost = REXCVAR_GET(present_reflex_boost);
+  const VkSwapchainKHR wanted = REXCVAR_GET(present_reflex) ? swapchain : VK_NULL_HANDLE;
+  if (wanted == paint_context_.reflex_swapchain && (wanted == VK_NULL_HANDLE || boost == reflex_.boost)) {
+    return;
+  }
+  if (swapchain == VK_NULL_HANDLE) {
+    return;
+  }
+  VkLatencySleepModeInfoNV mode = {VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV};
+  mode.lowLatencyMode = wanted != VK_NULL_HANDLE;
+  mode.lowLatencyBoost = wanted != VK_NULL_HANDLE && boost;
+  mode.minimumIntervalUs = 0;
+  const VkResult result = vulkan_device_->functions().vkSetLatencySleepModeNV(
+      vulkan_device_->device(), swapchain, &mode);
+  {
+    std::lock_guard<std::mutex> lock(paint_context_.reflex_mutex);
+    paint_context_.reflex_swapchain = result == VK_SUCCESS ? wanted : VK_NULL_HANDLE;
+  }
+  reflex_.boost = boost;
+  if (result != VK_SUCCESS || !reflex_.logged || !wanted) {
+    REXLOG_INFO("VulkanPresenter: NVIDIA Reflex {}{} (result {})",
+                wanted ? "on" : "off", wanted && boost ? " with boost" : "", int32_t(result));
+    reflex_.logged = true;
+  }
+}
+
+void VulkanPresenter::ReflexReport() {
+  const uint64_t sleeps = reflex_.sleeps.exchange(0, std::memory_order_relaxed);
+  const uint64_t sleep_us = reflex_.sleep_us.exchange(0, std::memory_order_relaxed);
+  if (!REXCVAR_GET(present_latency_log) || paint_context_.reflex_swapchain == VK_NULL_HANDLE) {
+    return;
+  }
+  std::array<VkLatencyTimingsFrameReportNV, 64> timings;
+  for (VkLatencyTimingsFrameReportNV& timing : timings) {
+    timing = {VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV};
+  }
+  VkGetLatencyMarkerInfoNV marker_info = {VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV};
+  marker_info.timingCount = uint32_t(timings.size());
+  marker_info.pTimings = timings.data();
+  {
+    std::lock_guard<std::mutex> lock(paint_context_.reflex_mutex);
+    vulkan_device_->functions().vkGetLatencyTimingsNV(
+        vulkan_device_->device(), paint_context_.reflex_swapchain, &marker_info);
+  }
+  uint32_t reports = 0;
+  double input_to_gpu_end = 0.0, simulation = 0.0, submit_to_gpu_end = 0.0, gpu = 0.0;
+  double input_to_present = 0.0;
+  for (uint32_t i = 0; i < std::min(marker_info.timingCount, uint32_t(timings.size())); ++i) {
+    const VkLatencyTimingsFrameReportNV& t = timings[i];
+    if (!t.inputSampleTimeUs || !t.gpuRenderEndTimeUs || t.gpuRenderEndTimeUs < t.inputSampleTimeUs ||
+        t.simEndTimeUs < t.simStartTimeUs || t.presentEndTimeUs < t.inputSampleTimeUs) {
+      continue;
+    }
+    ++reports;
+    input_to_gpu_end += double(t.gpuRenderEndTimeUs - t.inputSampleTimeUs);
+    simulation += double(t.simEndTimeUs - t.simStartTimeUs);
+    submit_to_gpu_end += double(t.gpuRenderEndTimeUs - t.renderSubmitStartTimeUs);
+    gpu += double(t.gpuRenderEndTimeUs - t.gpuRenderStartTimeUs);
+    input_to_present += double(t.presentEndTimeUs - t.inputSampleTimeUs);
+  }
+  const double n = reports ? double(reports) * 1000.0 : 1.0;
+  REXLOG_INFO(
+      "Reflex ({} of {} driver reports): input to GPU done {:.1f} ms, to present {:.1f}; "
+      "simulation {:.1f}, submit to GPU done {:.1f}, GPU {:.1f}; slept {} times, {:.1f} ms each",
+      reports, marker_info.timingCount, input_to_gpu_end / n, input_to_present / n, simulation / n,
+      submit_to_gpu_end / n, gpu / n, sleeps, sleeps ? double(sleep_us) / double(sleeps) / 1000.0 : 0.0);
+}
+
 Presenter::PresentStats VulkanPresenter::GetPresentStatsFromUIThread() const {
   PresentStats stats;
+  stats.latency_queued_ms = latency_.input_to_queued_ms.load(std::memory_order_relaxed);
+  stats.latency_shown_ms = latency_.input_to_shown_ms.load(std::memory_order_relaxed);
   const FrameGenerationState& state = frame_generation_;
   stats.real_presents = state.total_real_presents;
   stats.generated_presents = state.total_generated_presents;
@@ -2065,6 +2500,25 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
 
+  paint_context_.display_refresh_hz = 0.0;
+#if REX_PLATFORM_WIN32
+  if (new_surface.GetType() == Surface::kTypeIndex_Win32Hwnd) {
+    // video_mode_refresh_rate is the guest's video mode (60 Hz by default),
+    // not the display's: frame generation at 120 Hz spaced by it waited two
+    // refreshes for one, and about 40 % of the intervals were 12-22 ms.
+    const HWND hwnd = static_cast<const Win32HwndSurface&>(new_surface).hwnd();
+    MONITORINFOEXW monitor_info = {};
+    monitor_info.cbSize = sizeof(monitor_info);
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor_info) &&
+        EnumDisplaySettingsW(monitor_info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+        mode.dmDisplayFrequency > 1) {
+      paint_context_.display_refresh_hz = double(mode.dmDisplayFrequency);
+    }
+  }
+#endif
+
   VkFormat new_swapchain_format;
 
   // ConnectOrReconnectToSurfaceFromUIThread may be called only for the
@@ -2093,9 +2547,10 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
         old_swapchain, paint_context_.present_queue_family, new_swapchain_format,
         paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo,
         paint_context_.swapchain_hdr, surface_unusable,
-        paint_context_.swapchain_frame_generation);
+        paint_context_.swapchain_frame_generation, WantedFrameGenerationMultiplier());
     paint_context_.swapchain_frame_generation_requested =
         REXCVAR_GET(present_frame_generation) != "off";
+    paint_context_.swapchain_frame_generation_multiplier = WantedFrameGenerationMultiplier();
     // Destroy the old swapchain that may be retired now.
     if (old_swapchain != VK_NULL_HANDLE) {
       dfn.vkDestroySwapchainKHR(device, old_swapchain, nullptr);
@@ -2204,9 +2659,10 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
         VK_NULL_HANDLE, paint_context_.present_queue_family, new_swapchain_format,
         paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo,
         paint_context_.swapchain_hdr, surface_unusable,
-        paint_context_.swapchain_frame_generation);
+        paint_context_.swapchain_frame_generation, WantedFrameGenerationMultiplier());
     paint_context_.swapchain_frame_generation_requested =
         REXCVAR_GET(present_frame_generation) != "off";
+    paint_context_.swapchain_frame_generation_multiplier = WantedFrameGenerationMultiplier();
     if (paint_context_.swapchain == VK_NULL_HANDLE) {
       // Failed to create the swapchain for the new Vulkan surface - destroy the
       // Vulkan surface.
@@ -2525,17 +2981,20 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
 
   bool hudless_written = false;
   bool camera_written = false;
+  bool hdr_scene_written = false;
   UpscalerCamera camera;
   VulkanGuestOutputRefreshContext context(
       is_8bpc_out_ref, image_instance.image->image(), image_instance.image->view(),
       image_instance.version, image_instance.ever_successfully_refreshed,
-      image_instance.image.get(), &hudless_written, &camera, &camera_written);
+      image_instance.image.get(), &hudless_written, &camera, &camera_written, &hdr_scene_written,
+      guest_output_paint_image_descriptor_set_layout_);
   bool refresher_succeeded = refresher(context);
   if (refresher_succeeded) {
     image_instance.ever_successfully_refreshed = true;
   }
   image_instance.hudless_valid = refresher_succeeded && hudless_written;
   image_instance.camera_valid = refresher_succeeded && camera_written;
+  image_instance.hdr_scene_valid = refresher_succeeded && hdr_scene_written;
   image_instance.camera = camera;
   // Deferred: the refresher's work reaches the queue later, and the step
   // signals after it.
@@ -2548,6 +3007,30 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
 void VulkanPresenter::GuestOutputRefreshSubmitted(uint32_t mailbox_index) {
   GuestOutputImageInstance& image_instance = guest_output_images_[mailbox_index];
   image_instance.refresh_serial = ++guest_output_refresh_serial_;
+  image_instance.refresh_us = rex::latency::NowUs();
+  if (guest_output_last_refresh_us_) {
+    const float delta_ms = std::clamp(
+        float(image_instance.refresh_us - guest_output_last_refresh_us_) / 1000.0f, 1.0f, 100.0f);
+    const float interval_ms = guest_output_refresh_interval_ms_.load(std::memory_order_relaxed);
+    guest_output_refresh_interval_ms_.store(
+        interval_ms > 0.0f ? interval_ms * 0.9f + delta_ms * 0.1f : delta_ms,
+        std::memory_order_relaxed);
+  }
+  guest_output_last_refresh_us_ = image_instance.refresh_us;
+  image_instance.input_us = rex::latency::last_input_sample_us.load(std::memory_order_relaxed);
+  // Reflex: the oldest swap not refreshed yet is this one.
+  image_instance.reflex_frame = 0;
+  {
+    std::lock_guard<std::mutex> lock(reflex_.swapped_mutex);
+    if (reflex_.swapped_count) {
+      image_instance.reflex_frame = reflex_.swapped[reflex_.swapped_first];
+      reflex_.swapped_first = (reflex_.swapped_first + 1) % reflex_.swapped.size();
+      --reflex_.swapped_count;
+    }
+  }
+  if (image_instance.reflex_frame) {
+    ReflexMark(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV, image_instance.reflex_frame);
+  }
   image_instance.last_refresher_submission =
       guest_output_image_refresher_submission_tracker_.GetCurrentSubmission();
   // Synchronization for rare GuestOutputImage resize/shutdown is handled directly
@@ -2560,6 +3043,12 @@ std::atomic<bool> hdr_output_offered = false;
 std::atomic<bool> hdr_output_active = false;
 }  // namespace
 
+namespace {
+std::atomic<bool> reflex_available = false;
+}  // namespace
+
+bool ReflexAvailable() { return reflex_available.load(std::memory_order_relaxed); }
+
 HdrOutputState GetHdrOutputState() {
   return {hdr_output_offered.load(std::memory_order_relaxed),
           hdr_output_active.load(std::memory_order_relaxed)};
@@ -2569,7 +3058,8 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     const VulkanDevice* vulkan_device, VkSurfaceKHR surface, uint32_t width, uint32_t height,
     VkSwapchainKHR old_swapchain, uint32_t& present_queue_family_out, VkFormat& image_format_out,
     VkExtent2D& image_extent_out, bool& is_fifo_out, bool& hdr_out,
-    bool& ui_surface_unusable_out, bool& frame_generation_out) {
+    bool& ui_surface_unusable_out, bool& frame_generation_out,
+    uint32_t frame_generation_multiplier) {
   ui_surface_unusable_out = false;
   hdr_out = false;
   frame_generation_out = false;
@@ -2905,7 +3395,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   swapchain_create_info.pNext = nullptr;
   swapchain_create_info.flags = 0;
   swapchain_create_info.surface = surface;
-  // UP-4: the real and the generated image of a paint are held together,
+  // UP-4: the real and the generated images of a paint are held together,
   // and the compositor may hold two more (gamescope does).
   const VkImageUsageFlags frame_generation_usage =
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -2913,7 +3403,8 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
       REXCVAR_GET(present_frame_generation) != "off" &&
       (surface_capabilities.supportedUsageFlags & frame_generation_usage) ==
           frame_generation_usage;
-  uint32_t requested_images = kSubmissionCount + (frame_generation ? 2u : 0u);
+  uint32_t requested_images =
+      kSubmissionCount + (frame_generation ? frame_generation_multiplier : 0u);
 #if REX_PLATFORM_ANDROID
   requested_images = std::max(requested_images, REXCVAR_GET(vulkan_android_swapchain_images));
 #endif
@@ -3061,6 +3552,14 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   }
   swapchain_create_info.clipped = VK_TRUE;
   swapchain_create_info.oldSwapchain = old_swapchain;
+  // Reflex: latency mode is allowed on every swapchain when offered, so
+  // present_reflex turns its sleep mode on and off without a new one.
+  VkSwapchainLatencyCreateInfoNV latency_create_info = {
+      VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV};
+  if (vulkan_device->extensions().ext_NV_low_latency2 && vulkan_device->properties().presentId) {
+    latency_create_info.latencyModeEnable = VK_TRUE;
+    swapchain_create_info.pNext = &latency_create_info;
+  }
   VkSwapchainKHR swapchain;
   if (dfn.vkCreateSwapchainKHR(device, &swapchain_create_info, nullptr, &swapchain) != VK_SUCCESS) {
     REXLOG_ERROR("VulkanPresenter: Failed to create a swapchain");
@@ -3085,6 +3584,11 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
 }
 
 VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
+  {
+    // The guest threads stop sleeping and marking on it first.
+    std::lock_guard<std::mutex> lock(reflex_mutex);
+    reflex_swapchain = VK_NULL_HANDLE;
+  }
   if (swapchain != VK_NULL_HANDLE) {
     REXLOG_INFO("VulkanPresenter: Retiring swapchain: waiting for drawing");
     const bool drawing_complete = submission_tracker.AwaitAllSubmissionsCompletion();
@@ -3160,6 +3664,13 @@ VulkanPresenter::GuestOutputImage::~GuestOutputImage() {
   util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, motion_view_);
   util::DestroyAndNullHandle(dfn.vkDestroyImage, device, motion_image_);
   util::DestroyAndNullHandle(dfn.vkFreeMemory, device, motion_memory_);
+  util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, reactive_view_);
+  util::DestroyAndNullHandle(dfn.vkDestroyImage, device, reactive_image_);
+  util::DestroyAndNullHandle(dfn.vkFreeMemory, device, reactive_memory_);
+  util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device, hdr_scene_pool_);
+  util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, hdr_scene_view_);
+  util::DestroyAndNullHandle(dfn.vkDestroyImage, device, hdr_scene_image_);
+  util::DestroyAndNullHandle(dfn.vkFreeMemory, device, hdr_scene_memory_);
   if (view_ != VK_NULL_HANDLE) {
     dfn.vkDestroyImageView(device, view_, nullptr);
   }
@@ -3203,7 +3714,9 @@ bool VulkanPresenter::GuestOutputImage::EnsureCamera() {
       vulkan_device_->physical_device(), kGuestOutputMotionFormat, &motion_properties);
   if ((motion_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
       CreateImage(depth_image_, depth_memory_, depth_view_, kGuestOutputDepthFormat, kUsage) &&
-      CreateImage(motion_image_, motion_memory_, motion_view_, kGuestOutputMotionFormat, kUsage)) {
+      CreateImage(motion_image_, motion_memory_, motion_view_, kGuestOutputMotionFormat, kUsage) &&
+      CreateImage(reactive_image_, reactive_memory_, reactive_view_, kGuestOutputReactiveFormat,
+                  kUsage)) {
     return true;
   }
   util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, depth_view_);
@@ -3212,7 +3725,57 @@ bool VulkanPresenter::GuestOutputImage::EnsureCamera() {
   util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, motion_view_);
   util::DestroyAndNullHandle(dfn.vkDestroyImage, device, motion_image_);
   util::DestroyAndNullHandle(dfn.vkFreeMemory, device, motion_memory_);
+  util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, reactive_view_);
+  util::DestroyAndNullHandle(dfn.vkDestroyImage, device, reactive_image_);
+  util::DestroyAndNullHandle(dfn.vkFreeMemory, device, reactive_memory_);
   return false;
+}
+
+bool VulkanPresenter::GuestOutputImage::EnsureHdrScene(VkDescriptorSetLayout set_layout) {
+  if (hdr_scene_set_ != VK_NULL_HANDLE) {
+    return true;
+  }
+  const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  if (hdr_scene_image_ == VK_NULL_HANDLE &&
+      !CreateImage(hdr_scene_image_, hdr_scene_memory_, hdr_scene_view_, kGuestOutputHdrSceneFormat,
+                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+    return false;
+  }
+  if (hdr_scene_pool_ == VK_NULL_HANDLE) {
+    // The sampler is immutable in the layout but still counts.
+    const VkDescriptorPoolSize pool_sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},
+                                                {VK_DESCRIPTOR_TYPE_SAMPLER, 1}};
+    VkDescriptorPoolCreateInfo pool_info = {};
+    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.maxSets = 1;
+    pool_info.poolSizeCount = 2;
+    pool_info.pPoolSizes = pool_sizes;
+    if (dfn.vkCreateDescriptorPool(device, &pool_info, nullptr, &hdr_scene_pool_) != VK_SUCCESS) {
+      hdr_scene_pool_ = VK_NULL_HANDLE;
+      return false;
+    }
+  }
+  VkDescriptorSetAllocateInfo set_info = {};
+  set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  set_info.descriptorPool = hdr_scene_pool_;
+  set_info.descriptorSetCount = 1;
+  set_info.pSetLayouts = &set_layout;
+  VkDescriptorSet set;
+  if (dfn.vkAllocateDescriptorSets(device, &set_info, &set) != VK_SUCCESS) {
+    return false;
+  }
+  const VkDescriptorImageInfo image_info = {VK_NULL_HANDLE, hdr_scene_view_,
+                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkWriteDescriptorSet write = {};
+  write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  write.dstSet = set;
+  write.descriptorCount = 1;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+  write.pImageInfo = &image_info;
+  dfn.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+  hdr_scene_set_ = set;
+  return true;
 }
 
 bool VulkanPresenter::GuestOutputImage::CreateImage(VkImage& image, VkDeviceMemory& memory,
@@ -3370,8 +3933,13 @@ void VulkanPresenter::RecordHdrOutput(VkCommandBuffer command_buffer,
                         paint_context_.hdr_pipeline);
   VkPipelineLayout hdr_pipeline_layout =
       guest_output_paint_pipeline_layouts_[kGuestOutputPaintPipelineLayoutIndexHdr];
-  dfn.vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                              hdr_pipeline_layout, 0, 1, &hdr_image.descriptor_set, 0, nullptr);
+  // Set 1, the scene's luminance; without one the stand-in stands in, unread.
+  const bool hdr_scene = hdr_scene_paint_set_ != VK_NULL_HANDLE && REXCVAR_GET(present_hdr_scene) &&
+                         GetPaintedGuestOutputRectFromUIThread().has_value();
+  const VkDescriptorSet hdr_sets[2] = {hdr_image.descriptor_set,
+                                       hdr_scene ? hdr_scene_paint_set_ : hdr_image.descriptor_set};
+  dfn.vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, hdr_pipeline_layout,
+                              0, 2, hdr_sets, 0, nullptr);
   GuestOutputPaintRectangleConstants hdr_rect_constants;
   hdr_rect_constants.x = -1.0f;
   hdr_rect_constants.y = -1.0f;
@@ -3416,6 +3984,16 @@ void VulkanPresenter::RecordHdrOutput(VkCommandBuffer command_buffer,
                                (hdr_output_rotation.load(std::memory_order_relaxed) << 1);
   hdr_constants.size[0] = float(paint_context_.swapchain_extent.width);
   hdr_constants.size[1] = float(paint_context_.swapchain_extent.height);
+  if (hdr_scene) {
+    const GuestOutputRect rect = *GetPaintedGuestOutputRectFromUIThread();
+    hdr_constants.scene_rect[0] = float(rect.x);
+    hdr_constants.scene_rect[1] = float(rect.y);
+    hdr_constants.scene_rect[2] = float(std::max(rect.width, 1u));
+    hdr_constants.scene_rect[3] = float(std::max(rect.height, 1u));
+    hdr_constants.scene = 1;
+    hdr_constants.scene_knee_log2 = float(REXCVAR_GET(present_hdr_scene_knee));
+    hdr_constants.scene_range_inv = float(1.0 / REXCVAR_GET(present_hdr_scene_range));
+  }
   dfn.vkCmdPushConstants(command_buffer, hdr_pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
                          sizeof(hdr_rect_constants), sizeof(hdr_constants), &hdr_constants);
   dfn.vkCmdDraw(command_buffer, 4, 1, 0, 0);
@@ -3433,7 +4011,12 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   // UP-4: frame generation turned on needs swapchain images it can copy and
   // one more of them; made once (a surface without them stays without).
   if (REXCVAR_GET(present_frame_generation) != "off" &&
-      !paint_context_.swapchain_frame_generation_requested) {
+      (!paint_context_.swapchain_frame_generation_requested ||
+       paint_context_.swapchain_frame_generation_multiplier <
+           WantedFrameGenerationMultiplier())) {
+    return PaintResult::kNotPresentedConnectionOutdated;
+  }
+  if (REXCVAR_GET(present_vsync_mode) != swapchain_vsync_mode_) {
     return PaintResult::kNotPresentedConnectionOutdated;
   }
   if (REXCVAR_GET(present_vsync_mode) != swapchain_vsync_mode_) {
@@ -3557,8 +4140,12 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   GuestOutputPaintConfig guest_output_paint_config;
   std::shared_ptr<GuestOutputImage> guest_output_image;
   uint64_t guest_output_refresh_serial = 0;
+  uint64_t guest_output_refresh_us = 0;
+  uint64_t guest_output_input_us = 0;
+  uint64_t guest_output_reflex_frame = 0;
   bool guest_output_hudless = false;
   bool guest_output_camera_valid = false;
+  bool guest_output_hdr_scene_valid = false;
   UpscalerCamera guest_output_camera;
   {
     uint32_t guest_output_mailbox_index;
@@ -3568,8 +4155,13 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       assert_true(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
       guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
       guest_output_refresh_serial = guest_output_images_[guest_output_mailbox_index].refresh_serial;
+      guest_output_refresh_us = guest_output_images_[guest_output_mailbox_index].refresh_us;
+      guest_output_input_us = guest_output_images_[guest_output_mailbox_index].input_us;
+      guest_output_reflex_frame = guest_output_images_[guest_output_mailbox_index].reflex_frame;
       guest_output_hudless = guest_output_images_[guest_output_mailbox_index].hudless_valid;
       guest_output_camera_valid = guest_output_images_[guest_output_mailbox_index].camera_valid;
+      guest_output_hdr_scene_valid =
+          guest_output_images_[guest_output_mailbox_index].hdr_scene_valid;
       guest_output_camera = guest_output_images_[guest_output_mailbox_index].camera;
     }
     // Incremented the reference count of the guest output image - safe to leave
@@ -3577,6 +4169,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     // the new reference or is exclusively owned by main target painting (and
     // multiple threads can't paint the main target at the same time).
   }
+  const uint64_t latency_paint_start_us = rex::latency::NowUs();
 
   // UP-4: the size of the guest frame, once it is painted this time.
   uint32_t frame_generation_render_width = 0;
@@ -3626,6 +4219,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   FrameGenerationHud frame_generation_hud;
   bool frame_generation_hud_deferred = false;
   SetPaintedGuestOutputRect(nullptr);
+  hdr_scene_paint_set_ = VK_NULL_HANDLE;
   if (guest_output_image) {
     VkExtent2D max_framebuffer_extent =
         util::GetMax2DFramebufferExtent(vulkan_device_->properties());
@@ -3634,6 +4228,11 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
         paint_context_.swapchain_extent.height, max_framebuffer_extent.width,
         max_framebuffer_extent.height, guest_output_paint_config);
     SetPaintedGuestOutputRect(&guest_output_flow);
+    // The painting holds a reference to the image, so its set outlives the
+    // HDR output that reads it.
+    if (guest_output_hdr_scene_valid && guest_output_flow.effect_count) {
+      hdr_scene_paint_set_ = guest_output_image->hdr_scene_set();
+    }
     if (guest_output_flow.effect_count) {
       // Store the main target reference to the guest output image so it's not
       // destroyed while it's still potentially in use by main target painting
@@ -3884,7 +4483,16 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
           }
         }
         guest_output_jitter_phases_.store(jitter_phases, std::memory_order_relaxed);
-        SetTemporalUpscalerActive(temporal_reads_guest_output);
+        float temporal_render_scale = 1.0f;
+        if (temporal_reads_guest_output) {
+          uint32_t render_width = 0, render_height = 0;
+          guest_output_flow.GetEffectInputSize(0, render_width, render_height);
+          const uint32_t output_width = guest_output_flow.effect_output_sizes[0].first;
+          if (render_width && output_width) {
+            temporal_render_scale = float(render_width) / float(output_width);
+          }
+        }
+        SetTemporalUpscalerActive(temporal_reads_guest_output, temporal_render_scale);
         for (size_t i = 0; i < guest_output_flow.effect_count; ++i) {
           bool is_final_effect = i + 1 >= guest_output_flow.effect_count;
           GuestOutputPaintEffect effect = guest_output_flow.effects[i];
@@ -4215,6 +4823,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
             FsrEasuConstants fsr_easu;
             FsrRcasConstants fsr_rcas;
 #endif
+            GsrConstants gsr;
           } effect_constants;
           switch (guest_output_paint_pipeline_layout_index) {
             case kGuestOutputPaintPipelineLayoutIndexBilinear: {
@@ -4241,6 +4850,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
               effect_constants.fsr_rcas.Initialize(guest_output_flow, i, guest_output_paint_config);
             } break;
 #endif
+            case kGuestOutputPaintPipelineLayoutIndexGsr: {
+              effect_constants_size = sizeof(effect_constants.gsr);
+              effect_constants.gsr.Initialize(guest_output_flow, i);
+            } break;
             default:
               break;
           }
@@ -4396,7 +5009,12 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
                            paint_context_.swapchain_extent, current_paint_submission_index);
   }
 
-  uint32_t generated_image_index = UINT32_MAX;
+  std::array<uint32_t, kMaxGeneratedFrames> generated_image_indices = {};
+  uint32_t generated_count = 0;
+  std::array<VkSemaphore, kMaxGeneratedFrames> generated_acquire_semaphores;
+  for (uint32_t k = 0; k < kMaxGeneratedFrames; ++k) {
+    generated_acquire_semaphores[k] = paint_submission.frame_generation_acquire_semaphore(k);
+  }
   if (frame_generation_render_width) {
     frame_generation_.render_width = frame_generation_render_width;
     frame_generation_.render_height = frame_generation_render_height;
@@ -4407,22 +5025,25 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   }
   const bool frame_generated =
       frame_generation_render_width &&
-      RecordFrameGeneration(draw_command_buffer,
-                            paint_submission.frame_generation_acquire_semaphore(),
+      RecordFrameGeneration(draw_command_buffer, generated_acquire_semaphores.data(),
                             swapchain_image_index, guest_output_image.get(),
                             guest_output_refresh_serial,
                             guest_output_camera_valid ? &guest_output_camera : nullptr,
                             frame_generation_render_width, frame_generation_render_height,
-                            current_paint_submission_index, generated_image_index);
+                            current_paint_submission_index, generated_image_indices.data(),
+                            generated_count);
   if (paint_context_.swapchain_hdr) {
     RecordHdrOutput(draw_command_buffer, swapchain_image_index, hdr_test_pattern);
     if (frame_generated) {
-      RecordHdrOutput(draw_command_buffer, generated_image_index, hdr_test_pattern);
+      for (uint32_t k = 0; k < generated_count; ++k) {
+        RecordHdrOutput(draw_command_buffer, generated_image_indices[k], hdr_test_pattern);
+      }
     }
     if (swapchain_capturable.load(std::memory_order_relaxed)) {
       const uint32_t cap_idx =
-          (frame_generated && REXCVAR_GET(present_frame_generation_capture) == 0)
-              ? generated_image_index
+          (frame_generated && generated_count > 0 &&
+           REXCVAR_GET(present_frame_generation_capture) == 0)
+              ? generated_image_indices[generated_count - 1]
               : swapchain_image_index;
       RecordPresentedCapture(draw_command_buffer, cap_idx, paint_context_.swapchain_image_format,
                              HdrSwapchainImageExtent(paint_context_.swapchain_extent),
@@ -4453,26 +5074,32 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   command_buffers[command_buffer_count++] = draw_command_buffer;
   VkSemaphore present_semaphore =
       paint_context_.swapchain_framebuffers[swapchain_image_index].present_semaphore;
-  // UP-4: a generated frame's image is acquired and presented on its own.
-  const VkSemaphore wait_semaphores[2] = {acquire_semaphore,
-                                          paint_submission.frame_generation_acquire_semaphore()};
-  const VkPipelineStageFlags wait_stages[2] = {acquire_semaphore_wait_stage,
-                                               VK_PIPELINE_STAGE_TRANSFER_BIT};
-  const VkSemaphore generated_present_semaphore =
-      frame_generated
-          ? paint_context_.swapchain_framebuffers[generated_image_index].present_semaphore
-          : VK_NULL_HANDLE;
-  const VkSemaphore signal_semaphores[2] = {present_semaphore, generated_present_semaphore};
+  // UP-4: each generated frame's image is acquired and presented on its own.
+  std::array<VkSemaphore, 1 + kMaxGeneratedFrames> wait_semaphores = {acquire_semaphore};
+  std::array<VkPipelineStageFlags, 1 + kMaxGeneratedFrames> wait_stages = {
+      acquire_semaphore_wait_stage};
+  std::array<VkSemaphore, 1 + kMaxGeneratedFrames> signal_semaphores = {present_semaphore};
+  std::array<VkSemaphore, kMaxGeneratedFrames> generated_present_semaphores = {};
+  if (!frame_generated) {
+    generated_count = 0;
+  }
+  for (uint32_t k = 0; k < generated_count; ++k) {
+    wait_semaphores[1 + k] = generated_acquire_semaphores[k];
+    wait_stages[1 + k] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    generated_present_semaphores[k] =
+        paint_context_.swapchain_framebuffers[generated_image_indices[k]].present_semaphore;
+    signal_semaphores[1 + k] = generated_present_semaphores[k];
+  }
   VkSubmitInfo submit_info;
   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submit_info.pNext = nullptr;
-  submit_info.waitSemaphoreCount = frame_generated ? 2 : 1;
-  submit_info.pWaitSemaphores = wait_semaphores;
-  submit_info.pWaitDstStageMask = wait_stages;
+  submit_info.waitSemaphoreCount = 1 + generated_count;
+  submit_info.pWaitSemaphores = wait_semaphores.data();
+  submit_info.pWaitDstStageMask = wait_stages.data();
   submit_info.commandBufferCount = command_buffer_count;
   submit_info.pCommandBuffers = command_buffers;
-  submit_info.signalSemaphoreCount = frame_generated ? 2 : 1;
-  submit_info.pSignalSemaphores = signal_semaphores;
+  submit_info.signalSemaphoreCount = 1 + generated_count;
+  submit_info.pSignalSemaphores = signal_semaphores.data();
   VkFence paint_fence = VK_NULL_HANDLE;
   {
     VulkanSubmissionTracker::FenceAcquisition fence_acqusition(
@@ -4530,7 +5157,24 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     }
   }
 
-  auto present_image = [&](uint32_t image_index, VkSemaphore wait_semaphore) {
+  uint64_t last_present_id = 0;
+  uint64_t last_present_queued_us = 0;
+  // A new real frame (not a repaint of the same guest output) is measured.
+  const bool measure_latency = guest_output_refresh_serial &&
+                               guest_output_refresh_serial != latency_.measured_serial &&
+                               guest_output_input_us && guest_output_input_us <= guest_output_refresh_us;
+  const uint64_t paint_us = measure_latency ? latency_paint_start_us : 0;
+  ReflexUpdate();
+  const bool reflex = paint_context_.reflex_swapchain != VK_NULL_HANDLE;
+  // Reflex: the real image of guest frame F is presented with ID
+  // F * kReflexPresentIdStride, which its markers carry, and generated ones
+  // just before it. IDs must grow, so a repaint of the same frame (or one
+  // overtaken by the UI's own paints) takes the next free ID unmarked.
+  const uint64_t reflex_present_id =
+      reflex ? guest_output_reflex_frame * kReflexPresentIdStride : 0;
+  // `wanted_id`: the ID to give when free (0: the next one).
+  auto present_image = [&](uint32_t image_index, VkSemaphore wait_semaphore,
+                           uint64_t wanted_id) {
     VkPresentInfoKHR present_info;
     present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     present_info.pNext = nullptr;
@@ -4544,12 +5188,25 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     VkPresentIdKHR present_id_info = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
     uint64_t present_id = 0;
     const VulkanDevice::Properties& device_properties = vulkan_device_->properties();
-    if (device_properties.presentId && device_properties.presentWait &&
-        REXCVAR_GET(vulkan_present_wait)) {
-      present_id = ++paint_context_.swapchain_last_present_id;
+    // IDs go on every present where present wait exists, for the latency
+    // measurement (and VK_NV_low_latency2); only vulkan_present_wait waits.
+    const bool present_wait = device_properties.presentId && device_properties.presentWait;
+    const bool present_ids = present_wait || reflex;
+    const uint64_t previous_present_id = paint_context_.swapchain_last_present_id;
+    bool reflex_marked = false;
+    if (present_ids) {
+      if (present_wait) {
+        PollLatencyShown();
+      }
+      present_id = std::max(wanted_id, previous_present_id + 1);
+      paint_context_.swapchain_last_present_id = present_id;
       present_id_info.swapchainCount = 1;
       present_id_info.pPresentIds = &present_id;
       present_info.pNext = &present_id_info;
+      reflex_marked = reflex && wanted_id && present_id == reflex_present_id;
+    }
+    if (reflex_marked) {
+      ReflexMark(VK_LATENCY_MARKER_PRESENT_START_NV, guest_output_reflex_frame);
     }
     VkResult result;
     {
@@ -4567,52 +5224,121 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
                     plock_ms, p_ms, int32_t(result));
       }
     }
-    if (present_id > 1 && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
+    if (reflex_marked) {
+      ReflexMark(VK_LATENCY_MARKER_PRESENT_END_NV, guest_output_reflex_frame);
+    }
+    last_present_id = present_id;
+    last_present_queued_us = rex::latency::NowUs();
+    if (present_wait && previous_present_id && REXCVAR_GET(vulkan_present_wait) &&
+        (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
       // At most one present in flight: the previous one must have reached the
       // display before the next frame is painted. With frame generation this
       // also spaces the two presents of a paint by a refresh under FIFO.
-      dfn.vkWaitForPresentKHR(vulkan_device_->device(), paint_context_.swapchain, present_id - 1,
-                              UINT64_C(50000000));
+      if (dfn.vkWaitForPresentKHR(vulkan_device_->device(), paint_context_.swapchain,
+                                  previous_present_id, UINT64_C(50000000)) == VK_SUCCESS) {
+        PollLatencyShown();
+      }
     }
     return result;
   };
   VkResult present_result;
   if (frame_generated) {
     // Present in strict vkAcquireNextImageKHR order: swapchain_image_index (1st acquired,
-    // holding the generated frame) first, then generated_image_index (2nd acquired,
-    // holding the real frame) half a real frame later.
-    const auto generated_time = std::chrono::steady_clock::now();
-    present_result = present_image(swapchain_image_index, present_semaphore);
-    if (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR) {
+    // holding generated frame 0), generated_image_indices[0..generated_count-2] (remaining
+    // generated frames), then generated_image_indices[generated_count-1] (last acquired,
+    // holding the real frame), each spaced by a share of a real frame.
+    const float step_ms = std::clamp(
+        frame_generation_.interval_ms / float(generated_count + 1), 2.0f, 25.0f);
+    const double refresh_hz = paint_context_.display_refresh_hz > 1.0
+                                  ? paint_context_.display_refresh_hz
+                                  : REXCVAR_GET(video_mode_refresh_rate);
+    const double refresh_ms = refresh_hz > 1.0 ? 1000.0 / refresh_hz : 0.0;
+    const double refreshes =
+        paint_context_.swapchain_is_fifo && refresh_ms > 0.0
+            ? std::floor(step_ms / refresh_ms + 0.5)
+            : 0.0;
+    if (refreshes >= 1.0) {
+      paint_context_.submission_tracker.AwaitSubmissionCompletion(
+          paint_context_.submission_tracker.GetCurrentSubmission() - 1);
+    }
+    const auto first_time = std::chrono::steady_clock::now();
+    auto previous_time = first_time;
+    for (uint32_t k = 0; k <= generated_count; ++k) {
+      if (k) {
+        if (!paint_context_.swapchain_is_fifo) {
+          // Without FIFO, wait until the GPU completes the combined submit on the
+          // first step so the generated frame scans out before pacing subsequent
+          // frames; otherwise IMMEDIATE mode collapses flips onto one refresh.
+          if (k == 1 && paint_fence != VK_NULL_HANDLE) {
+            dfn.vkWaitForFences(vulkan_device_->device(), 1, &paint_fence, VK_TRUE,
+                                UINT64_C(50000000));
+            const auto gpu_done_time = std::chrono::steady_clock::now();
+            const float wait_ms =
+                std::chrono::duration<float, std::milli>(gpu_done_time - first_time).count();
+            const float sleep_ms =
+                std::clamp(std::min(step_ms, frame_generation_.interval_ms - wait_ms), 2.0f,
+                           step_ms);
+            std::this_thread::sleep_until(
+                gpu_done_time + std::chrono::microseconds(int64_t(sleep_ms * 1000.0f)));
+          } else {
+            std::this_thread::sleep_until(
+                previous_time + std::chrono::microseconds(int64_t(step_ms * 1000.0f)));
+          }
+        } else if (refreshes >= 1.0) {
+          rex::thread::SleepUntil(
+              previous_time +
+                  std::chrono::microseconds(int64_t(refreshes * refresh_ms * 1000.0)),
+              std::chrono::microseconds(300));
+        }
+        previous_time = std::chrono::steady_clock::now();
+      }
+      const uint32_t img_idx = (k == 0) ? swapchain_image_index : generated_image_indices[k - 1];
+      const VkSemaphore img_sem =
+          (k == 0) ? present_semaphore : generated_present_semaphores[k - 1];
+      if (k == generated_count) {
+        frame_generation_.gap_ms_sum +=
+            std::chrono::duration<double, std::milli>(previous_time - first_time).count() /
+            double(generated_count);
+        present_result = present_image(img_idx, img_sem, reflex_present_id);
+        break;
+      }
+      present_result = present_image(
+          img_idx, img_sem,
+          reflex_present_id ? reflex_present_id - generated_count + k : 0);
+      if (present_result != VK_SUCCESS && present_result != VK_SUBOPTIMAL_KHR) {
+        break;
+      }
       ++frame_generation_.total_generated_presents;
       NoteFrameGenerationPresent(true);
-      if (!paint_context_.swapchain_is_fifo) {
-        // Without FIFO, wait until the GPU completes the combined submit so
-        // the generated frame actually scans out before pacing the real frame
-        // half a frame later; otherwise both semaphores signal together and
-        // IMMEDIATE mode drops the generated frame before scanout.
-        if (paint_fence != VK_NULL_HANDLE) {
-          dfn.vkWaitForFences(vulkan_device_->device(), 1, &paint_fence, VK_TRUE,
-                              UINT64_C(50000000));
-        }
-        const auto gpu_done_time = std::chrono::steady_clock::now();
-        const float wait_ms =
-            std::chrono::duration<float, std::milli>(gpu_done_time - generated_time).count();
-        const float half_ms = std::clamp(frame_generation_.interval_ms * 0.5f, 2.0f, 25.0f);
-        const float sleep_ms =
-            std::clamp(std::min(half_ms, frame_generation_.interval_ms - wait_ms), 2.0f, half_ms);
-        std::this_thread::sleep_until(
-            gpu_done_time + std::chrono::microseconds(int64_t(sleep_ms * 1000.0f)));
-      }
-      frame_generation_.gap_ms_sum += std::chrono::duration<double, std::milli>(
-                                          std::chrono::steady_clock::now() - generated_time)
-                                          .count();
-      present_result = present_image(generated_image_index, generated_present_semaphore);
     }
   } else {
-    present_result = present_image(swapchain_image_index, present_semaphore);
+    present_result = present_image(swapchain_image_index, present_semaphore, reflex_present_id);
   }
   if (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR) {
+    if (measure_latency) {
+      latency_.measured_serial = guest_output_refresh_serial;
+      LatencyState& state = latency_;
+      if (state.pending_count == state.pending.size()) {
+        state.pending_first = (state.pending_first + 1) % state.pending.size();
+        --state.pending_count;
+      }
+      LatencyFrame& frame =
+          state.pending[(state.pending_first + state.pending_count++) % state.pending.size()];
+      frame.present_id = last_present_id;
+      frame.input_us = guest_output_input_us;
+      frame.refresh_us = guest_output_refresh_us;
+      frame.paint_us = std::max(paint_us, guest_output_refresh_us);
+      // When the real frame was queued, before any wait for an earlier one.
+      frame.queued_us = last_present_queued_us ? last_present_queued_us : rex::latency::NowUs();
+      ++state.frames;
+      state.input_to_refresh += double(frame.refresh_us - frame.input_us);
+      state.refresh_to_paint += double(frame.paint_us - frame.refresh_us);
+      state.paint_to_queued += double(frame.queued_us - frame.paint_us);
+      if (!frame.present_id) {
+        state.pending_count = 0;  // nothing to poll without present ids
+      }
+      CloseLatencyWindow();
+    }
     ++frame_generation_.total_real_presents;
     if (paint_context_.swapchain_frame_generation) {
       NoteFrameGenerationPresent(false);
@@ -4724,6 +5450,9 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
         guest_output_paint_push_constant_range_ffx.size = sizeof(FsrRcasConstants);
         break;
 #endif
+      case kGuestOutputPaintPipelineLayoutIndexGsr:
+        guest_output_paint_push_constant_range_ffx.size = sizeof(GsrConstants);
+        break;
       case kGuestOutputPaintPipelineLayoutIndexHdr:
         guest_output_paint_push_constant_range_ffx.size = sizeof(HdrOutputConstants);
         break;
@@ -4733,6 +5462,16 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
     }
     guest_output_paint_pipeline_layout_create_info.pushConstantRangeCount =
         1 + uint32_t(guest_output_paint_push_constant_range_ffx.size != 0);
+    // The HDR output also reads the scene's luminance (set 1, the same
+    // layout: present_hdr_scene).
+    const VkDescriptorSetLayout hdr_set_layouts[2] = {
+        guest_output_paint_image_descriptor_set_layout_,
+        guest_output_paint_image_descriptor_set_layout_};
+    const bool hdr_layout =
+        GuestOutputPaintPipelineLayoutIndex(i) == kGuestOutputPaintPipelineLayoutIndexHdr;
+    guest_output_paint_pipeline_layout_create_info.setLayoutCount = hdr_layout ? 2 : 1;
+    guest_output_paint_pipeline_layout_create_info.pSetLayouts =
+        hdr_layout ? hdr_set_layouts : &guest_output_paint_image_descriptor_set_layout_;
     if (dfn.vkCreatePipelineLayout(device, &guest_output_paint_pipeline_layout_create_info, nullptr,
                                    &guest_output_paint_pipeline_layouts_[i]) != VK_SUCCESS) {
       REXLOG_ERROR(
@@ -4800,12 +5539,22 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
         shader_module_create_info.pCode = shaders::guest_output_ffx_fsr_rcas_dither_ps;
         break;
 #endif
+      case GuestOutputPaintEffect::kGsr:
+        shader_module_create_info.codeSize = sizeof(shaders::guest_output_gsr_ps);
+        shader_module_create_info.pCode = shaders::guest_output_gsr_ps;
+        break;
       default:
         // Not supported by this implementation.
         continue;
     }
     if (dfn.vkCreateShaderModule(device, &shader_module_create_info, nullptr,
                                  &guest_output_paint_fs_[i]) != VK_SUCCESS) {
+      // GSR is optional: without it present_effect gsr is bilinear.
+      if (GuestOutputPaintEffect(i) == GuestOutputPaintEffect::kGsr) {
+        REXLOG_WARN("VulkanPresenter: Failed to create the Snapdragon GSR shader module");
+        guest_output_paint_fs_[i] = VK_NULL_HANDLE;
+        continue;
+      }
       REXLOG_ERROR(
           "VulkanPresenter: Failed to create the guest output painting shader "
           "module for effect {}",
@@ -4887,6 +5636,12 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
     VkPipeline guest_output_paint_intermediate_pipeline = CreateGuestOutputPaintPipeline(
         GuestOutputPaintEffect(i), guest_output_intermediate_render_pass_);
     if (guest_output_paint_intermediate_pipeline == VK_NULL_HANDLE) {
+      // Without its module SupportsGsr is false and gsr is bilinear.
+      if (GuestOutputPaintEffect(i) == GuestOutputPaintEffect::kGsr) {
+        REXLOG_WARN("VulkanPresenter: Failed to create the Snapdragon GSR pipeline");
+        util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device, guest_output_paint_fs_[i]);
+        continue;
+      }
       return false;
     }
     paint_context_.guest_output_paint_pipelines[i].intermediate_pipeline =
@@ -4989,6 +5744,23 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
     }
   }
   SetAvailableUpscalers(std::move(available_up_ids));
+
+  // Reflex: one presenter takes the title's frame events.
+  if (vulkan_device_->extensions().ext_NV_low_latency2 && vulkan_device_->properties().presentId) {
+    VkSemaphoreTypeCreateInfo semaphore_type = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    semaphore_type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    semaphore_type.initialValue = 0;
+    VkSemaphoreCreateInfo semaphore_info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    semaphore_info.pNext = &semaphore_type;
+    VulkanPresenter* expected = nullptr;
+    if (vulkan_device_->functions().vkCreateSemaphore(vulkan_device_->device(), &semaphore_info,
+                                                     nullptr, &reflex_.semaphore) == VK_SUCCESS &&
+        reflex_presenter_.compare_exchange_strong(expected, this)) {
+      rex::latency::frame_hook.store(&ReflexFrameHook, std::memory_order_release);
+      reflex_available.store(true, std::memory_order_relaxed);
+      REXLOG_INFO("VulkanPresenter: NVIDIA Reflex (VK_NV_low_latency2) available");
+    }
+  }
 
   return InitializeCommonSurfaceIndependent();
 }

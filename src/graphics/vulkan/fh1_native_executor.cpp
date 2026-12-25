@@ -4,6 +4,7 @@
 #include <unordered_set>
 #include <mutex>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -86,6 +87,24 @@ REXCVAR_DEFINE_INT32(fh1_native_stats_frames, 600, "GPU",
 REXCVAR_DEFINE_BOOL(fh1_shared_depth_alias, true, "GPU",
                     "Share the base-0 half-pitch 4x depth image when draw inputs allow it")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(fh1_hud_pass, "fh1", "GPU",
+                      "How the HUD pass is recognised, for the pre-HUD scene copy (temporal "
+                      "upscalers, frame generation, scene-only post): fh1 (a "
+                      "2_10_10_10_AS_10_10_10_10 target over the scene's 2_10_10_10 front "
+                      "buffer) or fm3 (an 8_8_8_8 target at the base of the float "
+                      "2_10_10_10 scene, after it)")
+    .allowed({"fh1", "fm3"})
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(fh1_hud_unblend_opaque, 0.9, "GPU",
+                      "fh1_hud_pass fm3: the HUD coverage from which the scene under the HUD is "
+                      "not recovered from the 8-bit layer but filled from nearby pixels")
+    .range(0.05, 1.0)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(fh1_hud_scene_pixel_shader, "", "GPU",
+                      "fh1_hud_pass fm3: the guest pixel shader (16 hex digits) of the draw that "
+                      "puts the scene under the already drawn HUD; the HUD layer is copied just "
+                      "before it, and the swap takes the HUD off the frame with it")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(fh1_surface_format_list, true, "GPU",
                     "Chain VkImageFormatListCreateInfo onto mutable color render targets so "
                     "RADV DCC and Adreno UBWC stay active when a uint alias view is needed")
@@ -139,6 +158,29 @@ REXCVAR_DECLARE(bool, fh1_texture_reload_probe);
 REXCVAR_DEFINE_BOOL(fh1_readback_small_float_resolves, true, "GPU",
                     "Read completed 32_FLOAT resolves of 4 KB or less back to guest RAM for "
                     "the title's CPU auto exposure")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(fh1_readback_resolve_sizes, "", "GPU",
+                      "Color resolves of these sizes, as <width>x<height>[,...], are read back "
+                      "to guest RAM before the next CPU-visible fence: images the title's CPU "
+                      "code reads right after rendering them (FM3's road strips, 32x512)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(fh1_readback_enclosing_sizes, "", "GPU",
+                      "Color resolves of these sizes (<width>x<height>[,...]) are read back, "
+                      "and so are later resolves into their range: images the title builds "
+                      "from strips and regions resolved into tile positions inside them, then "
+                      "reads on the CPU (FM3's car liveries, 2048x2048 and 1024x1024)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(fh1_readback_enclosing_frames, 600, "GPU",
+                     "fh1_readback_enclosing_sizes: drop a declared range after this many "
+                     "frames without a resolve into it")
+    .range(1, 1000000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(fh1_readback_resolve_quiet_frames, 0, "GPU",
+                     "fh1_readback_resolve_sizes: read a resolve back only if nothing was "
+                     "resolved to its address in this many frames before (0: always). Each "
+                     "readback waits for the GPU at the next fence; FM3's CPU reads its road "
+                     "strips at a track load, not when the race renders them again")
+    .range(0, 1000000)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(fh1_debug_resolve_textures_only, false, "GPU",
                     "Diagnostics (renders wrong where guest memory is read): a resolve with a "
@@ -653,6 +695,7 @@ void Fh1NativeExecutor::Shutdown() {
   for (auto& [packed, surface] : surfaces_) DestroySurface(surface);
   surfaces_.clear();
   DestroyHudSnapshot();
+  DestroyHudUnblendPipeline();
   DestroyHudTransmittance();
   DestroyCamera();
   DestroyOcclusion();
@@ -2293,6 +2336,7 @@ void Fh1NativeExecutor::PrepareTargets(const Fh1DrawInfo& draw) {
   if (!initialized_) return;
   native_3d_skip_draw_ = false;
   native_hud_transmittance_draw_ = false;
+  fm3_scene_composite_draw_ = false;
   if (native_3d_bypass_frame_) {
     if (ShouldSkipDrawForNative3dBypass(draw.memexport, draw.rasterization_done,
                                         draw.occlusion_query_active)) {
@@ -2322,7 +2366,7 @@ void Fh1NativeExecutor::PrepareTargets(const Fh1DrawInfo& draw) {
       depth_control.zfunc != xenos::CompareFunction::kAlways &&
       depth_control.zfunc != xenos::CompareFunction::kNever;
   const auto window = register_file_.Get<reg::PA_SC_WINDOW_OFFSET>();
-  const bool untile_shifted = untile_height_ &&
+  const bool untile_shifted = UntileSurface() &&
       (window.window_x_offset || window.window_y_offset);
   if (enabled && !single_sample_msaa_ && !two_sample_msaa_ && !untile_shifted &&
       !draw.memexport && !draw.occlusion_query_active && !reads_depth &&
@@ -3384,6 +3428,98 @@ void Fh1NativeExecutor::DumpResolveOutput(uint32_t address, uint32_t length) {
   dfn.vkFreeMemory(device, memory, nullptr);
 }
 
+bool Fh1NativeExecutor::IsReadbackResolveSize(uint32_t width, uint32_t height) {
+  const std::string sizes = REXCVAR_GET(fh1_readback_resolve_sizes);
+  if (sizes != readback_sizes_text_) {
+    readback_sizes_text_ = sizes;
+    readback_sizes_.clear();
+    size_t start = 0;
+    while (start < sizes.size()) {
+      size_t end = sizes.find(',', start);
+      if (end == std::string::npos) end = sizes.size();
+      uint32_t w = 0, h = 0;
+      if (std::sscanf(sizes.substr(start, end - start).c_str(), "%ux%u", &w, &h) == 2) {
+        readback_sizes_.push_back((uint64_t(w) << 32) | h);
+      }
+      start = end + 1;
+    }
+  }
+  const uint64_t size = (uint64_t(width) << 32) | height;
+  return std::find(readback_sizes_.begin(), readback_sizes_.end(), size) != readback_sizes_.end();
+}
+
+bool Fh1NativeExecutor::IsReadbackEnclosed(uint32_t image_base, uint32_t image_width,
+                                           uint32_t image_height, uint32_t extent_start,
+                                           uint32_t extent_length) {
+  const std::string sizes = REXCVAR_GET(fh1_readback_enclosing_sizes);
+  if (sizes != readback_enclosing_text_) {
+    readback_enclosing_text_ = sizes;
+    readback_enclosing_sizes_.clear();
+    readback_enclosings_.clear();
+    size_t start = 0;
+    while (start < sizes.size()) {
+      size_t end = sizes.find(',', start);
+      if (end == std::string::npos) end = sizes.size();
+      uint32_t w = 0, h = 0;
+      if (std::sscanf(sizes.substr(start, end - start).c_str(), "%ux%u", &w, &h) == 2) {
+        readback_enclosing_sizes_.push_back((uint64_t(w) << 32) | h);
+      }
+      start = end + 1;
+    }
+  }
+  if (readback_enclosing_sizes_.empty() || !extent_length) return false;
+  if (image_width >= 1024 && image_height >= 1024 && readback_enclosing_seen_.size() < 16 &&
+      readback_enclosing_seen_.insert(image_base).second) {
+    REXGPU_INFO("FH1 large resolve destination: {:08X} {}x{}, extent {:08X}+{:X}", image_base,
+                image_width, image_height, extent_start, extent_length);
+  }
+  const uint64_t expiry = uint64_t(REXCVAR_GET(fh1_readback_enclosing_frames));
+  std::erase_if(readback_enclosings_, [&](const ReadbackEnclosing& e) {
+    return frame_ > e.last_frame + expiry;
+  });
+  const uint64_t extent_end = uint64_t(extent_start) + extent_length;
+  // A resolve into a declared image: read back unless that image is
+  // rendered again and again (a render target, not a built texture).
+  for (ReadbackEnclosing& e : readback_enclosings_) {
+    if (extent_start >= e.address && extent_end <= uint64_t(e.address) + e.length &&
+        e.address != image_base) {
+      e.last_frame = frame_;
+      if (e.recurring) return false;
+      Count("resolve_readback_enclosed");
+      return true;
+    }
+  }
+  const uint64_t size = (uint64_t(image_width) << 32) | image_height;
+  if (std::find(readback_enclosing_sizes_.begin(), readback_enclosing_sizes_.end(), size) ==
+      readback_enclosing_sizes_.end()) {
+    return false;
+  }
+  // The image's own resolve (its base, or its first strip): declares it.
+  const uint32_t length = uint32_t(std::max<uint64_t>(extent_end, image_base) - image_base);
+  auto it = std::find_if(readback_enclosings_.begin(), readback_enclosings_.end(),
+                         [&](const ReadbackEnclosing& e) { return e.address == image_base; });
+  if (it == readback_enclosings_.end()) {
+    if (readback_enclosings_.size() >= 16) readback_enclosings_.erase(readback_enclosings_.begin());
+    readback_enclosings_.push_back({image_base, length, frame_, frame_, false});
+    REXGPU_INFO("FH1 resolve read back with what is resolved into it: {:08X} {}x{}", image_base,
+                image_width, image_height);
+  } else {
+    it->length = std::max(it->length, length);
+    // Declared again after the frames that build it: rendered every frame.
+    const int32_t quiet = REXCVAR_GET(fh1_readback_resolve_quiet_frames);
+    if (!it->recurring && quiet > 0 && frame_ > it->first_frame + 8 &&
+        frame_ <= it->last_frame + uint64_t(quiet)) {
+      it->recurring = true;
+      REXGPU_INFO("FH1 resolve {:08X} {}x{} is rendered again: not read back", image_base,
+                  image_width, image_height);
+    }
+    it->last_frame = frame_;
+    if (it->recurring) return false;
+  }
+  Count("resolve_readback_enclosing");
+  return true;
+}
+
 bool Fh1NativeExecutor::IsOneOffResolve(uint32_t address, uint32_t length) {
   // As the D3D12 executor: the first frames of each run of resolves to a new,
   // large range are read back (car thumbnails the game saves). So is a
@@ -3570,10 +3706,11 @@ void LogResolvedRangeAccess(void*, uint32_t physical_address, uint32_t length, b
 
 bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_length) {
   const RegisterFile& regs = register_file_;
+  if (hud_unblend_pending_) UnblendHudAtResolve();
   // Untiled tiling: a later tile's band is at its screen rows of the
   // surfaces, past the EDRAM rows its window offset maps it to.
   const uint32_t untile_band =
-      untile_height_ ? uint32_t(std::max(0, -int32_t(regs.Get<reg::PA_SC_WINDOW_OFFSET>()
+      UntileSurface() ? uint32_t(std::max(0, -int32_t(regs.Get<reg::PA_SC_WINDOW_OFFSET>()
                                                          .window_y_offset)))
                      : 0u;
   // UP-1.3: each predicated tile's resolve ends a band of the scene depth
@@ -3581,15 +3718,17 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
   // Untiled, the scene is whole at its first tile's resolve, before the
   // last band is copied down over it: the FR-3b occlusion grid reduces it
   // there (the camera copy still waits for the HUD).
-  if (camera_tracking_enabled_ && camera_scene_depth_valid_ && (!untile_height_ || !untile_band)) {
+  if (camera_tracking_enabled_ && camera_scene_depth_valid_ && (!UntileSurface() || !untile_band)) {
     const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
     const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
     const uint32_t msaa = uint32_t(surface_info.msaa_samples);
     if (MakeDepthKey(depth_info.depth_base, Fh1PitchTiles(surface_info.surface_pitch, msaa),
                      msaa, depth_info.depth_format)
             .Pack() == camera_scene_depth_) {
-      if (untile_height_) {
+      if (UntileSurface()) {
         ReduceOcclusionDepth();
+        // FM3 clears the scene depth at this resolve, before its HUD.
+        if (REXCVAR_GET(fh1_hud_pass) == "fm3") SnapshotCameraDepth(0);
       } else {
         SnapshotCameraDepth(uint32_t(
             std::max(0, -int32_t(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_y_offset))));
@@ -3792,6 +3931,30 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
         complete = false;
       }
     }
+    if (scene_copy_.base && !plan.copying_depth && x0 == 0 && y0 == 0 &&
+        plan.sources.size() == 1 && plan.sources[0].surface &&
+        plan.sources[0].surface->key.Pack() == plan.resolve_key.Pack()) {
+      Surface& surface = *plan.sources[0].surface;
+      const int32_t exp_bias = int32_t(int8_t((plan.dest_info >> 8) & 0xFF));
+      const uint32_t row_bytes = plan.dest_pitch * 4;
+      const uint32_t offset = resolve_info.copy_dest_base - scene_copy_.base;
+      if (surface.format == VK_FORMAT_R16G16B16A16_UNORM && scene_copy_.image &&
+          scene_copy_.layout && !offset) {
+        CopySceneForHost(surface, plan.sources[0].rect, scene_copy_.image, *scene_copy_.layout,
+                         0);
+        scene_copy_exp_bias_ = exp_bias;
+      } else if (surface.format == VK_FORMAT_R16G16B16A16_SFLOAT && scene_copy_.band_image &&
+                 scene_copy_.band_layout && (plan.dest_info & 7u) == 1u && row_bytes &&
+                 resolve_info.copy_dest_base >= scene_copy_.base && offset % row_bytes == 0 &&
+                 (offset / row_bytes) % 32 == 0 &&
+                 offset / row_bytes * scale_ < scene_copy_.height) {
+        // A band: its rows of the texture are 32-row aligned, so its offset
+        // is whole rows in the tiled layout too.
+        CopySceneForHost(surface, plan.sources[0].rect, scene_copy_.band_image,
+                         *scene_copy_.band_layout, offset / row_bytes * scale_);
+        scene_band_exp_bias_ = exp_bias;
+      }
+    }
     // One-off captures the CPU reads also need the guest layout at scale:
     // resolved again unscaled into the guest memory copy, from each guest
     // pixel's first host pixel, and read back. Small resolves also need an
@@ -3799,8 +3962,33 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
     // also read at guest size, and stale there it pins the exposure at its
     // daytime limit, overexposing the screen until about noon (#444).
     constexpr uint32_t kUnscaledCopyMaxLength = 4096;
+    bool listed = written_address && !plan.copying_depth &&
+                  IsReadbackResolveSize(uint32_t(plan.x1 - plan.x0), uint32_t(plan.y1 - plan.y0));
+    if (listed) {
+      // Frame + 1, so 0 is never resolved.
+      uint64_t& last = readback_size_frames_[extent_start];
+      const int32_t quiet = REXCVAR_GET(fh1_readback_resolve_quiet_frames);
+      const bool recent = last && quiet > 0 && frame_ + 1 <= last + uint64_t(quiet);
+      if (!last && readback_size_frames_.size() <= 256) {
+        REXGPU_INFO("FH1 resolve read back: {:08X}+{:X} {}x{} (address {})", extent_start,
+                    extent_length, plan.x1 - plan.x0, plan.y1 - plan.y0,
+                    readback_size_frames_.size());
+      }
+      last = frame_ + 1;
+      if (recent) {
+        listed = false;
+        Count("resolve_readback_recent");
+      }
+    }
+    if (written_address && !plan.copying_depth &&
+        IsReadbackEnclosed(resolve_info.copy_dest_base,
+                           resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5,
+                           resolve_info.copy_dest_coordinate_info.height_aligned_div_32 << 5,
+                           extent_start, extent_length)) {
+      listed = true;
+    }
     const bool one_off =
-        scale_ > 1 && written_address && IsOneOffResolve(extent_start, extent_length);
+        listed || (scale_ > 1 && written_address && IsOneOffResolve(extent_start, extent_length));
     bool unscaled_copy_complete = scale_ == 1 && complete;
     if (scale_ > 1 && written_address &&
         (one_off || extent_length <= kUnscaledCopyMaxLength)) {
@@ -3823,7 +4011,11 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
       }
       if (unscaled_complete && one_off) QueueResolveReadback(extent_start, extent_length);
       unscaled_copy_complete = complete && unscaled_complete;
+    } else if (listed && complete) {
+      // Unscaled, the resolve already wrote the guest layout.
+      QueueResolveReadback(extent_start, extent_length);
     }
+
     // GPU validity tracking preserves this resolve, but CPU exposure reads
     // still need its bytes in guest RAM (seen at lr 830A4880 on Apple silicon).
     if (written_address && unscaled_copy_complete && extent_length &&
@@ -3881,7 +4073,7 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
     const auto window = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
     const bool shared = REXCVAR_GET(fh1_shared_depth_alias) &&
         !single_sample_msaa_ && !two_sample_msaa_ &&
-        (!untile_height_ || (!window.window_x_offset && !window.window_y_offset)) && key.is_depth &&
+        (!UntileSurface() || (!window.window_x_offset && !window.window_y_offset)) && key.is_depth &&
         key.base_tiles == 0 && key.pitch_tiles == 16 &&
         key.msaa == uint32_t(xenos::MsaaSamples::k4X) &&
         key.format == uint32_t(xenos::DepthRenderTargetFormat::kD24FS8);
@@ -3954,6 +4146,9 @@ void Fh1NativeExecutor::OnSwap(uint64_t frame) {
   BeginInspection();
   hud_snapshot_ready_ = hud_snapshot_taken_;
   hud_snapshot_taken_ = false;
+  hud_unblend_ready_ = hud_unblend_done_;
+  hud_unblend_done_ = false;
+  hud_unblend_pending_ = false;
   hud_scene_base_ = UINT32_MAX;
   hud_transmittance_ready_ = hud_transmittance_has_draws_;
   hud_transmittance_has_draws_ = false;
@@ -3988,6 +4183,7 @@ void Fh1NativeExecutor::OnSwap(uint64_t frame) {
   }
   native_3d_skip_draw_ = false;
   native_hud_transmittance_draw_ = false;
+  fm3_scene_composite_draw_ = false;
   camera_depth_rows_ready_ = camera_depth_rows_;
   camera_depth_rows_ = 0;
   FinishCameraFrame();
@@ -4028,44 +4224,100 @@ bool Fh1NativeExecutor::IsHudTarget() const {
   if (!initialized_) return false;
   const auto color_info =
       register_file_.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
-  return color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10 &&
-         color_info.color_base == hud_scene_base_;
+  const auto hud_format = REXCVAR_GET(fh1_hud_pass) == "fm3"
+                              ? xenos::ColorRenderTargetFormat::k_8_8_8_8
+                              : xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10;
+  return color_info.color_format == hud_format && color_info.color_base == hud_scene_base_;
 }
 
 void Fh1NativeExecutor::MaybeSnapshotBeforeHud(const Fh1DrawInfo& draw) {
   NoteCameraDraw(draw);
   hud_draw_ = false;
+  fm3_scene_composite_draw_ = false;
   if (!initialized_ || draw.memexport || !draw.rasterization_done ||
       !(draw.normalized_color_mask & 0xF)) {
     return;
   }
   const auto color_info =
       register_file_.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
-  if (color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10) {
-    // FH1 composites the scene into the front buffer last in this format.
-    hud_scene_base_ = color_info.color_base;
-    return;
+  const bool fm3_hud_mode = (REXCVAR_GET(fh1_hud_pass) == "fm3");
+  if (fm3_hud_mode) {
+    // FM3 draws its scene in float 2_10_10_10 (shown as 16_16_16_16 for
+    // blending), runs its post passes, and draws the HUD last in 8_8_8_8 at
+    // the scene's base over the post's output.
+    if (color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT ||
+        color_info.color_format ==
+            xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) {
+      if (draw_uses_camera_matrix_) hud_scene_base_ = color_info.color_base;
+      return;
+    }
+    const std::string& listed_fm3 = REXCVAR_GET(fh1_hud_scene_pixel_shader);
+    const bool is_fm3_scene_composite =
+        draw.pixel_shader && !listed_fm3.empty() &&
+        std::strtoull(listed_fm3.c_str(), nullptr, 16) == draw.pixel_shader->ucode_data_hash();
+    if (color_info.color_format != xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
+        (!native_3d_bypass_frame_ && !is_fm3_scene_composite &&
+         color_info.color_base != hud_scene_base_)) {
+      return;
+    }
+  } else {
+    if (color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10) {
+      // FH1 composites the scene into the front buffer last in this format.
+      hud_scene_base_ = color_info.color_base;
+      return;
+    }
+    if (color_info.color_format != xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10 ||
+        color_info.color_base != hud_scene_base_) {
+      return;
+    }
   }
-  if (color_info.color_format != xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10 ||
-      color_info.color_base != hud_scene_base_) {
+  if (fm3_hud_mode) {
+    // FM3 draws its HUD on a cleared target, then the scene under it with
+    // one draw (blending by one minus the HUD's coverage): the HUD layer
+    // before that draw is the copy, which UnblendHudAtResolve takes off the
+    // frame. The scene's depth was copied at its resolve.
+    const std::string& listed = REXCVAR_GET(fh1_hud_scene_pixel_shader);
+    if (draw.pixel_shader && !listed.empty() &&
+        std::strtoull(listed.c_str(), nullptr, 16) == draw.pixel_shader->ucode_data_hash()) {
+      const auto surface_info = register_file_.Get<reg::RB_SURFACE_INFO>();
+      const uint32_t msaa = uint32_t(surface_info.msaa_samples);
+      Surface* hud_surface = FindSurface(MakeColorKey(
+          color_info.color_base, Fh1PitchTiles(surface_info.surface_pitch, msaa), msaa,
+          color_info.color_format).Pack());
+      SnapshotHudScene(hud_surface);
+      if (hud_snapshot_taken_) {
+        ResolveFm3HudToTransmittance(hud_surface);
+        hud_unblend_pending_ = !native_3d_bypass_frame_;
+      }
+      if (native_3d_bypass_frame_) {
+        fm3_scene_composite_draw_ = true;
+      }
+      return;
+    }
+    hud_draw_ = true;
     return;
   }
   hud_draw_ = true;
   // Untiled, the scene depth is whole by the HUD.
   if (untile_height_) SnapshotCameraDepth(0);
-  if (!hud_snapshot_enabled_ || hud_snapshot_taken_) return;
-  hud_snapshot_taken_ = true;
   const auto surface_info = register_file_.Get<reg::RB_SURFACE_INFO>();
   const uint32_t msaa = uint32_t(surface_info.msaa_samples);
   // The HUD's view shares the scene's surface.
-  Surface* surface = FindSurface(MakeColorKey(color_info.color_base,
-                                              Fh1PitchTiles(surface_info.surface_pitch, msaa),
-                                              msaa, color_info.color_format)
-                                     .Pack());
-  if (!surface || surface->samples != 1) {
-    hud_snapshot_taken_ = false;
+  SnapshotHudScene(FindSurface(MakeColorKey(color_info.color_base,
+                                            Fh1PitchTiles(surface_info.surface_pitch, msaa),
+                                            msaa, color_info.color_format)
+                                   .Pack()));
+}
+
+void Fh1NativeExecutor::SnapshotHudScene(Surface* surface) {
+  // FM3's HUD layer may be multisampled: the un-blend resolves it.
+  const bool fm3_hud_mode = (REXCVAR_GET(fh1_hud_pass) == "fm3");
+  const bool allow_bypass_snapshot = fm3_hud_mode && native_3d_bypass_frame_ && !native_full_bypass_frame_;
+  if ((!hud_snapshot_enabled_ && !allow_bypass_snapshot) || hud_snapshot_taken_ || !surface ||
+      (surface->samples != 1 && !fm3_hud_mode)) {
     return;
   }
+  hud_snapshot_taken_ = true;
   const uint32_t width = surface->width * scale_;
   // The rows the image holds: on demand they may stop short of the period.
   const uint32_t height = surface->image_height * scale_;
@@ -4075,7 +4327,7 @@ void Fh1NativeExecutor::MaybeSnapshotBeforeHud(const Fh1DrawInfo& draw) {
   command_processor_.EndRenderPass();
   if (hud_snapshot_.image != VK_NULL_HANDLE &&
       (hud_snapshot_.width != width || hud_snapshot_.height != height ||
-       hud_snapshot_.format != surface->format)) {
+       hud_snapshot_.format != surface->format || hud_snapshot_.samples != surface->samples)) {
     // Earlier frames may still read it; only on a resolution change.
     command_processor_.Fh1AwaitAllQueueOperations();
     DestroyHudSnapshot();
@@ -4088,7 +4340,7 @@ void Fh1NativeExecutor::MaybeSnapshotBeforeHud(const Fh1DrawInfo& draw) {
     image_info.extent = {width, height, 1};
     image_info.mipLevels = 1;
     image_info.arrayLayers = 1;
-    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.samples = VkSampleCountFlagBits(surface->samples);
     image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
     image_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -4110,11 +4362,13 @@ void Fh1NativeExecutor::MaybeSnapshotBeforeHud(const Fh1DrawInfo& draw) {
       Skip("hud_snapshot_create");
       return;
     }
-    hud_snapshot_.key = surface->key;
+    hud_snapshot_.samples = surface->samples;
     hud_snapshot_.format = surface->format;
     hud_snapshot_.width = width;
     hud_snapshot_.height = height;
   }
+  // The image outlives the surface it was made for: same size, other key.
+  hud_snapshot_.key = surface->key;
   Transition(*surface, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
              VK_ACCESS_TRANSFER_READ_BIT);
   Transition(hud_snapshot_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -4130,9 +4384,56 @@ void Fh1NativeExecutor::MaybeSnapshotBeforeHud(const Fh1DrawInfo& draw) {
   Count("hud_snapshot");
 }
 
+void Fh1NativeExecutor::CopySceneForHost(Surface& surface, const Rect& rect, VkImage dest,
+                                          VkImageLayout& layout, uint32_t dest_row) {
+  if (surface.samples != 1) {
+    Count("scene_copy_samples");
+    return;
+  }
+  const uint32_t width = std::min(uint32_t(rect.right - rect.left) * scale_, scene_copy_.width);
+  const uint32_t height =
+      std::min(uint32_t(rect.bottom - rect.top) * scale_, scene_copy_.height - dest_row);
+  if (!width || !height) return;
+  Transition(surface, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+             VK_ACCESS_TRANSFER_READ_BIT);
+  const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  command_processor_.PushImageMemoryBarrier(
+      dest, range, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, layout,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  command_processor_.SubmitBarriers(true);
+  VkImageCopy region = {};
+  region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.dstSubresource = region.srcSubresource;
+  region.srcOffset = {int32_t(uint32_t(rect.left) * scale_), int32_t(uint32_t(rect.top) * scale_),
+                      0};
+  region.dstOffset = {0, int32_t(dest_row), 0};
+  region.extent = {width, height, 1};
+  command_processor_.deferred_command_buffer().CmdVkCopyImage(
+      surface.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dest,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
+  command_processor_.PushImageMemoryBarrier(
+      dest, range, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  Count(dest == scene_copy_.band_image ? "scene_band_copy" : "scene_copy");
+}
+
 VkImageView Fh1NativeExecutor::TakeHudSnapshot(uint32_t width, uint32_t height) {
   const bool ready = hud_snapshot_ready_;
   hud_snapshot_ready_ = false;
+  if (REXCVAR_GET(fh1_hud_pass) == "fm3") {
+    // The copy is FM3's HUD layer; the scene is what the un-blend made of it.
+    const bool unblended = hud_unblend_ready_;
+    hud_unblend_ready_ = false;
+    if (!ready || !unblended || hud_unblend_.view == VK_NULL_HANDLE ||
+        hud_unblend_.width < width || hud_unblend_.height < height) {
+      return VK_NULL_HANDLE;
+    }
+    TransitionForSampling(hud_unblend_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    return hud_unblend_.view;
+  }
   if (!ready || hud_snapshot_.view == VK_NULL_HANDLE || hud_snapshot_.width < width ||
       hud_snapshot_.height < height) {
     return VK_NULL_HANDLE;
@@ -4150,6 +4451,376 @@ void Fh1NativeExecutor::DestroyHudSnapshot() {
   if (hud_snapshot_.memory) dfn.vkFreeMemory(device, hud_snapshot_.memory, nullptr);
   hud_snapshot_ = Surface();
   hud_snapshot_ready_ = false;
+  DestroyHudUnblendImage();
+}
+
+void Fh1NativeExecutor::DestroyHudUnblendImage() {
+  const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+  const auto& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (hud_unblend_.view) dfn.vkDestroyImageView(device, hud_unblend_.view, nullptr);
+  if (hud_unblend_.image) dfn.vkDestroyImage(device, hud_unblend_.image, nullptr);
+  if (hud_unblend_.memory) dfn.vkFreeMemory(device, hud_unblend_.memory, nullptr);
+  hud_unblend_ = Surface();
+  hud_unblend_ready_ = false;
+  hud_unblend_done_ = false;
+}
+
+namespace {
+// fh1_hud_pass fm3. FM3 draws its HUD first, over a target cleared to 0, with
+// SRC_ALPHA / ONE_MINUS_SRC_ALPHA colour and ONE_MINUS_DST_ALPHA / ONE alpha:
+// a premultiplied HUD layer H with its coverage A. Its last draw puts the
+// scene S under it with ONE_MINUS_DST_ALPHA / ONE, so the frame is
+// F = S (1 - A) + H, and S = (F - H) / (1 - A), per sample. Under a nearly
+// opaque HUD the error grows as 1 / (1 - A) and the scene is unknown: there
+// the scene is filled from the nearest recovered pixels (text and needles are
+// a few pixels wide), so frame generation does not move a copy of the HUD with
+// the road. The swap's HUD mask still finds these pixels: they differ from
+// the frame.
+const char* const kHudUnblendSource = R"(
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(push_constant) uniform HudUnblendConstants {
+  uvec2 size;
+  float opaque;
+  // The host samples the guest's are in (2x MSAA on 4 host samples: 0 and 3).
+  uint sample_mask;
+} c;
+#if MULTISAMPLED
+layout(set = 0, binding = 0) uniform texture2DMS frame;
+layout(set = 0, binding = 1) uniform texture2DMS hud;
+#else
+layout(set = 0, binding = 0) uniform texture2D frame;
+layout(set = 0, binding = 1) uniform texture2D hud;
+#endif
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D scene;
+// The scene at a pixel, averaged over its samples the HUD leaves recoverable;
+// returns how many those are.
+float Recover(ivec2 pixel, out vec3 s) {
+  s = vec3(0.0);
+  float count = 0.0;
+#if MULTISAMPLED
+  for (int i = 0; i < 4; ++i) {
+    if ((c.sample_mask & (1u << i)) == 0u) continue;
+    vec4 f = texelFetch(frame, pixel, i);
+    vec4 h = texelFetch(hud, pixel, i);
+#else
+  {
+    vec4 f = texelFetch(frame, pixel, 0);
+    vec4 h = texelFetch(hud, pixel, 0);
+#endif
+    if (h.a < c.opaque) {
+      s += clamp((f.rgb - h.rgb) / (1.0 - h.a), 0.0, 1.0);
+      count += 1.0;
+    }
+  }
+  if (count > 0.0) s /= count;
+  return count;
+}
+void main() {
+  ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(uvec2(pixel), c.size))) {
+    return;
+  }
+  if (c.opaque < 0.0) {
+    vec4 h_sum = vec4(0.0);
+    float h_cnt = 0.0;
+#if MULTISAMPLED
+    for (int i = 0; i < 4; ++i) {
+      if ((c.sample_mask & (1u << i)) == 0u) continue;
+      h_sum += texelFetch(hud, pixel, i);
+      h_cnt += 1.0;
+    }
+#else
+    h_sum = texelFetch(hud, pixel, 0);
+    h_cnt = 1.0;
+#endif
+    vec4 h = h_cnt > 0.0 ? (h_sum / h_cnt) : vec4(0.0);
+    imageStore(scene, pixel, vec4(h.rgb, clamp(1.0 - h.a, 0.0, 1.0)));
+    return;
+  }
+  vec3 s;
+  if (Recover(pixel, s) == 0.0) {
+    // The nearest ring, in steps of 2 pixels, with recovered pixels.
+    const ivec2 kDirections[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1),
+                                          ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1));
+    ivec2 last = ivec2(c.size) - 1;
+    vec3 sum = vec3(0.0);
+    float found = 0.0;
+    for (int radius = 2; radius <= 32 && found == 0.0; radius += 2) {
+      for (int d = 0; d < 8; ++d) {
+        vec3 neighbour;
+        if (Recover(clamp(pixel + kDirections[d] * radius, ivec2(0), last), neighbour) > 0.0) {
+          sum += neighbour;
+          found += 1.0;
+        }
+      }
+    }
+    s = found > 0.0 ? sum / found : vec3(0.0);
+  }
+  imageStore(scene, pixel, vec4(s, 1.0));
+}
+)";
+}  // namespace
+
+bool Fh1NativeExecutor::EnsureHudUnblendPipeline(bool multisampled) {
+  if (hud_unblend_pipelines_[multisampled] != VK_NULL_HANDLE) return true;
+  if (hud_unblend_failed_[multisampled]) return false;
+  hud_unblend_failed_[multisampled] = true;
+  const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+  const auto& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (hud_unblend_set_layout_ == VK_NULL_HANDLE) {
+    VkDescriptorSetLayoutBinding bindings[3] = {};
+    for (uint32_t i = 0; i < 3; ++i) {
+      bindings[i].binding = i;
+      bindings[i].descriptorType =
+          i == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      bindings[i].descriptorCount = 1;
+      bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo set_layout_info = {};
+    set_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    set_layout_info.bindingCount = 3;
+    set_layout_info.pBindings = bindings;
+    if (dfn.vkCreateDescriptorSetLayout(device, &set_layout_info, nullptr,
+                                        &hud_unblend_set_layout_) != VK_SUCCESS) {
+      return false;
+    }
+    VkPushConstantRange push_constant_range = {VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                               sizeof(uint32_t) * 4};
+    VkPipelineLayoutCreateInfo pipeline_layout_info = {};
+    pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipeline_layout_info.setLayoutCount = 1;
+    pipeline_layout_info.pSetLayouts = &hud_unblend_set_layout_;
+    pipeline_layout_info.pushConstantRangeCount = 1;
+    pipeline_layout_info.pPushConstantRanges = &push_constant_range;
+    if (dfn.vkCreatePipelineLayout(device, &pipeline_layout_info, nullptr,
+                                   &hud_unblend_pipeline_layout_) != VK_SUCCESS) {
+      return false;
+    }
+    const uint32_t set_count = uint32_t(hud_unblend_sets_.size());
+    VkDescriptorPoolSize pool_sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 * set_count},
+                                          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, set_count}};
+    VkDescriptorPoolCreateInfo pool_info = {};
+    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.maxSets = set_count;
+    pool_info.poolSizeCount = 2;
+    pool_info.pPoolSizes = pool_sizes;
+    if (dfn.vkCreateDescriptorPool(device, &pool_info, nullptr, &hud_unblend_descriptor_pool_) !=
+        VK_SUCCESS) {
+      return false;
+    }
+    std::array<VkDescriptorSetLayout, std::tuple_size_v<decltype(hud_unblend_sets_)>> layouts;
+    layouts.fill(hud_unblend_set_layout_);
+    VkDescriptorSetAllocateInfo set_info = {};
+    set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    set_info.descriptorPool = hud_unblend_descriptor_pool_;
+    set_info.descriptorSetCount = set_count;
+    set_info.pSetLayouts = layouts.data();
+    if (dfn.vkAllocateDescriptorSets(device, &set_info, hud_unblend_sets_.data()) != VK_SUCCESS) {
+      return false;
+    }
+  }
+  const std::string source = std::string(
+                                 "#version 450\n"
+                                 "#extension GL_EXT_samplerless_texture_functions : require\n"
+                                 "#define MULTISAMPLED ") +
+                             (multisampled ? "1" : "0") + "\n" + kHudUnblendSource;
+  std::vector<uint32_t> spirv;
+  std::string error;
+  if (!command_processor_.CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source, spirv, error)) {
+    REXGPU_WARN("Failed to compile the HUD un-blend shader: {}", error);
+    return false;
+  }
+  hud_unblend_pipelines_[multisampled] = ui::vulkan::util::CreateComputePipeline(
+      vulkan_device, hud_unblend_pipeline_layout_, spirv.data(), spirv.size() * sizeof(uint32_t));
+  if (hud_unblend_pipelines_[multisampled] == VK_NULL_HANDLE) return false;
+  hud_unblend_failed_[multisampled] = false;
+  return true;
+}
+
+void Fh1NativeExecutor::DestroyHudUnblendPipeline() {
+  const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+  const auto& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  for (VkPipeline& pipeline : hud_unblend_pipelines_) {
+    if (pipeline) dfn.vkDestroyPipeline(device, pipeline, nullptr);
+    pipeline = VK_NULL_HANDLE;
+  }
+  if (hud_unblend_descriptor_pool_) {
+    dfn.vkDestroyDescriptorPool(device, hud_unblend_descriptor_pool_, nullptr);
+  }
+  if (hud_unblend_pipeline_layout_) {
+    dfn.vkDestroyPipelineLayout(device, hud_unblend_pipeline_layout_, nullptr);
+  }
+  if (hud_unblend_set_layout_) {
+    dfn.vkDestroyDescriptorSetLayout(device, hud_unblend_set_layout_, nullptr);
+  }
+  hud_unblend_descriptor_pool_ = VK_NULL_HANDLE;
+  hud_unblend_pipeline_layout_ = VK_NULL_HANDLE;
+  hud_unblend_set_layout_ = VK_NULL_HANDLE;
+  hud_unblend_sets_ = {};
+}
+
+// The HUD pass's first resolve, after the draw that put the scene under the
+// HUD: its target holds the finished frame F.
+void Fh1NativeExecutor::UnblendHudAtResolve() {
+  hud_unblend_pending_ = false;
+  const RegisterFile& regs = register_file_;
+  if (regs.Get<reg::RB_COPY_CONTROL>().copy_src_select >= 4) return;  // depth
+  const auto color_info = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
+  const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  const uint32_t msaa = uint32_t(surface_info.msaa_samples);
+  const uint32_t packed = MakeColorKey(color_info.color_base,
+                                       Fh1PitchTiles(surface_info.surface_pitch, msaa), msaa,
+                                       color_info.color_format)
+                              .Pack();
+  Surface* frame = FindSurface(packed);
+  if (!frame || packed != hud_snapshot_.key.Pack() || frame->samples != hud_snapshot_.samples ||
+      frame->sampled_view == VK_NULL_HANDLE || hud_snapshot_.view == VK_NULL_HANDLE ||
+      !EnsureHudUnblendPipeline(frame->samples > 1)) {
+    Count("hud_unblend_skipped");
+    return;
+  }
+  const uint32_t width = hud_snapshot_.width;
+  const uint32_t height = std::min(hud_snapshot_.height, frame->image_height * scale_);
+  const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+  const auto& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  command_processor_.EndRenderPass();
+  if (hud_unblend_.image != VK_NULL_HANDLE &&
+      (hud_unblend_.width != hud_snapshot_.width || hud_unblend_.height != hud_snapshot_.height)) {
+    command_processor_.Fh1AwaitAllQueueOperations();
+    DestroyHudUnblendImage();
+  }
+  if (hud_unblend_.image == VK_NULL_HANDLE) {
+    VkImageCreateInfo image_info = {};
+    image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    image_info.extent = {hud_snapshot_.width, hud_snapshot_.height, 1};
+    image_info.mipLevels = 1;
+    image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!ui::vulkan::util::CreateDedicatedAllocationImage(
+            vulkan_device, image_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal,
+            hud_unblend_.image, hud_unblend_.memory)) {
+      hud_unblend_ = Surface();
+      Skip("hud_unblend_create");
+      return;
+    }
+    VkImageViewCreateInfo view_info = {};
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = hud_unblend_.image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = image_info.format;
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (dfn.vkCreateImageView(device, &view_info, nullptr, &hud_unblend_.view) != VK_SUCCESS) {
+      DestroyHudUnblendImage();
+      Skip("hud_unblend_create");
+      return;
+    }
+    hud_unblend_.format = image_info.format;
+    hud_unblend_.width = hud_snapshot_.width;
+    hud_unblend_.height = hud_snapshot_.height;
+    hud_unblend_.image_height = hud_snapshot_.height;
+  }
+  TransitionForSampling(*frame, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  TransitionForSampling(hud_snapshot_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  Transition(hud_unblend_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+             VK_ACCESS_SHADER_WRITE_BIT);
+  command_processor_.SubmitBarriers(true);
+  const VkDescriptorSet set = hud_unblend_sets_[(frame_ % 4u) * 2u];
+  const VkDescriptorImageInfo images[3] = {
+      {VK_NULL_HANDLE, frame->sampled_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {VK_NULL_HANDLE, hud_snapshot_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {VK_NULL_HANDLE, hud_unblend_.view, VK_IMAGE_LAYOUT_GENERAL},
+  };
+  VkWriteDescriptorSet writes[3] = {};
+  for (uint32_t i = 0; i < 3; ++i) {
+    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[i].dstSet = set;
+    writes[i].dstBinding = i;
+    writes[i].descriptorCount = 1;
+    writes[i].descriptorType =
+        i == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[i].pImageInfo = &images[i];
+  }
+  dfn.vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+  DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
+  command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                         hud_unblend_pipeline_layout_, 0, 1, &set, 0, nullptr);
+  struct {
+    uint32_t size[2];
+    float opaque;
+    uint32_t sample_mask;
+  } constants = {{width, height}, float(REXCVAR_GET(fh1_hud_unblend_opaque)),
+                 frame->key.msaa == uint32_t(xenos::MsaaSamples::k2X) && frame->samples == 4
+                     ? 0b1001u
+                     : (1u << frame->samples) - 1u};
+  command_buffer.CmdVkPushConstants(hud_unblend_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                    sizeof(constants), &constants);
+  command_processor_.BindExternalComputePipeline(hud_unblend_pipelines_[frame->samples > 1]);
+  command_buffer.CmdVkDispatch((width + 7) / 8, (height + 7) / 8, 1);
+  hud_unblend_done_ = true;
+  Count("hud_unblend");
+}
+
+void Fh1NativeExecutor::ResolveFm3HudToTransmittance(Surface* surface) {
+  if (!surface || hud_snapshot_.view == VK_NULL_HANDLE || hud_snapshot_.width == 0 ||
+      hud_snapshot_.height == 0 || !EnsureHudUnblendPipeline(hud_snapshot_.samples > 1) ||
+      !EnsureHudTransmittance(hud_snapshot_.width, hud_snapshot_.height)) {
+    return;
+  }
+  const uint32_t width = hud_snapshot_.width;
+  const uint32_t height = hud_snapshot_.height;
+  const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+  const auto& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  command_processor_.EndRenderPass();
+  TransitionForSampling(hud_snapshot_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  Transition(hud_transmittance_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+             VK_ACCESS_SHADER_WRITE_BIT);
+  command_processor_.SubmitBarriers(true);
+  const VkDescriptorSet set = hud_unblend_sets_[(frame_ % 4u) * 2u + 1u];
+  const VkDescriptorImageInfo images[3] = {
+      {VK_NULL_HANDLE, hud_snapshot_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {VK_NULL_HANDLE, hud_snapshot_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {VK_NULL_HANDLE, hud_transmittance_.view, VK_IMAGE_LAYOUT_GENERAL},
+  };
+  VkWriteDescriptorSet writes[3] = {};
+  for (uint32_t i = 0; i < 3; ++i) {
+    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[i].dstSet = set;
+    writes[i].dstBinding = i;
+    writes[i].descriptorCount = 1;
+    writes[i].descriptorType =
+        i == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[i].pImageInfo = &images[i];
+  }
+  dfn.vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+  DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
+  command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                         hud_unblend_pipeline_layout_, 0, 1, &set, 0, nullptr);
+  struct {
+    uint32_t size[2];
+    float opaque;
+    uint32_t sample_mask;
+  } constants = {{width, height}, -1.0f,
+                 hud_snapshot_.key.msaa == uint32_t(xenos::MsaaSamples::k2X) &&
+                         hud_snapshot_.samples == 4
+                     ? 0b1001u
+                     : (1u << hud_snapshot_.samples) - 1u};
+  command_buffer.CmdVkPushConstants(hud_unblend_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                    sizeof(constants), &constants);
+  command_processor_.BindExternalComputePipeline(hud_unblend_pipelines_[hud_snapshot_.samples > 1]);
+  command_buffer.CmdVkDispatch((width + 7) / 8, (height + 7) / 8, 1);
+  hud_transmittance_has_draws_ = true;
+  Count("fm3_hud_transmittance");
 }
 
 bool Fh1NativeExecutor::EnsureHudTransmittance(uint32_t width, uint32_t height) {
@@ -4176,7 +4847,7 @@ bool Fh1NativeExecutor::EnsureHudTransmittance(uint32_t width, uint32_t height) 
   image_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
   image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   if (!ui::vulkan::util::CreateDedicatedAllocationImage(
@@ -4379,6 +5050,19 @@ void Fh1NativeExecutor::LogStats(uint64_t frame) {
   if (!top.empty()) {
     REXGPU_INFO("FH1 native executor (Vulkan) renderings ended by other work, per frame: {}", top);
   }
+  // Cumulative shared-memory uploads by kind (as the D3D12 executor logs):
+  // requests that uploaded, page ranges, bytes, and bytes uploaded again
+  // within the same frame.
+  using Kind = SharedMemory::UploadKind;
+  const auto stats = [this](Kind kind) {
+    const SharedMemory::UploadStats& s = config_.memory->upload_stats(kind);
+    return fmt::format("{}/{}/{:.1f}MB (repeat {:.1f}MB)", s.requests, s.ranges,
+                       double(s.bytes) / 1048576.0, double(s.repeat_bytes) / 1048576.0);
+  };
+  REXGPU_INFO("Shared memory uploads since start: vertex {} index {} texture {} memexport {} "
+              "other {}",
+              stats(Kind::kVertex), stats(Kind::kIndex), stats(Kind::kTexture),
+              stats(Kind::kMemexport), stats(Kind::kOther));
 }
 
 uint32_t Fh1NativeExecutor::GpuBegin() {

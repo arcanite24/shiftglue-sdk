@@ -60,10 +60,12 @@ REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
                       "Guest output effect: bilinear, cas (sharpen, and resample when "
                       "downscaling), fsr (FSR 1 upscale with RCAS sharpening), fsr2, fsr3 and fsr4 "
                       "(temporal FSR through the FidelityFX runtime), dlss (DLSS through NGX), "
-                      "xess (Intel XeSS Vulkan), taa (built-in Karis-weighted TAA / TAA-U), "
+                      "xess (Intel XeSS Vulkan), gsr (Snapdragon GSR 1 upscale, Vulkan), "
+                      "taa (built-in Karis-weighted TAA / TAA-U), "
                       "sgsr2 (Qualcomm SGSR 2 mobile-tuned temporal AA / upscaler); "
                       "FSR 1 when the temporal upscaler is unavailable")
-    .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3", "fsr4", "dlss", "xess", "taa", "sgsr2"});
+    .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3", "fsr4", "dlss", "xess", "gsr", "taa",
+              "sgsr2"});
 
 REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
                       rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessDefault,
@@ -87,8 +89,9 @@ REXCVAR_DEFINE_STRING(
     "Temporal FSR quality mode: auto, nativeaa, quality, balanced, performance, ultra_performance")
     .allowed({"auto", "nativeaa", "quality", "balanced", "performance", "ultra_performance"});
 #else
-REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter", "Guest output effect: bilinear")
-    .allowed({"bilinear"});
+REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
+                      "Guest output effect: bilinear, gsr (Snapdragon GSR 1 upscale, Vulkan)")
+    .allowed({"bilinear", "gsr"});
 #endif
 
 REXCVAR_DEFINE_BOOL(present_dither, false, "UI/Presenter",
@@ -139,6 +142,9 @@ GuestOutputPaintConfig::Effect ParsePresentEffect(const std::string& effect_name
     return GuestOutputPaintConfig::Effect::kSgsr2;
   }
 #endif
+  if (lowered == "gsr") {
+    return GuestOutputPaintConfig::Effect::kGsr;
+  }
   return GuestOutputPaintConfig::Effect::kBilinear;
 }
 
@@ -1141,6 +1147,22 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
     }
   }
 #endif  // defined(REX_HAS_FIDELITYFX_SDK)
+
+  // Snapdragon GSR 1: one pass to the output size where it scales up; the
+  // bilinear stretch below takes a downscale, and what clamping leaves.
+  if (config.GetEffect() == GuestOutputPaintConfig::Effect::kGsr && SupportsGsr()) {
+    const std::pair<uint32_t, uint32_t> gsr_input_size =
+        flow.effect_count
+            ? flow.effect_output_sizes[flow.effect_count - 1]
+            : std::make_pair(properties.frontbuffer_width, properties.frontbuffer_height);
+    if (gsr_input_size.first < output_width_clamped ||
+        gsr_input_size.second < output_height_clamped) {
+      assert_true(flow.effect_count < flow.effects.size());
+      flow.effect_output_sizes[flow.effect_count] =
+          std::make_pair(output_width_clamped, output_height_clamped);
+      flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kGsr;
+    }
+  }
 
   std::pair<uint32_t, uint32_t>* last_pre_bilinear_effect_size =
       flow.effect_count ? &flow.effect_output_sizes[flow.effect_count - 1] : nullptr;
