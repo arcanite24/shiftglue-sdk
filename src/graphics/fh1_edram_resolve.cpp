@@ -120,6 +120,11 @@ bool Fh1PlanResolve(const RegisterFile& regs, const memory::Memory& memory,
         pack = 6;
         bpb_log2 = 0;
         break;
+      // FM4 resolves 2-channel 8_8 buffers from RGBA8 (pack=6, bpb_log2=1).
+      case xenos::TextureFormat::k_8_8:
+        pack = 6;
+        bpb_log2 = 1;
+        break;
       case xenos::TextureFormat::k_8_8_8_8:
         pack = 0;
         break;

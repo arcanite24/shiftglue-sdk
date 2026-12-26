@@ -310,14 +310,25 @@ void main(uint3 thread : SV_DispatchThreadID) {
     StoreWord(address, host_pixel,
               EndianSwap32((uint(q.x) & 0xFFFFu) | (uint(q.y) << 16u), endian));
   } else if (pack == 6u) {
-    // R8 texels share words. Atomics preserve both neighbouring texels and
-    // bytes outside a partial resolve, including when threads run concurrently.
-    // Endianness permutes the byte address within a 32-bit word.
-    uint byte_xor = endian == 1u ? 1u : (endian == 2u ? 3u : (endian == 3u ? 2u : 0u));
-    uint shift = ((address ^ byte_xor) & 3u) * 8u;
-    uint value = uint(saturate(color.r) * 255.0f + 0.5f);
-    fh1_memory.InterlockedAnd(address & ~3u, ~(255u << shift));
-    fh1_memory.InterlockedOr(address & ~3u, value << shift);
+    // Sub-32-bit texels (R8 when bpb_log2 == 0, RG8 when bpb_log2 == 1) share
+    // 32-bit words. Atomics preserve both neighbouring texels and bytes outside
+    // a partial resolve, including when threads run concurrently.
+    if (bpb_log2 == 1u) {
+      uint r = uint(saturate(color.r) * 255.0f + 0.5f);
+      uint g = uint(saturate(color.g) * 255.0f + 0.5f);
+      uint halfword = (endian == 1u || endian == 2u) ? ((r << 8u) | g) : (r | (g << 8u));
+      uint half_xor = (endian == 2u || endian == 3u) ? 2u : 0u;
+      uint shift = ((address ^ half_xor) & 2u) * 8u;
+      fh1_memory.InterlockedAnd(address & ~3u, ~(0xFFFFu << shift));
+      fh1_memory.InterlockedOr(address & ~3u, halfword << shift);
+    } else {
+      // Endianness permutes the byte address within a 32-bit word.
+      uint byte_xor = endian == 1u ? 1u : (endian == 2u ? 3u : (endian == 3u ? 2u : 0u));
+      uint shift = ((address ^ byte_xor) & 3u) * 8u;
+      uint value = uint(saturate(color.r) * 255.0f + 0.5f);
+      fh1_memory.InterlockedAnd(address & ~3u, ~(255u << shift));
+      fh1_memory.InterlockedOr(address & ~3u, value << shift);
+    }
   } else {
     uint2 words;
     if (pack == 5u) {
