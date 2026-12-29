@@ -5179,7 +5179,7 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
       native_compare_hud_wanted_ = (native_res.compare_mode == 4u || native_res.compare_mode == 5u);
       const VkImageView compare_xenos_view =
           (native_res.compare_mode == 4u || native_res.compare_mode == 5u)
-              ? hud_trans_view
+              ? (hud_trans_view != VK_NULL_HANDLE ? hud_trans_view : swap_texture_view)
               : ((native_res.compare_mode >= 2u && hud_snapshot_view != VK_NULL_HANDLE)
                      ? hud_snapshot_view
                      : swap_texture_view);
