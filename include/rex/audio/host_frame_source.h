@@ -50,6 +50,12 @@ class HostFrameSource {
   virtual void GuestBlockBegin() {}
   virtual void GuestBlockEnd() {}
 
+  /// Optional in-place filter invoked immediately before the guest frame
+  /// (kRenderFrameWords big-endian planar float words) is submitted to the
+  /// host audio driver. Enables additive stereo mixing of native engine audio
+  /// onto FL/FR while preserving guest 6ch UI4/VO/countdown audio.
+  virtual void FilterGuestFrame(uint32_t* frame) { (void)frame; }
+
   /// A frame the guest submitted for the client (kRenderFrameWords words in
   /// guest memory, big-endian).
   virtual void ObserveGuestFrame(const uint32_t* frame) { (void)frame; }

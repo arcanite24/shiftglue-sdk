@@ -363,6 +363,9 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   if (index >= kMaximumClientCount || !clients_[index].in_use || !clients_[index].driver) {
     return;
   }
+  if (HostFrameSource* source = clients_[index].host_source) {
+    source->FilterGuestFrame(memory()->TranslateVirtual<uint32_t*>(samples_ptr));
+  }
   (clients_[index].driver)->SubmitFrame(samples_ptr);
   if (HostFrameSource* source = clients_[index].host_source) {
     source->ObserveGuestFrame(memory()->TranslateVirtual<const uint32_t*>(samples_ptr));

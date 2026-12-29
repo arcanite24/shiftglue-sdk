@@ -240,7 +240,9 @@ void Fh1FrameDump::End(uint32_t frontbuffer_address) {
                                                                : nullptr;
   };
 
-  std::filesystem::create_directories(path_.parent_path());
+  if (!path_.parent_path().empty()) {
+    std::filesystem::create_directories(path_.parent_path());
+  }
   std::ofstream out(path_, std::ios::binary);
   out.write(kMagic, sizeof(kMagic));
   Put(out, frame_);
