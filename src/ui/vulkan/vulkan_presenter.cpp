@@ -402,6 +402,17 @@ VulkanPresenter::~VulkanPresenter() {
         vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
     vulkan_device_->functions().vkQueueWaitIdle(queue_acquisition.queue());
   }
+  upscaler_probe_cancel_.store(true, std::memory_order_release);
+  {
+    std::thread to_join;
+    {
+      std::lock_guard<std::mutex> lock(upscaler_probe_mutex_);
+      to_join = std::move(upscaler_probe_thread_);
+    }
+    if (to_join.joinable()) {
+      to_join.join();
+    }
+  }
   guest_output_image_refresher_submission_tracker_.Shutdown();
   for (std::unique_ptr<VulkanUpscaler>& upscaler : upscalers_) {
     upscaler->Release();
@@ -652,7 +663,95 @@ bool VulkanPresenter::EnsureUpscaleHudComposite() {
   return true;
 }
 
+void VulkanPresenter::ProbeUpscalersAndFrameGenerators() const {
+  if (upscaler_probe_cancel_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::vector<std::unique_ptr<VulkanUpscaler>> local_upscalers =
+      CreateVulkanUpscalers(vulkan_device_);
+  std::vector<std::unique_ptr<VulkanFrameGenerator>> local_generators;
+  if (!upscaler_probe_cancel_.load(std::memory_order_acquire)) {
+    if (std::unique_ptr<VulkanFrameGenerator> generator =
+            CreateVulkanFfxFrameGenerator(vulkan_device_)) {
+      local_generators.push_back(std::move(generator));
+    }
+    if (std::unique_ptr<VulkanFrameGenerator> generator =
+            CreateVulkanDlssFrameGenerator(vulkan_device_)) {
+      local_generators.push_back(std::move(generator));
+    }
+    if (std::unique_ptr<VulkanFrameGenerator> generator =
+            CreateVulkanLsfgFrameGenerator(vulkan_device_)) {
+      local_generators.push_back(std::move(generator));
+    }
+    if (std::unique_ptr<VulkanFrameGenerator> generator =
+            CreateVulkanMvfgFrameGenerator(vulkan_device_)) {
+      local_generators.push_back(std::move(generator));
+    }
+  }
+  if (upscaler_probe_cancel_.load(std::memory_order_acquire)) {
+    for (std::unique_ptr<VulkanUpscaler>& upscaler : local_upscalers) {
+      upscaler->Release();
+    }
+    for (std::unique_ptr<VulkanFrameGenerator>& generator : local_generators) {
+      generator->Release();
+    }
+    return;
+  }
+  std::vector<std::string> available_fg_ids;
+  for (const std::unique_ptr<VulkanFrameGenerator>& generator : local_generators) {
+    const FrameGeneratorInfo& info = generator->info();
+    if (info.available) {
+      available_fg_ids.push_back(info.id);
+      REXLOG_INFO("VulkanPresenter: frame generator {} ({} {}) available", info.id, info.name,
+                  info.version);
+    } else {
+      REXLOG_INFO("VulkanPresenter: frame generator {} unavailable: {}", info.id,
+                  info.unavailable_reason);
+    }
+  }
+  std::vector<std::string> available_up_ids;
+  for (const std::unique_ptr<VulkanUpscaler>& upscaler : local_upscalers) {
+    const UpscalerInfo& info = upscaler->info();
+    if (info.available) {
+      available_up_ids.push_back(info.id);
+      REXLOG_INFO("VulkanPresenter: upscaler {} ({} {}) available", info.id, info.name,
+                  info.version);
+    } else {
+      REXLOG_INFO("VulkanPresenter: upscaler {} unavailable: {}", info.id,
+                  info.unavailable_reason);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(upscaler_probe_mutex_);
+    if (!upscaler_probe_done_.load(std::memory_order_relaxed)) {
+      upscalers_ = std::move(local_upscalers);
+      frame_generators_ = std::move(local_generators);
+      upscaler_probe_done_.store(true, std::memory_order_release);
+    }
+  }
+  SetAvailableFrameGenerators(std::move(available_fg_ids));
+  SetAvailableUpscalers(std::move(available_up_ids));
+}
+
+void VulkanPresenter::EnsureUpscalersProbed() const {
+  if (upscaler_probe_done_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::thread to_join;
+  {
+    std::lock_guard<std::mutex> lock(upscaler_probe_mutex_);
+    to_join = std::move(upscaler_probe_thread_);
+  }
+  if (to_join.joinable()) {
+    to_join.join();
+  }
+  if (!upscaler_probe_done_.load(std::memory_order_acquire)) {
+    ProbeUpscalersAndFrameGenerators();
+  }
+}
+
 std::vector<UpscalerInfo> VulkanPresenter::GetFrameGenerators() const {
+  EnsureUpscalersProbed();
   std::vector<UpscalerInfo> infos;
   for (const std::unique_ptr<VulkanFrameGenerator>& generator : frame_generators_) {
     const FrameGeneratorInfo& source = generator->info();
@@ -670,6 +769,7 @@ std::vector<UpscalerInfo> VulkanPresenter::GetFrameGenerators() const {
 }
 
 std::vector<UpscalerInfo> VulkanPresenter::GetUpscalers() const {
+  EnsureUpscalersProbed();
   std::vector<UpscalerInfo> infos = GetSpatialUpscalerInfos();
   UpscalerInfo& gsr = infos.emplace_back();
   gsr.id = "gsr";
@@ -713,6 +813,7 @@ VulkanUpscaler* VulkanPresenter::GetTemporalUpscaler(const GuestOutputPaintConfi
     default:
       return nullptr;
   }
+  EnsureUpscalersProbed();
   for (const std::unique_ptr<VulkanUpscaler>& upscaler : upscalers_) {
     if (upscaler->info().id == id) {
       return upscaler->info().available ? upscaler.get() : nullptr;
@@ -945,6 +1046,10 @@ uint32_t VulkanPresenter::WantedFrameGenerationMultiplier() const {
   const std::string& id = REXCVAR_GET(present_frame_generation);
   uint32_t multiplier = uint32_t(std::clamp(REXCVAR_GET(present_frame_generation_multiplier), 2,
                                             int32_t(kMaxGeneratedFrames + 1)));
+  if (id.empty() || id == "off") {
+    return multiplier;
+  }
+  EnsureUpscalersProbed();
   for (const std::unique_ptr<VulkanFrameGenerator>& candidate : frame_generators_) {
     if (candidate->info().id == id) {
       multiplier = std::min(multiplier, candidate->info().max_generated + 1);
@@ -958,9 +1063,10 @@ VulkanFrameGenerator* VulkanPresenter::GetFrameGenerator() const {
     return nullptr;
   }
   const std::string& id = REXCVAR_GET(present_frame_generation);
-  if (id == "off") {
+  if (id.empty() || id == "off") {
     return nullptr;
   }
+  EnsureUpscalersProbed();
   for (const std::unique_ptr<VulkanFrameGenerator>& candidate : frame_generators_) {
     if (candidate->info().id == id && candidate->info().available) {
       return candidate.get();
@@ -2026,6 +2132,7 @@ Presenter::PresentStats VulkanPresenter::GetPresentStatsFromUIThread() const {
   stats.generation_failures = state.total_failed;
   const std::string& id = REXCVAR_GET(present_frame_generation);
   if (id != "off") {
+    EnsureUpscalersProbed();
     stats.frame_generation = id;
     for (const std::unique_ptr<VulkanFrameGenerator>& generator : frame_generators_) {
       if (generator->info().id == id) {
@@ -5701,49 +5808,21 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
     return false;
   }
 
-  upscalers_ = CreateVulkanUpscalers(vulkan_device_);
-  if (std::unique_ptr<VulkanFrameGenerator> generator =
-          CreateVulkanFfxFrameGenerator(vulkan_device_)) {
-    frame_generators_.push_back(std::move(generator));
+  const std::string& active_effect = REXCVAR_GET(present_effect);
+  const std::string& active_fg = REXCVAR_GET(present_frame_generation);
+  const bool need_upscaler_at_boot =
+      (active_effect == "dlss" || active_effect == "fsr2" || active_effect == "fsr3" ||
+       active_effect == "fsr4" || active_effect == "xess" || active_effect == "taa" ||
+       active_effect == "sgsr2") ||
+      (!active_fg.empty() && active_fg != "off");
+  if (need_upscaler_at_boot) {
+    ProbeUpscalersAndFrameGenerators();
+  } else {
+    // Avoid blocking cold boot for 2-7s inside DLSS NGX / LSFG / XeSS SDK probes
+    // when neither a temporal upscaler nor frame generation is active at startup.
+    std::lock_guard<std::mutex> lock(upscaler_probe_mutex_);
+    upscaler_probe_thread_ = std::thread([this]() { ProbeUpscalersAndFrameGenerators(); });
   }
-  if (std::unique_ptr<VulkanFrameGenerator> generator =
-          CreateVulkanDlssFrameGenerator(vulkan_device_)) {
-    frame_generators_.push_back(std::move(generator));
-  }
-  if (std::unique_ptr<VulkanFrameGenerator> generator =
-          CreateVulkanLsfgFrameGenerator(vulkan_device_)) {
-    frame_generators_.push_back(std::move(generator));
-  }
-  if (std::unique_ptr<VulkanFrameGenerator> generator =
-          CreateVulkanMvfgFrameGenerator(vulkan_device_)) {
-    frame_generators_.push_back(std::move(generator));
-  }
-  std::vector<std::string> available_fg_ids;
-  for (const std::unique_ptr<VulkanFrameGenerator>& generator : frame_generators_) {
-    const FrameGeneratorInfo& info = generator->info();
-    if (info.available) {
-      available_fg_ids.push_back(info.id);
-      REXLOG_INFO("VulkanPresenter: frame generator {} ({} {}) available", info.id, info.name,
-                  info.version);
-    } else {
-      REXLOG_INFO("VulkanPresenter: frame generator {} unavailable: {}", info.id,
-                  info.unavailable_reason);
-    }
-  }
-  SetAvailableFrameGenerators(std::move(available_fg_ids));
-  std::vector<std::string> available_up_ids;
-  for (const std::unique_ptr<VulkanUpscaler>& upscaler : upscalers_) {
-    const UpscalerInfo& info = upscaler->info();
-    if (info.available) {
-      available_up_ids.push_back(info.id);
-      REXLOG_INFO("VulkanPresenter: upscaler {} ({} {}) available", info.id, info.name,
-                  info.version);
-    } else {
-      REXLOG_INFO("VulkanPresenter: upscaler {} unavailable: {}", info.id,
-                  info.unavailable_reason);
-    }
-  }
-  SetAvailableUpscalers(std::move(available_up_ids));
 
   // Reflex: one presenter takes the title's frame events.
   if (vulkan_device_->extensions().ext_NV_low_latency2 && vulkan_device_->properties().presentId) {

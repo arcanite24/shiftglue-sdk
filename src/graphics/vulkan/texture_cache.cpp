@@ -1657,8 +1657,32 @@ bool VulkanTextureCache::IsScaledResolveSupportedForFormat(TextureKey key) const
   LoadShaderIndex load_shader =
       (host_format_is_signed ? host_format_pair.format_signed : host_format_pair.format_unsigned)
           .load_shader;
-  return load_shader != kLoadShaderIndexUnknown &&
-         load_pipelines_scaled_[load_shader] != VK_NULL_HANDLE;
+  return load_shader != kLoadShaderIndexUnknown && load_shaders_needed_[load_shader] &&
+         load_shader_code_scaled_[load_shader].first != nullptr;
+}
+
+VkPipeline VulkanTextureCache::EnsureLoadPipeline(LoadShaderIndex index, bool scaled) {
+  if (index == kLoadShaderIndexUnknown || size_t(index) >= kLoadShaderCount ||
+      !load_shaders_needed_[index]) {
+    return VK_NULL_HANDLE;
+  }
+  VkPipeline& slot = scaled ? load_pipelines_scaled_[index] : load_pipelines_[index];
+  if (slot != VK_NULL_HANDLE) {
+    return slot;
+  }
+  const auto& code = scaled ? load_shader_code_scaled_[index] : load_shader_code_[index];
+  if (!code.first || code.second == 0) {
+    return VK_NULL_HANDLE;
+  }
+  const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+  slot = ui::vulkan::util::CreateComputePipeline(vulkan_device, load_pipeline_layout_, code.first,
+                                                 code.second);
+  if (slot == VK_NULL_HANDLE) {
+    REXGPU_ERROR(
+        "VulkanTextureCache: Failed to lazily create {}texture loading pipeline for shader {}",
+        scaled ? "resolution-scaled " : "", size_t(index));
+  }
+  return slot;
 }
 
 namespace {
@@ -2291,8 +2315,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryUntimed(Texture& textu
   if (load_shader == kLoadShaderIndexUnknown) {
     return false;
   }
-  VkPipeline pipeline = texture_key.scaled_resolve ? load_pipelines_scaled_[load_shader]
-                                                   : load_pipelines_[load_shader];
+  VkPipeline pipeline = EnsureLoadPipeline(load_shader, texture_key.scaled_resolve);
   if (pipeline == VK_NULL_HANDLE) {
     return false;
   }
@@ -2315,9 +2338,8 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryUntimed(Texture& textu
   const LoadShaderInfo* load_shader_info_float_convert = nullptr;
   VkPipeline pipeline_float_convert = VK_NULL_HANDLE;
   if (load_shader_float_convert != kLoadShaderIndexUnknown) {
-    pipeline_float_convert = texture_key.scaled_resolve
-                                 ? load_pipelines_scaled_[load_shader_float_convert]
-                                 : load_pipelines_[load_shader_float_convert];
+    pipeline_float_convert =
+        EnsureLoadPipeline(load_shader_float_convert, texture_key.scaled_resolve);
     if (pipeline_float_convert == VK_NULL_HANDLE) {
       return false;
     }
@@ -4098,15 +4120,17 @@ bool VulkanTextureCache::Initialize() {
     return false;
   }
 
-  // Load pipelines, only the ones needed for the formats that will be used.
+  // Load pipelines: record shader code tables here and compile each compute
+  // pipeline lazily in EnsureLoadPipeline() on first Xenos texture load of
+  // that format, so Zero-Xenos native backends pay 0 ms at cold boot.
 
-  bool load_shaders_needed[kLoadShaderCount] = {};
+  load_shaders_needed_.fill(false);
   auto mark_host_format_pair_load_shaders_needed = [&](const HostFormatPair& host_format_pair) {
     if (host_format_pair.format_unsigned.load_shader != kLoadShaderIndexUnknown) {
-      load_shaders_needed[host_format_pair.format_unsigned.load_shader] = true;
+      load_shaders_needed_[host_format_pair.format_unsigned.load_shader] = true;
     }
     if (host_format_pair.format_signed.load_shader != kLoadShaderIndexUnknown) {
-      load_shaders_needed[host_format_pair.format_signed.load_shader] = true;
+      load_shaders_needed_[host_format_pair.format_signed.load_shader] = true;
     }
   };
   for (size_t i = 0; i < rex::countof(host_formats_); ++i) {
@@ -4120,7 +4144,8 @@ bool VulkanTextureCache::Initialize() {
   mark_host_format_pair_load_shaders_needed(kHostFormatDXNUnaligned);
   mark_host_format_pair_load_shaders_needed(kHostFormatDXT5AUnaligned);
 
-  std::pair<const uint32_t*, size_t> load_shader_code[kLoadShaderCount] = {};
+  load_shader_code_.fill({nullptr, 0});
+  auto& load_shader_code = load_shader_code_;
   load_shader_code[kLoadShaderIndex8bpb] =
       std::make_pair(shaders::texture_load_8bpb_cs, sizeof(shaders::texture_load_8bpb_cs));
   load_shader_code[kLoadShaderIndex16bpb] =
@@ -4195,7 +4220,8 @@ bool VulkanTextureCache::Initialize() {
       shaders::texture_load_depth_unorm_cs, sizeof(shaders::texture_load_depth_unorm_cs));
   load_shader_code[kLoadShaderIndexDepthFloat] = std::make_pair(
       shaders::texture_load_depth_float_cs, sizeof(shaders::texture_load_depth_float_cs));
-  std::pair<const uint32_t*, size_t> load_shader_code_scaled[kLoadShaderCount] = {};
+  load_shader_code_scaled_.fill({nullptr, 0});
+  auto& load_shader_code_scaled = load_shader_code_scaled_;
   if (IsDrawResolutionScaled()) {
     load_shader_code_scaled[kLoadShaderIndex8bpb] = std::make_pair(
         shaders::texture_load_8bpb_scaled_cs, sizeof(shaders::texture_load_8bpb_scaled_cs));
@@ -4261,40 +4287,6 @@ bool VulkanTextureCache::Initialize() {
     load_shader_code_scaled[kLoadShaderIndexDepthFloat] =
         std::make_pair(shaders::texture_load_depth_float_scaled_cs,
                        sizeof(shaders::texture_load_depth_float_scaled_cs));
-  }
-
-  for (size_t i = 0; i < kLoadShaderCount; ++i) {
-    if (!load_shaders_needed[i]) {
-      continue;
-    }
-    const std::pair<const uint32_t*, size_t>& current_load_shader_code = load_shader_code[i];
-    assert_not_null(current_load_shader_code.first);
-    load_pipelines_[i] = ui::vulkan::util::CreateComputePipeline(
-        vulkan_device, load_pipeline_layout_, current_load_shader_code.first,
-        current_load_shader_code.second);
-    if (load_pipelines_[i] == VK_NULL_HANDLE) {
-      REXGPU_ERROR(
-          "VulkanTextureCache: Failed to create the texture loading pipeline "
-          "for shader {}",
-          i);
-      return false;
-    }
-    if (IsDrawResolutionScaled()) {
-      const std::pair<const uint32_t*, size_t>& current_load_shader_code_scaled =
-          load_shader_code_scaled[i];
-      if (current_load_shader_code_scaled.first) {
-        load_pipelines_scaled_[i] = ui::vulkan::util::CreateComputePipeline(
-            vulkan_device, load_pipeline_layout_, current_load_shader_code_scaled.first,
-            current_load_shader_code_scaled.second);
-        if (load_pipelines_scaled_[i] == VK_NULL_HANDLE) {
-          REXGPU_ERROR(
-              "VulkanTextureCache: Failed to create the resolution-scaled "
-              "texture loading pipeline for shader {}",
-              i);
-          return false;
-        }
-      }
-    }
   }
 
   // Buffer-to-image copy pipelines. Without them textures are not created

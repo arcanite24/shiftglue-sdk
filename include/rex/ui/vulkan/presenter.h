@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -835,7 +836,13 @@ class VulkanPresenter final : public Presenter {
 
   // Temporal upscaler providers (rex/ui/vulkan/upscaler.h) and the state of
   // the last temporal dispatch, used by painting only.
-  std::vector<std::unique_ptr<VulkanUpscaler>> upscalers_;
+  void ProbeUpscalersAndFrameGenerators() const;
+  void EnsureUpscalersProbed() const;
+  mutable std::mutex upscaler_probe_mutex_;
+  mutable std::thread upscaler_probe_thread_;
+  mutable std::atomic<bool> upscaler_probe_done_{false};
+  std::atomic<bool> upscaler_probe_cancel_{false};
+  mutable std::vector<std::unique_ptr<VulkanUpscaler>> upscalers_;
   struct TemporalUpscaleState {
     VulkanUpscaler* upscaler = nullptr;
     VkImage output_image = VK_NULL_HANDLE;
@@ -852,7 +859,7 @@ class VulkanPresenter final : public Presenter {
   };
   TemporalUpscaleState temporal_upscale_;
   // UP-4 frame generation, used by painting only.
-  std::vector<std::unique_ptr<VulkanFrameGenerator>> frame_generators_;
+  mutable std::vector<std::unique_ptr<VulkanFrameGenerator>> frame_generators_;
   struct FrameGenerationImage {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
