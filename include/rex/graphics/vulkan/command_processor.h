@@ -511,6 +511,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   void StopSubmissionWorker();
   void SubmissionWorkerMain();
   void AwaitSubmissionWorker();
+  void AwaitPresentSlot(ui::Presenter* presenter);
   // Waits until the worker has passed `submission` to vkQueueSubmit: its fence
   // must not be waited for before (the fence is externally synchronized, and
   // an AMD driver fails a wait for a fence that was never submitted).
