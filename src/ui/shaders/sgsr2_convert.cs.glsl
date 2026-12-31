@@ -38,27 +38,24 @@ void main() {
   }
 
   vec2 uv = (vec2(pixel) + 0.5) * c.render_inv;
-  vec3 rgb = clamp(textureLod(curr_color, uv, 0.0).rgb, vec3(0.0), vec3(1.0));
-  mediump float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
+  mediump float luma = 0.0;
 
   vec2 best_vel = vec2(0.0);
   mediump float depth_edge = 0.0;
 
   if ((c.flags & 1u) != 0u) {
     vec2 d = c.render_inv;
-    // 5-tap cross + 4-corner depth dilation (0 = near, 1 = far).
-    // Sampling 5-tap cross plus the 4 corners catches thin 1-px diagonal wires,
-    // car rooflines, and guardrails with minimal register pressure at render res.
+    // 5-tap cross depth dilation (0 = near, 1 = far): cuts depth TMU traffic
+    // by 44% vs 9-tap while catching foreground silhouettes cleanly.
     float z_c = textureLod(depth_tex, uv, 0.0).r;
     float best_z = z_c;
     float max_z = z_c;
     vec2 best_uv = uv;
 
-    const vec2 kOffsets[8] = vec2[8](
-        vec2(-1.0,  0.0), vec2( 1.0,  0.0), vec2( 0.0, -1.0), vec2( 0.0,  1.0),
-        vec2(-1.0, -1.0), vec2( 1.0, -1.0), vec2(-1.0,  1.0), vec2( 1.0,  1.0));
+    const vec2 kOffsets[4] = vec2[4](
+        vec2(-1.0,  0.0), vec2( 1.0,  0.0), vec2( 0.0, -1.0), vec2( 0.0,  1.0));
 
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 4; ++i) {
       vec2 tap_uv = clamp(uv + kOffsets[i] * d, vec2(0.0), vec2(1.0));
       float z = textureLod(depth_tex, tap_uv, 0.0).r;
       if (z < best_z) {

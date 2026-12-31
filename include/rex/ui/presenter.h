@@ -450,6 +450,11 @@ class Presenter {
   // Frames shown per real one while generating (2, or 3-4 with a provider
   // that makes several), so the game renders at the refresh divided by it.
   virtual uint32_t FrameGenerationMultiplier() const { return 2; }
+  // Actual panel refresh rate in Hz when known by the presenter (0.0 if unknown).
+  virtual double display_refresh_hz() const { return 0.0; }
+  // True when hardware swapchain display-timing pacing (e.g. VK_GOOGLE_display_timing
+  // on a FIFO swapchain) is actively pacing presents.
+  virtual bool IsHardwareDisplayTimingActive() const { return false; }
   // What the presenter has shown, for the F3 overlay: running totals that
   // the reader turns into rates, and the current setup.
   struct PresentStats {

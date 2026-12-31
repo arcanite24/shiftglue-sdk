@@ -307,7 +307,12 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
           const bool frame_gen = presenter_ && presenter_->IsFrameGenerating();
           // Issue #1094: the display's rate, or a little under it for low
           // latency (frames at exactly the refresh fill the swapchain queue).
-          double display_rate = REXCVAR_GET(video_mode_refresh_rate);
+          // Prefer the live presenter panel refresh rate (e.g. 120/165 Hz on
+          // Android OLEDs) over the guest's 60 Hz video mode so 2x frame
+          // generation does not erroneously halve guest cadence to 30 fps.
+          const double presenter_hz = presenter_ ? presenter_->display_refresh_hz() : 0.0;
+          double display_rate =
+              presenter_hz > 1.0 ? presenter_hz : REXCVAR_GET(video_mode_refresh_rate);
           if (REXCVAR_GET(low_latency_frame_cap) && display_rate > 1.0) {
             display_rate -= display_rate * display_rate / 3600.0;
             const uint32_t cap = uint32_t(display_rate);

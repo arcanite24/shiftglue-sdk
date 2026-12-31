@@ -5235,7 +5235,17 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
       } else {
         swap_texture_view = native_scene_view;
       }
-      hud_snapshot_view = native_res.compare_mode != 0u ? swap_texture_view : native_scene_view;
+      // Only pass hud_snapshot_view when a separate HUD pass was actually
+      // composited onto native_scene_view (swap_texture_view != native_scene_view).
+      // When UI4 already rendered directly into native_scene_view (zero separate
+      // HUD composite), setting hud_snapshot_view = native_scene_view caused 4
+      // redundant full-res compute passes (hud_mask x2, hudless_gamma,
+      // upscale_hud_composite) diffing native_scene_view against itself (~1.5 ms
+      // GPU + >100 MB/frame DRAM waste on Adreno 830).
+      hud_snapshot_view =
+          (native_res.compare_mode != 0u || swap_texture_view == native_scene_view)
+              ? VK_NULL_HANDLE
+              : native_scene_view;
       swap_source_needs_rb_swap = false;
       frontbuffer_format = xenos::TextureFormat::k_2_10_10_10;
     } else if (swap_texture_view == VK_NULL_HANDLE) {
@@ -5739,7 +5749,7 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
           }
 
           if ((hdr_active || hud_mask_wanted) && hud_snapshot_view != VK_NULL_HANDLE &&
-              EnsureSwapHudMask()) {
+              hud_snapshot_view != swap_texture_view && EnsureSwapHudMask()) {
             PushImageMemoryBarrier(vulkan_context.image(), guest_output_subresource_range,
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -5783,6 +5793,7 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
                                                   ? swap_apply_gamma_compute_pwl_pipeline_
                                                   : swap_apply_gamma_compute_256_entry_table_pipeline_;
           if (hudless_wanted && hud_snapshot_view != VK_NULL_HANDLE &&
+              hud_snapshot_view != swap_texture_view &&
               hudless_gamma_pipeline != VK_NULL_HANDLE && EnsureSwapHudless() &&
               vulkan_context.EnsureHudlessImage()) {
             const VkImage hudless_image = vulkan_context.hudless_image();

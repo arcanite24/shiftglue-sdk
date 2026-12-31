@@ -28,7 +28,7 @@ layout(push_constant) uniform Sgsr2UpscaleConstants {
 layout(set = 0, binding = 0) uniform sampler2D curr_color;
 layout(set = 0, binding = 1) uniform sampler2D history_src;
 layout(set = 0, binding = 2) uniform sampler2D motion_luma;
-layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D history_dst;
+layout(set = 0, binding = 3, rgb10_a2) writeonly uniform image2D history_dst;
 layout(set = 0, binding = 4, rgb10_a2) writeonly uniform image2D output_img;
 
 mediump vec3 SanitizeColor(vec3 v) {
@@ -69,30 +69,12 @@ mediump float FastLanczosWeight(vec2 delta) {
   return t * t;
 }
 
-// 4-tap Catmull-Rom bicubic filter for sharp history reprojection.
-mediump vec4 SampleHistoryBicubic(sampler2D tex, vec2 uv, vec2 tex_size, vec2 inv_size) {
-  vec2 pos = uv * tex_size;
-  vec2 tc = floor(pos - 0.5) + 0.5;
-  vec2 f = pos - tc;
-  vec2 f2 = f * f;
-  vec2 f3 = f2 * f;
-  vec2 w0 = f2 - 0.5 * (f3 + f);
-  vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
-  vec2 w3 = 0.5 * (f3 - f2);
-  vec2 w2 = 1.0 - w0 - w1 - w3;
-  vec2 s0 = w0 + w1;
-  vec2 s1 = w2 + w3;
-  vec2 t0 = (tc - 1.0 + w1 / max(s0, vec2(1e-5))) * inv_size;
-  vec2 t1 = (tc + 1.0 + w3 / max(s1, vec2(1e-5))) * inv_size;
-
-  vec4 h00 = textureLod(tex, vec2(t0.x, t0.y), 0.0);
-  vec4 h10 = textureLod(tex, vec2(t1.x, t0.y), 0.0);
-  vec4 h01 = textureLod(tex, vec2(t0.x, t1.y), 0.0);
-  vec4 h11 = textureLod(tex, vec2(t1.x, t1.y), 0.0);
-
-  vec4 sum = h00 * (s0.x * s0.y) + h10 * (s1.x * s0.y) +
-             h01 * (s0.x * s1.y) + h11 * (s1.x * s1.y);
-  return vec4(SanitizeColor(max(sum.rgb, vec3(0.0))), clamp(sum.a, 0.0, 1.0));
+// Fast 1-tap hardware bilinear history reprojection (Qualcomm SGSR 2 Mobile
+// 2-pass spec: cuts history TMU reads 4x vs Catmull-Rom on Adreno, paired with
+// zero-extra-fetch CAS micro-sharpening below to keep crisp edges).
+mediump vec4 SampleHistoryBilinear(sampler2D tex, vec2 uv) {
+  vec4 h = textureLod(tex, uv, 0.0);
+  return vec4(SanitizeColor(max(h.rgb, vec3(0.0))), clamp(h.a, 0.0, 1.0));
 }
 
 void main() {
@@ -160,7 +142,7 @@ void main() {
     return;
   }
 
-  mediump vec4 raw_hist = SampleHistoryBicubic(history_src, hist_uv, vec2(c.output_size), c.output_inv);
+  mediump vec4 raw_hist = SampleHistoryBilinear(history_src, hist_uv);
   mediump vec3 hist_ycc = RgbToYCoCg(raw_hist.rgb);
   mediump vec3 curr_ycc = RgbToYCoCg(curr_upsampled);
 
@@ -183,10 +165,10 @@ void main() {
           smoothstep(0.08, 0.30, rel_luma) * 0.85),
       0.0, 1.0);
 
-  // Track temporal sample confidence in history.a (ramps 0 -> 1 over ~8 frames,
-  // resets smoothly on disocclusion so newly exposed areas converge cleanly).
+  // Track temporal sample confidence in 2-bit rgb10_a2 history.a (ramps 0 -> 1
+  // across 3 frames, resetting cleanly on disocclusion).
   mediump float prev_conf = raw_hist.a * (1.0 - reject);
-  mediump float new_conf = clamp(prev_conf + 0.14, 0.0, 1.0);
+  mediump float new_conf = clamp(prev_conf + 0.34, 0.0, 1.0);
 
   // Adaptive history blend weight: starts responsive on fresh/moving pixels,
   // locks tightly on static/slow subpixel edges to eliminate shimmer completely.

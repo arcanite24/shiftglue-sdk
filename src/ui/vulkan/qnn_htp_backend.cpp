@@ -17,6 +17,7 @@
 
 #if defined(__ANDROID__) || defined(__linux__)
 #include <dlfcn.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
@@ -276,6 +277,7 @@ bool QnnHtpBackend::Initialize(const NpuCapabilities& caps,
       }
     }
     qnn_vtable_ = providers[0];
+    cached_graph_execute_ = reinterpret_cast<void*>(ops.graph_execute);
     telemetry_.using_litert = false;
     telemetry_.burst_power_active = true;
   } else if (pack.format == "tflite" && caps.has_litert_qualcomm) {
@@ -357,6 +359,7 @@ void QnnHtpBackend::Shutdown() {
   qnn_context_handle_ = nullptr;
   qnn_graph_handle_ = nullptr;
   qnn_vtable_ = nullptr;
+  cached_graph_execute_ = nullptr;
   model_bytes_.clear();
   loaded_model_ = {};
 }
@@ -426,21 +429,27 @@ void QnnHtpBackend::WorkerMain() {
 }
 
 bool QnnHtpBackend::ExecuteOnHtpLocked(const QnnHtpExecutionRequest& req) {
-  if (!qnn_graph_handle_ || !qnn_lib_handle_ || req.input_bytes == 0 || req.output_bytes == 0) {
+  if (!qnn_graph_handle_ || !cached_graph_execute_ || req.input_bytes == 0 ||
+      req.output_bytes == 0) {
     return false;
   }
 #if defined(__ANDROID__)
-  // Wait on GPU->NPU sync_fd if provided (zero vkQueueWaitIdle on host thread).
+  // Wait on GPU->NPU sync_fd via poll() before closing (zero vkQueueWaitIdle).
   if (req.wait_sync_fd >= 0) {
+    struct pollfd pfd {};
+    pfd.fd = req.wait_sync_fd;
+    pfd.events = POLLIN;
+    const int prc = poll(&pfd, 1, 8);
     close(req.wait_sync_fd);
+    if (prc <= 0 || (pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+      return false;
+    }
   }
-  QnnDynamicOps ops{};
-  if (!ops.ResolveFromLibrary(qnn_lib_handle_)) {
-    return false;
-  }
+  auto graph_execute =
+      reinterpret_cast<QnnDynamicOps::PfnGraphExecute>(cached_graph_execute_);
   // Zero-copy DMA-BUF fd registration when available via QnnMem_register.
   (void)kQnnMemTypeIon;
-  return ops.graph_execute(qnn_graph_handle_, nullptr, 0, nullptr, 0, nullptr, nullptr) ==
+  return graph_execute(qnn_graph_handle_, nullptr, 0, nullptr, 0, nullptr, nullptr) ==
          int32_t(kQnnSuccess);
 #else
   return false;

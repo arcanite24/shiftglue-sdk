@@ -38,10 +38,12 @@
 #if REX_PLATFORM_ANDROID
 #include <android/data_space.h>
 #include <android/native_window.h>
+#include <time.h>
 #include <rex/ui/surface_android.h>
 #include <rex/ui/vulkan/android_gpu_driver.h>
 #endif
 #if REX_PLATFORM_GNU_LINUX
+#include <time.h>
 #include <rex/ui/surface_gnulinux.h>
 #endif
 #if REX_PLATFORM_WIN32
@@ -1059,13 +1061,14 @@ void VulkanPresenter::ReleaseFrameGenerationImages() {
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   for (FrameGenerationImage* image :
-       {&frame_generation_.color, &frame_generation_.output, &frame_generation_.extra_outputs[0],
-        &frame_generation_.extra_outputs[1], &frame_generation_.final, &frame_generation_.previous,
-        &frame_generation_.debug}) {
+       {&frame_generation_.color, &frame_generation_.color_prev, &frame_generation_.output,
+        &frame_generation_.extra_outputs[0], &frame_generation_.extra_outputs[1],
+        &frame_generation_.final, &frame_generation_.previous, &frame_generation_.debug}) {
     util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, image->view);
     util::DestroyAndNullHandle(dfn.vkDestroyImage, device, image->image);
     util::DestroyAndNullHandle(dfn.vkFreeMemory, device, image->memory);
   }
+  frame_generation_.color_prev_valid = false;
   frame_generation_.previous_valid = false;
   frame_generation_.input_recorded = false;
   frame_generation_.extent = {};
@@ -1217,7 +1220,8 @@ bool VulkanPresenter::EnsureFrameGenerationImages(VulkanFrameGenerator* generato
     view_info.image = image.image;
     return dfn.vkCreateImageView(device, &view_info, nullptr, &image.view) == VK_SUCCESS;
   };
-  bool created = create(state.color) && create(state.output) && create(state.final);
+  bool created =
+      create(state.color) && create(state.color_prev) && create(state.output) && create(state.final);
   for (uint32_t i = 0; created && i + 1 < state.generated_count; ++i) {
     created = create(state.extra_outputs[i]);
   }
@@ -1674,6 +1678,14 @@ bool VulkanPresenter::RecordFrameGeneration(
     frame.jitter_x = camera->jitter_x;
     frame.jitter_y = camera->jitter_y;
   }
+  if (state.color_prev.image != VK_NULL_HANDLE && state.color_prev.view != VK_NULL_HANDLE) {
+    inputs.prev_present_color = {state.color_prev.image, state.color_prev.view,
+                                 VK_FORMAT_R8G8B8A8_UNORM, extent.width, extent.height,
+                                 kFrameGenerationImageUsage};
+  }
+  if (!state.color_prev_valid) {
+    frame.reset = true;
+  }
   if (frame.reset) ++state.resets;
   inputs.frame_id = ++state.frame_id;
   // The painted guest output, clipped to the swapchain.
@@ -1958,6 +1970,12 @@ bool VulkanPresenter::RecordFrameGeneration(
                              0, 0, nullptr, 0, nullptr, present_barrier_count, to_present.data());
   }
   state.last_image_submission = submission_index;
+  if (state.color_prev.image != VK_NULL_HANDLE) {
+    // Ping-pong current color into color_prev (already in SHADER_READ_ONLY_OPTIMAL)
+    // so MVFG reads it directly on the next frame with zero vkCmdCopyImage.
+    std::swap(state.color, state.color_prev);
+    state.color_prev_valid = true;
+  }
   frame_generating_.store(generated, std::memory_order_relaxed);
   if (generated) {
     ++state.generated;
@@ -2741,7 +2759,15 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
       paint_context_.display_refresh_hz = double(mode.dmDisplayFrequency);
     }
   }
+#elif REX_PLATFORM_ANDROID
+  if (const char* hz_env = std::getenv("REX_ANDROID_DISPLAY_REFRESH_HZ"); hz_env && *hz_env) {
+    const double parsed = std::strtod(hz_env, nullptr);
+    if (parsed >= 24.0 && parsed <= 360.0) {
+      paint_context_.display_refresh_hz = parsed;
+    }
+  }
 #endif
+  display_refresh_hz_atomic_.store(paint_context_.display_refresh_hz, std::memory_order_relaxed);
 
   VkFormat new_swapchain_format;
 
@@ -3782,6 +3808,14 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   } else if (!vsync && REXCVAR_GET(vulkan_allow_present_mode_immediate) &&
              has_mode(VK_PRESENT_MODE_IMMEDIATE_KHR)) {
     swapchain_create_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+#if REX_PLATFORM_ANDROID
+  } else if (vsync) {
+    // On Android SurfaceFlinger, VSync "auto" + vsync=true MUST select FIFO
+    // (mode 2) instead of MAILBOX (mode 1): MAILBOX disables
+    // VK_GOOGLE_display_timing and floods Adreno's single graphics/present
+    // queue with unpaced back-to-back submissions.
+    swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+#endif
   } else if (REXCVAR_GET(vulkan_allow_present_mode_mailbox) && !frame_generation &&
              has_mode(VK_PRESENT_MODE_MAILBOX_KHR)) {
     swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
@@ -3821,6 +3855,24 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   is_fifo_out = swapchain_create_info.presentMode == VK_PRESENT_MODE_FIFO_KHR ||
                 swapchain_create_info.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
   frame_generation_out = frame_generation;
+  {
+    const bool dt_ready = vulkan_device->extensions().ext_GOOGLE_display_timing && is_fifo_out &&
+                          dfn.vkGetRefreshCycleDurationGOOGLE &&
+                          dfn.vkGetPastPresentationTimingGOOGLE;
+    double dt_hz = 0.0;
+    if (dt_ready) {
+      VkRefreshCycleDurationGOOGLE cycle{};
+      if (dfn.vkGetRefreshCycleDurationGOOGLE(device, swapchain, &cycle) == VK_SUCCESS &&
+          cycle.refreshDuration > 0) {
+        dt_hz = 1e9 / double(cycle.refreshDuration);
+      }
+    }
+    REXLOG_INFO(
+        "VulkanPresenter: display_timing={} (ext={} fifo={} presentWait={}) refresh_hz={:.2f} "
+        "vsync_mode='{}' vsync={}",
+        dt_ready ? "active" : "inactive", vulkan_device->extensions().ext_GOOGLE_display_timing,
+        is_fifo_out, vulkan_device->properties().presentWait, dt_hz, vsync_mode, vsync);
+  }
   return swapchain;
 }
 
@@ -5423,8 +5475,97 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   const uint64_t reflex_present_id =
       reflex ? guest_output_reflex_frame * kReflexPresentIdStride : 0;
   // `wanted_id`: the ID to give when free (0: the next one).
-  auto present_image = [&](uint32_t image_index, VkSemaphore wait_semaphore,
-                           uint64_t wanted_id) {
+  // `explicit_desired_ns`: optional hardware display-timing target override (used by FG).
+  // VK_GOOGLE_display_timing is orthogonal to VK_KHR_present_wait: even when
+  // Mesa Turnip exposes presentWait, SurfaceFlinger still needs
+  // VkPresentTimesInfoGOOGLE to pace 60 fps cleanly on a 120 Hz display.
+  const bool hw_display_timing_ready =
+      vulkan_device_->extensions().ext_GOOGLE_display_timing && paint_context_.swapchain_is_fifo &&
+      dfn.vkGetRefreshCycleDurationGOOGLE && dfn.vkGetPastPresentationTimingGOOGLE;
+  hw_display_timing_active_.store(hw_display_timing_ready, std::memory_order_relaxed);
+
+  auto refresh_display_timing_state = [&]() -> uint64_t {
+    if (!hw_display_timing_ready) return 0u;
+    if (paint_context_.display_timing_refresh_ns == 0 ||
+        (paint_context_.display_timing_present_id % 60u) == 0u) {
+      VkRefreshCycleDurationGOOGLE cycle{};
+      if (dfn.vkGetRefreshCycleDurationGOOGLE(vulkan_device_->device(), paint_context_.swapchain,
+                                              &cycle) == VK_SUCCESS &&
+          cycle.refreshDuration > 0) {
+        paint_context_.display_timing_refresh_ns = cycle.refreshDuration;
+        const double hz = 1e9 / double(cycle.refreshDuration);
+        if (hz >= 24.0 && hz <= 360.0) {
+          paint_context_.display_refresh_hz = hz;
+          display_refresh_hz_atomic_.store(hz, std::memory_order_relaxed);
+        }
+      }
+    }
+    uint32_t past_count = 0;
+    if (dfn.vkGetPastPresentationTimingGOOGLE(vulkan_device_->device(), paint_context_.swapchain,
+                                              &past_count, nullptr) == VK_SUCCESS &&
+        past_count > 0) {
+      VkPastPresentationTimingGOOGLE past_buf[8];
+      uint32_t fetch = std::min<uint32_t>(past_count, 8u);
+      if (dfn.vkGetPastPresentationTimingGOOGLE(vulkan_device_->device(), paint_context_.swapchain,
+                                                &fetch, past_buf) == VK_SUCCESS) {
+        for (uint32_t pi = 0; pi < fetch; ++pi) {
+          if (past_buf[pi].actualPresentTime > paint_context_.display_timing_last_actual_ns) {
+            paint_context_.display_timing_last_actual_ns = past_buf[pi].actualPresentTime;
+          }
+        }
+      }
+    }
+    return paint_context_.display_timing_refresh_ns;
+  };
+
+  auto monotonic_now_ns = []() -> uint64_t {
+#if REX_PLATFORM_ANDROID || REX_PLATFORM_GNU_LINUX
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+      return uint64_t(ts.tv_sec) * UINT64_C(1000000000) + uint64_t(ts.tv_nsec);
+    }
+#endif
+    return 0u;
+  };
+
+  auto snap_display_timing_step_ns = [](uint64_t target_interval_ns,
+                                        uint64_t refresh_ns) -> uint64_t {
+    if (target_interval_ns == 0u || refresh_ns == 0u) return target_interval_ns;
+    uint64_t mult = (target_interval_ns + refresh_ns / 2u) / refresh_ns;
+    if (mult < 1u) mult = 1u;
+    const uint64_t snapped_ns = mult * refresh_ns;
+    const uint64_t diff_ns =
+        snapped_ns > target_interval_ns ? (snapped_ns - target_interval_ns)
+                                        : (target_interval_ns - snapped_ns);
+    // Snap to exact integer multiple when within 1.5% (e.g. 2 x 8.296 ms = 16.592 ms
+    // on Astra's 120.54 Hz OLED -> 0.45%, preventing slow beat-drift jumps every ~110
+    // frames while NEVER snapping 165 Hz 3 x 6.06 ms = 18.18 ms which is 9.1% off).
+    return (diff_ns * 200u <= target_interval_ns * 3u) ? snapped_ns : target_interval_ns;
+  };
+
+  auto advance_display_timing_target_ns = [](uint64_t& next_ns, uint64_t actual_ns,
+                                             uint64_t now_ns, uint64_t step_ns,
+                                             uint64_t refresh_ns) -> uint64_t {
+    if (step_ns == 0u || refresh_ns == 0u) return 0u;
+    const uint64_t min_future = now_ns + refresh_ns / 2u;
+    const uint64_t max_future = now_ns + step_ns * 2u;
+    if (next_ns > 0u) {
+      next_ns += step_ns;
+    }
+    if (next_ns == 0u || (now_ns > 0u && (next_ns < min_future || next_ns > max_future))) {
+      if (actual_ns > 0u && (now_ns == 0u || actual_ns <= now_ns)) {
+        const uint64_t needed = (min_future > actual_ns) ? (min_future - actual_ns) : step_ns;
+        const uint64_t steps = std::max<uint64_t>(1u, (needed + step_ns - 1u) / step_ns);
+        next_ns = actual_ns + steps * step_ns;
+      } else if (now_ns > 0u) {
+        next_ns = now_ns + step_ns;
+      }
+    }
+    return next_ns;
+  };
+
+  auto present_image = [&](uint32_t image_index, VkSemaphore wait_semaphore, uint64_t wanted_id,
+                           uint64_t explicit_desired_ns = 0u) {
     VkPresentInfoKHR present_info;
     present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     present_info.pNext = nullptr;
@@ -5455,41 +5596,15 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       present_info.pNext = &present_id_info;
       reflex_marked = reflex && wanted_id && present_id == reflex_present_id;
     }
-    // VK_GOOGLE_display_timing fallback pacing (Android Adreno/Mali lack
-    // VK_KHR_present_wait): anchor presents to hardware refresh edges so a
-    // 60/90/120 fps target doesn't beat unevenly against a 144/165 Hz OLED.
+    // VK_GOOGLE_display_timing pacing (Android Adreno/Mali lack VK_KHR_present_wait):
+    // advance by exact target_interval_ns (never snapping to a non-integer
+    // multiple of refresh_ns, which turned 60 fps on 165 Hz into 55.0 fps!).
     VkPresentTimeGOOGLE display_timing_entry = {};
     VkPresentTimesInfoGOOGLE display_timing_info = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
-    if (!present_wait && vulkan_device_->extensions().ext_GOOGLE_display_timing &&
-        paint_context_.swapchain_is_fifo && dfn.vkGetRefreshCycleDurationGOOGLE &&
-        dfn.vkGetPastPresentationTimingGOOGLE) {
-      if (paint_context_.display_timing_refresh_ns == 0) {
-        VkRefreshCycleDurationGOOGLE cycle{};
-        if (dfn.vkGetRefreshCycleDurationGOOGLE(vulkan_device_->device(), paint_context_.swapchain,
-                                                &cycle) == VK_SUCCESS &&
-            cycle.refreshDuration > 0) {
-          paint_context_.display_timing_refresh_ns = cycle.refreshDuration;
-        }
-      }
-      uint32_t past_count = 0;
-      if (dfn.vkGetPastPresentationTimingGOOGLE(vulkan_device_->device(), paint_context_.swapchain,
-                                                &past_count, nullptr) == VK_SUCCESS &&
-          past_count > 0) {
-        VkPastPresentationTimingGOOGLE past_buf[8];
-        uint32_t fetch = std::min<uint32_t>(past_count, 8u);
-        if (dfn.vkGetPastPresentationTimingGOOGLE(vulkan_device_->device(),
-                                                  paint_context_.swapchain, &fetch,
-                                                  past_buf) == VK_SUCCESS) {
-          for (uint32_t pi = 0; pi < fetch; ++pi) {
-            if (past_buf[pi].actualPresentTime > paint_context_.display_timing_last_actual_ns) {
-              paint_context_.display_timing_last_actual_ns = past_buf[pi].actualPresentTime;
-            }
-          }
-        }
-      }
-      const uint64_t refresh_ns = paint_context_.display_timing_refresh_ns;
-      uint64_t desired_ns = 0;
-      if (refresh_ns > 0) {
+    if (hw_display_timing_ready) {
+      const uint64_t refresh_ns = refresh_display_timing_state();
+      uint64_t desired_ns = explicit_desired_ns;
+      if (desired_ns == 0u && refresh_ns > 0u && !frame_generated) {
         const std::string fps_str = rex::cvar::GetFlagByName("pinyon_shift_fh1_render_fps_limit");
         const uint32_t render_fps = uint32_t(std::strtoul(fps_str.c_str(), nullptr, 10));
         const std::string host_fps_str = rex::cvar::GetFlagByName("host_present_fps_limit");
@@ -5500,23 +5615,18 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
         } else {
           target_fps = render_fps ? render_fps : host_fps;
         }
-        if (target_fps > 0 && !frame_generated) {
+        if (target_fps > 0) {
           const uint64_t target_interval_ns = UINT64_C(1000000000) / target_fps;
           if (target_interval_ns > (refresh_ns * 5u) / 4u) {
-            const uint64_t mult = std::max<uint64_t>(
-                1u, (target_interval_ns + refresh_ns / 2u) / refresh_ns);
-            const uint64_t snapped_interval_ns = mult * refresh_ns;
-            uint64_t base_ns = paint_context_.display_timing_next_target_ns;
-            if (paint_context_.display_timing_last_actual_ns > base_ns) {
-              base_ns = paint_context_.display_timing_last_actual_ns;
-            }
-            if (base_ns > 0) {
-              paint_context_.display_timing_next_target_ns = base_ns + snapped_interval_ns;
-              // Present half a refresh early so SurfaceFlinger latches the exact
-              // target vsync edge rather than slipping into the next cycle.
-              desired_ns = (paint_context_.display_timing_next_target_ns > refresh_ns / 2u)
-                               ? (paint_context_.display_timing_next_target_ns - refresh_ns / 2u)
-                               : 0u;
+            const uint64_t step_ns = snap_display_timing_step_ns(target_interval_ns, refresh_ns);
+            const uint64_t now_ns = monotonic_now_ns();
+            const uint64_t target_ns = advance_display_timing_target_ns(
+                paint_context_.display_timing_next_target_ns,
+                paint_context_.display_timing_last_actual_ns, now_ns, step_ns, refresh_ns);
+            if (target_ns > refresh_ns / 2u) {
+              // Present half a refresh early so SurfaceFlinger latches the
+              // nearest refresh edge without slipping into the next cycle.
+              desired_ns = target_ns - refresh_ns / 2u;
             }
           }
         }
@@ -5527,6 +5637,17 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       display_timing_info.swapchainCount = 1;
       display_timing_info.pTimes = &display_timing_entry;
       present_info.pNext = &display_timing_info;
+    }
+    // On single-queue mobile devices (e.g. Adreno 830 queueCount=1), ensure the
+    // prior paint submission has retired BEFORE acquiring the global queue lock
+    // so Qualcomm WSI backpressure in vkQueuePresentKHR never freezes
+    // EXECUTE_SUBMISSION on the submission worker thread.
+    if (!frame_generated &&
+        vulkan_device_->queue_families()[paint_context_.present_queue_family].queues.size() <= 1u) {
+      const uint64_t cur_sub = paint_context_.submission_tracker.GetCurrentSubmission();
+      if (cur_sub >= 2u) {
+        paint_context_.submission_tracker.AwaitSubmissionCompletion(cur_sub - 2u);
+      }
     }
     if (reflex_marked) {
       ReflexMark(VK_LATENCY_MARKER_PRESENT_START_NV, guest_output_reflex_frame);
@@ -5572,12 +5693,33 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     // holding the real frame), each spaced by a share of a real frame.
     const float step_ms = std::clamp(
         frame_generation_.interval_ms / float(generated_count + 1), 2.0f, 25.0f);
+    const uint64_t fg_refresh_ns = refresh_display_timing_state();
+    const bool use_hw_fg_timing = hw_display_timing_ready && fg_refresh_ns > 0u;
+    uint64_t fg_base_ns = 0u;
+    uint64_t fg_step_ns = snap_display_timing_step_ns(uint64_t(double(step_ms) * 1e6),
+                                                      fg_refresh_ns);
+    if (use_hw_fg_timing) {
+      const uint64_t total_interval_ns = fg_step_ns * uint64_t(generated_count + 1u);
+      const uint64_t now_ns = monotonic_now_ns();
+      const uint64_t end_ns = advance_display_timing_target_ns(
+          paint_context_.display_timing_next_target_ns,
+          paint_context_.display_timing_last_actual_ns, now_ns, total_interval_ns, fg_refresh_ns);
+      if (end_ns > total_interval_ns) {
+        fg_base_ns = end_ns - total_interval_ns;
+      }
+    }
+    if (vulkan_device_->queue_families()[paint_context_.present_queue_family].queues.size() <= 1u) {
+      const uint64_t cur_sub = paint_context_.submission_tracker.GetCurrentSubmission();
+      if (cur_sub >= 2u) {
+        paint_context_.submission_tracker.AwaitSubmissionCompletion(cur_sub - 2u);
+      }
+    }
     const double refresh_hz = paint_context_.display_refresh_hz > 1.0
                                   ? paint_context_.display_refresh_hz
                                   : REXCVAR_GET(video_mode_refresh_rate);
     const double refresh_ms = refresh_hz > 1.0 ? 1000.0 / refresh_hz : 0.0;
     const double refreshes =
-        paint_context_.swapchain_is_fifo && refresh_ms > 0.0
+        !use_hw_fg_timing && paint_context_.swapchain_is_fifo && refresh_ms > 0.0
             ? std::floor(step_ms / refresh_ms + 0.5)
             : 0.0;
     if (refreshes >= 1.0) {
@@ -5587,7 +5729,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     const auto first_time = std::chrono::steady_clock::now();
     auto previous_time = first_time;
     for (uint32_t k = 0; k <= generated_count; ++k) {
-      if (k) {
+      if (k && !use_hw_fg_timing) {
         if (!paint_context_.swapchain_is_fifo) {
           // Without FIFO, wait until the GPU completes the combined submit on the
           // first step so the generated frame scans out before pacing subsequent
@@ -5618,16 +5760,24 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       const uint32_t img_idx = (k == 0) ? swapchain_image_index : generated_image_indices[k - 1];
       const VkSemaphore img_sem =
           (k == 0) ? present_semaphore : generated_present_semaphores[k - 1];
+      uint64_t desired_k_ns = 0u;
+      if (use_hw_fg_timing && fg_base_ns > 0u) {
+        const uint64_t target_k_ns = fg_base_ns + fg_step_ns * uint64_t(k + 1u);
+        desired_k_ns =
+            (target_k_ns > fg_refresh_ns / 2u) ? (target_k_ns - fg_refresh_ns / 2u) : 0u;
+      }
       if (k == generated_count) {
         frame_generation_.gap_ms_sum +=
-            std::chrono::duration<double, std::milli>(previous_time - first_time).count() /
-            double(generated_count);
-        present_result = present_image(img_idx, img_sem, reflex_present_id);
+            use_hw_fg_timing
+                ? double(fg_step_ns) * 1e-6
+                : (std::chrono::duration<double, std::milli>(previous_time - first_time).count() /
+                   double(generated_count));
+        present_result = present_image(img_idx, img_sem, reflex_present_id, desired_k_ns);
         break;
       }
       present_result = present_image(
-          img_idx, img_sem,
-          reflex_present_id ? reflex_present_id - generated_count + k : 0);
+          img_idx, img_sem, reflex_present_id ? reflex_present_id - generated_count + k : 0,
+          desired_k_ns);
       if (present_result != VK_SUCCESS && present_result != VK_SUBOPTIMAL_KHR) {
         break;
       }

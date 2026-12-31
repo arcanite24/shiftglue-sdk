@@ -43,6 +43,10 @@ struct FrameGeneratorInfo {
 // or null; output is VK_IMAGE_LAYOUT_GENERAL, writable by compute shaders.
 struct VulkanFrameGeneratorInputs {
   VulkanUpscalerImage present_color;
+  // Optional previous real frame's present_color (ping-ponged by the presenter
+  // in SHADER_READ_ONLY_OPTIMAL) so generators like MVFG can sample it directly
+  // without a full-resolution vkCmdCopyImage every frame.
+  VulkanUpscalerImage prev_present_color;
   VulkanUpscalerImage depth;
   VulkanUpscalerImage motion_vectors;
   VulkanUpscalerImage output;

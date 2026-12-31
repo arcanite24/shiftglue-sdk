@@ -228,6 +228,12 @@ class VulkanPresenter final : public Presenter {
   uint32_t FrameGenerationMultiplier() const override {
     return frame_generation_multiplier_.load(std::memory_order_relaxed);
   }
+  double display_refresh_hz() const override {
+    return display_refresh_hz_atomic_.load(std::memory_order_relaxed);
+  }
+  bool IsHardwareDisplayTimingActive() const override {
+    return hw_display_timing_active_.load(std::memory_order_relaxed);
+  }
   // Generated frames per real one at most (4x).
   static constexpr uint32_t kMaxGeneratedFrames = 3;
   PresentStats GetPresentStatsFromUIThread() const override;
@@ -883,6 +889,8 @@ class VulkanPresenter final : public Presenter {
     // At the swapchain size: the provider's input (the painted frame before
     // the HUD and the host UI), its output, and the finished real frame.
     FrameGenerationImage color;
+    FrameGenerationImage color_prev;
+    bool color_prev_valid = false;
     FrameGenerationImage output;
     // The second and third generated frames (3x and 4x).
     std::array<FrameGenerationImage, kMaxGeneratedFrames - 1> extra_outputs;
@@ -1029,6 +1037,8 @@ class VulkanPresenter final : public Presenter {
   // Set by painting: the last new guest frame got a generated one.
   std::atomic<bool> frame_generating_ = false;
   std::atomic<uint32_t> frame_generation_multiplier_ = 2;
+  std::atomic<double> display_refresh_hz_atomic_ = 0.0;
+  std::atomic<bool> hw_display_timing_active_ = false;
   // UP-1.5: the jitter sequence length it wants, 0 for none.
   std::atomic<uint32_t> guest_output_jitter_phases_ = 0;
   std::string swapchain_vsync_mode_;

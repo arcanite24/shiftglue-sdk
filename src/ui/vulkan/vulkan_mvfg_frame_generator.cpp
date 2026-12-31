@@ -95,12 +95,12 @@ class VulkanMvfgFrameGenerator final : public VulkanFrameGenerator {
     if (!has_camera) {
       return false;
     }
-    const bool reset_fg = !prev_valid_ || inputs.frame.reset;
+    const bool has_external_prev = inputs.prev_present_color.view != VK_NULL_HANDLE;
+    const bool reset_fg = (!has_external_prev && !prev_valid_) || inputs.frame.reset;
 
-    // On first frame or reset, prev_image_ isn't populated yet; bind present_color
-    // as a valid placeholder view and set reset flag (bit 1) so the shader outputs
-    // curr_color cleanly and VulkanPresenter clears state.reset for frame N+1.
-    if (!reset_fg && prev_layout_ != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+    // On first frame or reset, bind present_color as a valid placeholder view
+    // and set reset flag (bit 1) so the shader outputs curr_color cleanly.
+    if (!has_external_prev && !reset_fg && prev_layout_ != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
       VkImageMemoryBarrier b = {};
       b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
       b.srcAccessMask = prev_layout_ == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
@@ -123,7 +123,9 @@ class VulkanMvfgFrameGenerator final : public VulkanFrameGenerator {
     const VkDescriptorSet set = descriptor_sets_[descriptor_index_];
     descriptor_index_ = (descriptor_index_ + 1) % kDescriptorSetCount;
 
-    const VkImageView prev_bound_view = reset_fg ? inputs.present_color.view : prev_view_;
+    const VkImageView prev_bound_view =
+        reset_fg ? inputs.present_color.view
+                 : (has_external_prev ? inputs.prev_present_color.view : prev_view_);
     const VkDescriptorImageInfo infos[kBindingCount] = {
         {sampler_linear_, prev_bound_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {sampler_linear_, inputs.present_color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -179,9 +181,9 @@ class VulkanMvfgFrameGenerator final : public VulkanFrameGenerator {
     dfn.vkCmdDispatch(command_buffer, (display_width_ + 15u) / 16u, (display_height_ + 7u) / 8u,
                       1u);
 
-    // Copy current HUD-less present_color -> prev_image_ for the next frame.
-    // Note: present_color arrives in SHADER_READ_ONLY_OPTIMAL; restore it after copy.
-    {
+    // When the presenter ping-pongs state.color/color_prev directly, skip the
+    // full-resolution vkCmdCopyImage (-14.4 MB/frame DRAM bandwidth + 4 barriers).
+    if (!has_external_prev) {
       VkImageMemoryBarrier pre[2] = {};
       pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
       pre[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;

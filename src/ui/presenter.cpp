@@ -1140,7 +1140,18 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
       }
       assert_true(flow.effect_count < flow.effects.size());
       flow.effect_output_sizes[flow.effect_count] = ffx_last_size;
-      flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kFsrRcas;
+      // SGSR 2, QNN SR, ANF SR, and TAA already perform integrated adaptive
+      // sharpening inside their compute pass; appending 5-tap kFsrRcas would
+      // double-sharpen and waste a full-res fragment pass. Use 1-tap kBilinear
+      // so the temporal compute pass stays intermediate (effect_count == 2)
+      // while presenting into the swapchain at minimal GPU cost.
+      const bool built_in_sharpen =
+          config.GetEffect() == GuestOutputPaintConfig::Effect::kSgsr2 ||
+          config.GetEffect() == GuestOutputPaintConfig::Effect::kQnnSr ||
+          config.GetEffect() == GuestOutputPaintConfig::Effect::kAnfSr ||
+          config.GetEffect() == GuestOutputPaintConfig::Effect::kTaa;
+      flow.effects[flow.effect_count++] =
+          built_in_sharpen ? GuestOutputPaintEffect::kBilinear : GuestOutputPaintEffect::kFsrRcas;
     } else {
       // AMD FidelityFX Contrast Adaptive Sharpening - sharpen or downsample, or
       // upsample up to 2x2 if CAS is specified to be used for upscaling too.
@@ -1561,8 +1572,21 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
         execute_ui_drawers && now_ns - last_refresh_change_ns_ >= kStalledTitleNs;
     if (!erase_overlay && !repaint_stalled) return PaintResult::kNotPresented;
   }
-  const auto pacing = presentation_deadline_scheduler_.Plan(
-      now_ns, uint32_t(REXCVAR_GET(host_present_fps_limit)));
+  uint32_t effective_present_fps = uint32_t(REXCVAR_GET(host_present_fps_limit));
+  // When source presentation is active with an explicit guest render FPS cap
+  // (e.g. 60 fps on Android MAILBOX) and hardware display-timing isn't pacing
+  // FIFO presents, phase-lock PaintAndPresent to the exact target interval so
+  // asynchronous SDL wakeup arrival jitter does not produce sawtooth judder.
+  if (effective_present_fps == 0u && REXCVAR_GET(pinyon_shift_fh1_source_presentation) &&
+      !IsHardwareDisplayTimingActive() && !IsFrameGenerating()) {
+    const std::string render_fps_str =
+        rex::cvar::GetFlagByName("pinyon_shift_fh1_render_fps_limit");
+    const uint32_t render_fps = uint32_t(std::strtoul(render_fps_str.c_str(), nullptr, 10));
+    if (render_fps > 0u && render_fps <= 240u) {
+      effective_present_fps = render_fps;
+    }
+  }
+  const auto pacing = presentation_deadline_scheduler_.Plan(now_ns, effective_present_fps);
   if (pacing.missed_deadlines) {
     PROFILE_PRESENT_DEADLINE_MISS(int64_t(pacing.missed_deadlines));
   }
@@ -1571,7 +1595,13 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
         std::chrono::nanoseconds(pacing.deadline_ns));
     if (REXCVAR_GET(high_resolution_timer_waits)) {
       rex::thread::SleepUntil(deadline, std::chrono::microseconds(50));
-    } else if (REXCVAR_GET(host_present_sleep_spin) && pacing.wait_ns > 500000) {
+    } else if (
+#if !REX_PLATFORM_ANDROID
+        REXCVAR_GET(host_present_sleep_spin) &&
+#else
+        false &&
+#endif
+        pacing.wait_ns > 500000) {
       std::this_thread::sleep_until(deadline - std::chrono::microseconds(500));
       while (PresentationClock::now() < deadline) {
         std::this_thread::yield();

@@ -81,6 +81,7 @@ class QnnHtpBackend {
   void* qnn_context_handle_ = nullptr;
   void* qnn_graph_handle_ = nullptr;
   const void* qnn_vtable_ = nullptr;
+  void* cached_graph_execute_ = nullptr;
   NpuModelPack loaded_model_{};
   std::vector<uint8_t> model_bytes_;
 
