@@ -664,7 +664,14 @@ class VulkanPresenter final : public Presenter {
     uint32_t display_timing_present_id = 0;
     uint64_t display_timing_refresh_ns = 0;
     uint64_t display_timing_last_actual_ns = 0;
+    uint64_t display_timing_prev_actual_ns = 0;
     uint64_t display_timing_next_target_ns = 0;
+    uint32_t display_timing_cached_target_fps = 0;
+    uint32_t display_timing_late_count = 0;
+    uint64_t display_timing_total_samples = 0;
+    std::vector<double> display_timing_hw_deltas_ms;
+    std::vector<double> display_timing_margins_ms;
+    void LogAndResetDisplayTimingStats(const char* reason);
     // NVIDIA Reflex: `swapchain` while its latency sleep mode is on, for the
     // guest threads that sleep and mark (rex/latency.h). Null before the
     // swapchain is retired or destroyed, under reflex_mutex.

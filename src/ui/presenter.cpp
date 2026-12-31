@@ -28,6 +28,10 @@
 #include <rex/ui/upscaler.h>
 #include <rex/ui/window.h>
 
+#if REX_PLATFORM_ANDROID
+#include <sys/resource.h>
+#endif
+
 
 REXCVAR_DEFINE_BOOL(host_present_from_non_ui_thread, true, "UI/Presenter",
                     "Allow presentation from non-UI thread");
@@ -1574,23 +1578,45 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
   }
   uint32_t effective_present_fps = uint32_t(REXCVAR_GET(host_present_fps_limit));
   // When source presentation is active with an explicit guest render FPS cap
-  // (e.g. 60 fps on Android MAILBOX) and hardware display-timing isn't pacing
-  // FIFO presents, phase-lock PaintAndPresent to the exact target interval so
-  // asynchronous SDL wakeup arrival jitter does not produce sawtooth judder.
+  // (e.g. 60 fps on Android FIFO/MAILBOX), phase-lock PaintAndPresent to the
+  // exact target interval so asynchronous SDL wakeup / GPU fence arrival jitter
+  // never produces CPU-side sawtooth present_delta judder or bursts multiple
+  // swapchain images ahead of SurfaceFlinger.
   if (effective_present_fps == 0u && REXCVAR_GET(pinyon_shift_fh1_source_presentation) &&
-      !IsHardwareDisplayTimingActive() && !IsFrameGenerating()) {
-    const std::string render_fps_str =
-        rex::cvar::GetFlagByName("pinyon_shift_fh1_render_fps_limit");
-    const uint32_t render_fps = uint32_t(std::strtoul(render_fps_str.c_str(), nullptr, 10));
-    if (render_fps > 0u && render_fps <= 240u) {
-      effective_present_fps = render_fps;
+      !IsFrameGenerating()) {
+    static uint32_t s_cached_render_fps = 0u;
+    static uint32_t s_cache_tick = 0u;
+    if ((s_cache_tick++ % 60u) == 0u) {
+      const std::string render_fps_str =
+          rex::cvar::GetFlagByName("pinyon_shift_fh1_render_fps_limit");
+      s_cached_render_fps = uint32_t(std::strtoul(render_fps_str.c_str(), nullptr, 10));
     }
+    if (s_cached_render_fps > 0u && s_cached_render_fps <= 240u) {
+      effective_present_fps = s_cached_render_fps;
+    }
+  }
+  // If a guest frame was dropped in the mailbox since our last present, our
+  // deadline phase is lagging ~1 full interval behind guest PublishGuestOutput;
+  // gently advance the phase by 2 ms so pqd returns to 0 and drops stop.
+  static uint64_t s_last_seen_dropped = 0u;
+  const uint64_t cur_dropped =
+      perf::GetTotalCounter(perf::CounterId::kDroppedPresentCount);
+  if (cur_dropped > s_last_seen_dropped) {
+    s_last_seen_dropped = cur_dropped;
+    presentation_deadline_scheduler_.NudgeEarlier(2'000'000);
   }
   const auto pacing = presentation_deadline_scheduler_.Plan(now_ns, effective_present_fps);
   if (pacing.missed_deadlines) {
     PROFILE_PRESENT_DEADLINE_MISS(int64_t(pacing.missed_deadlines));
   }
   if (pacing.wait_ns > 0) {
+#if REX_PLATFORM_ANDROID
+    thread_local bool s_android_qos_set = false;
+    if (!s_android_qos_set) {
+      setpriority(PRIO_PROCESS, 0, -8);
+      s_android_qos_set = true;
+    }
+#endif
     auto deadline = PresentationClock::time_point(
         std::chrono::nanoseconds(pacing.deadline_ns));
     if (REXCVAR_GET(high_resolution_timer_waits)) {

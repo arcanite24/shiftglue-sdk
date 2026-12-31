@@ -605,6 +605,8 @@ void SleepUntil(std::chrono::steady_clock::time_point deadline, std::chrono::mic
   while (Clock::now() < deadline) {
 #if defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
 #else
     sched_yield();
 #endif

@@ -39,9 +39,17 @@ class PresentationDeadlineScheduler {
 
     const int64_t lateness_ns = now_ns - next_deadline_ns_;
     decision.missed_deadlines = uint64_t(lateness_ns / interval_ns_);
-    next_deadline_ns_ +=
-        int64_t(decision.missed_deadlines + 1) * interval_ns_;
+    // Re-anchor cleanly to now_ns + interval_ns_ instead of staying permanently
+    // out-of-phase (lateness < interval_ns_ every frame -> wait_ns == 0 forever)
+    // when the guest producer shifts phase after a camera/mode transition.
+    next_deadline_ns_ = now_ns + interval_ns_;
     return decision;
+  }
+
+  void NudgeEarlier(int64_t delta_ns) {
+    if (initialized_ && delta_ns > 0) {
+      next_deadline_ns_ -= delta_ns;
+    }
   }
 
   void Reset() {

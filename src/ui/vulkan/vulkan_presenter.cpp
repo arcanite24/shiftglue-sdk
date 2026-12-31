@@ -79,7 +79,7 @@ REXCVAR_DEFINE_INT32(android_present_divisor, 0, "UI/Presenter",
                      "output at the render scale; 1 is the display's size")
     .range(0, 8)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_UINT32(vulkan_android_swapchain_images, 4, "UI/Presenter",
+REXCVAR_DEFINE_UINT32(vulkan_android_swapchain_images, 5, "UI/Presenter",
                       "Android: minimum FIFO swapchain images requested (clamped to the "
                       "surface's min/max) to avoid SurfaceFlinger acquire stalls at 60-120 Hz")
     .range(2, 8)
@@ -3876,7 +3876,49 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   return swapchain;
 }
 
+void VulkanPresenter::PaintContext::LogAndResetDisplayTimingStats(const char* reason) {
+  if (!display_timing_hw_deltas_ms.empty()) {
+    auto pct = [](std::vector<double> v, double p) -> double {
+      if (v.empty()) return 0.0;
+      std::sort(v.begin(), v.end());
+      const size_t idx = std::min(v.size() - 1u, size_t(std::llround((p / 100.0) * double(v.size() - 1u))));
+      return v[idx];
+    };
+    const size_t n = display_timing_hw_deltas_ms.size();
+    std::vector<double> dhw;
+    if (n > 1u) {
+      dhw.reserve(n - 1u);
+      for (size_t i = 1u; i < n; ++i) {
+        dhw.push_back(std::fabs(display_timing_hw_deltas_ms[i] - display_timing_hw_deltas_ms[i - 1u]));
+      }
+    }
+    size_t in_60 = 0u, in_120 = 0u;
+    for (double dt : display_timing_hw_deltas_ms) {
+      if (dt >= 15.8 && dt <= 17.5) ++in_60;
+      if (dt >= 7.8 && dt <= 8.9) ++in_120;
+    }
+    REXLOG_INFO(
+        "VulkanPresenter: DisplayTimingStats ({}, N={}): hw_dt p50={:.2f} p95={:.2f} p99={:.2f} "
+        "[15.8..17.5]={:.1f}% [7.8..8.9]={:.1f}% | |dhw| p50={:.2f} p95={:.2f} p99={:.2f} | "
+        "margin_p05={:.2f}ms late={}",
+        reason ? reason : "window", n, pct(display_timing_hw_deltas_ms, 50.0),
+        pct(display_timing_hw_deltas_ms, 95.0), pct(display_timing_hw_deltas_ms, 99.0),
+        100.0 * double(in_60) / double(n), 100.0 * double(in_120) / double(n),
+        pct(dhw, 50.0), pct(dhw, 95.0), pct(dhw, 99.0),
+        pct(display_timing_margins_ms, 5.0), display_timing_late_count);
+    display_timing_hw_deltas_ms.clear();
+    display_timing_margins_ms.clear();
+    display_timing_late_count = 0;
+  }
+}
+
 VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
+  LogAndResetDisplayTimingStats("retire");
+  display_timing_prev_actual_ns = 0;
+  display_timing_last_actual_ns = 0;
+  display_timing_next_target_ns = 0;
+  display_timing_present_id = 0;
+  display_timing_cached_target_fps = 0;
   {
     // The guest threads stop sleeping and marking on it first.
     std::lock_guard<std::mutex> lock(reflex_mutex);
@@ -5504,14 +5546,39 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     if (dfn.vkGetPastPresentationTimingGOOGLE(vulkan_device_->device(), paint_context_.swapchain,
                                               &past_count, nullptr) == VK_SUCCESS &&
         past_count > 0) {
-      VkPastPresentationTimingGOOGLE past_buf[8];
-      uint32_t fetch = std::min<uint32_t>(past_count, 8u);
+      VkPastPresentationTimingGOOGLE past_buf[16];
+      uint32_t fetch = std::min<uint32_t>(past_count, 16u);
       if (dfn.vkGetPastPresentationTimingGOOGLE(vulkan_device_->device(), paint_context_.swapchain,
                                                 &fetch, past_buf) == VK_SUCCESS) {
+        std::sort(past_buf, past_buf + fetch,
+                  [](const VkPastPresentationTimingGOOGLE& a,
+                     const VkPastPresentationTimingGOOGLE& b) {
+                    return a.actualPresentTime < b.actualPresentTime;
+                  });
         for (uint32_t pi = 0; pi < fetch; ++pi) {
-          if (past_buf[pi].actualPresentTime > paint_context_.display_timing_last_actual_ns) {
-            paint_context_.display_timing_last_actual_ns = past_buf[pi].actualPresentTime;
+          const auto& pt = past_buf[pi];
+          if (pt.actualPresentTime > paint_context_.display_timing_last_actual_ns) {
+            if (paint_context_.display_timing_prev_actual_ns > 0u &&
+                pt.actualPresentTime > paint_context_.display_timing_prev_actual_ns) {
+              const double dt_ms =
+                  double(pt.actualPresentTime - paint_context_.display_timing_prev_actual_ns) * 1e-6;
+              if (dt_ms >= 2.0 && dt_ms <= 250.0) {
+                paint_context_.display_timing_hw_deltas_ms.push_back(dt_ms);
+                paint_context_.display_timing_margins_ms.push_back(double(pt.presentMargin) * 1e-6);
+                if (pt.desiredPresentTime > 0u && paint_context_.display_timing_refresh_ns > 0u &&
+                    pt.actualPresentTime >
+                        pt.desiredPresentTime + paint_context_.display_timing_refresh_ns) {
+                  ++paint_context_.display_timing_late_count;
+                }
+                ++paint_context_.display_timing_total_samples;
+              }
+            }
+            paint_context_.display_timing_prev_actual_ns = pt.actualPresentTime;
+            paint_context_.display_timing_last_actual_ns = pt.actualPresentTime;
           }
+        }
+        if (paint_context_.display_timing_hw_deltas_ms.size() >= 300u) {
+          paint_context_.LogAndResetDisplayTimingStats("300f");
         }
       }
     }
@@ -5547,8 +5614,12 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
                                              uint64_t now_ns, uint64_t step_ns,
                                              uint64_t refresh_ns) -> uint64_t {
     if (step_ns == 0u || refresh_ns == 0u) return 0u;
-    const uint64_t min_future = now_ns + refresh_ns / 2u;
-    const uint64_t max_future = now_ns + step_ns * 2u;
+    // Keep target_ns at least (step_ns + refresh_ns) ahead of now_ns so after
+    // subtracting refresh_ns/2 for desiredPresentTime, the GPU + SurfaceFlinger
+    // pipeline always has >= step_ns + refresh_ns/2 (~20.7 ms on 120 Hz / 60 fps,
+    // ~12.4 ms on 120 Hz / MVFG 2x) of scanout margin even at warm Q4 GPU loads.
+    const uint64_t min_future = now_ns + step_ns + refresh_ns;
+    const uint64_t max_future = now_ns + step_ns * 3u + refresh_ns;
     if (next_ns > 0u) {
       next_ns += step_ns;
     }
@@ -5605,16 +5676,22 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       const uint64_t refresh_ns = refresh_display_timing_state();
       uint64_t desired_ns = explicit_desired_ns;
       if (desired_ns == 0u && refresh_ns > 0u && !frame_generated) {
-        const std::string fps_str = rex::cvar::GetFlagByName("pinyon_shift_fh1_render_fps_limit");
-        const uint32_t render_fps = uint32_t(std::strtoul(fps_str.c_str(), nullptr, 10));
-        const std::string host_fps_str = rex::cvar::GetFlagByName("host_present_fps_limit");
-        const uint32_t host_fps = uint32_t(std::strtoul(host_fps_str.c_str(), nullptr, 10));
-        uint32_t target_fps = 0;
-        if (render_fps > 0 && host_fps > 0) {
-          target_fps = std::min(render_fps, host_fps);
-        } else {
-          target_fps = render_fps ? render_fps : host_fps;
+        if (paint_context_.display_timing_cached_target_fps == 0u ||
+            (paint_context_.display_timing_present_id % 60u) == 0u) {
+          const std::string fps_str =
+              rex::cvar::GetFlagByName("pinyon_shift_fh1_render_fps_limit");
+          const uint32_t render_fps = uint32_t(std::strtoul(fps_str.c_str(), nullptr, 10));
+          const std::string host_fps_str = rex::cvar::GetFlagByName("host_present_fps_limit");
+          const uint32_t host_fps = uint32_t(std::strtoul(host_fps_str.c_str(), nullptr, 10));
+          uint32_t tfps = 0;
+          if (render_fps > 0 && host_fps > 0) {
+            tfps = std::min(render_fps, host_fps);
+          } else {
+            tfps = render_fps ? render_fps : host_fps;
+          }
+          paint_context_.display_timing_cached_target_fps = tfps;
         }
+        const uint32_t target_fps = paint_context_.display_timing_cached_target_fps;
         if (target_fps > 0) {
           const uint64_t target_interval_ns = UINT64_C(1000000000) / target_fps;
           if (target_interval_ns > (refresh_ns * 5u) / 4u) {
