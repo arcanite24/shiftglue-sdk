@@ -36,7 +36,11 @@ REXCVAR_DEFINE_INT32(host_present_fps_limit, 60, "UI/Presenter",
                      "Host presentation FPS limit (0 disables pacing)")
     .range(0, 240);
 
+#if REX_PLATFORM_ANDROID
+REXCVAR_DEFINE_BOOL(host_present_sleep_spin, false, "UI/Presenter",
+#else
 REXCVAR_DEFINE_BOOL(host_present_sleep_spin, true, "UI/Presenter",
+#endif
                     "Use a sleep/yield hybrid for host presentation pacing");
 
 REXCVAR_DEFINE_BOOL(pinyon_shift_fh1_source_presentation, false, "Pinyon Shift",
@@ -62,10 +66,12 @@ REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
                       "(temporal FSR through the FidelityFX runtime), dlss (DLSS through NGX), "
                       "xess (Intel XeSS Vulkan), gsr (Snapdragon GSR 1 upscale, Vulkan), "
                       "taa (built-in Karis-weighted TAA / TAA-U), "
-                      "sgsr2 (Qualcomm SGSR 2 mobile-tuned temporal AA / upscaler); "
+                      "sgsr2 (Qualcomm SGSR 2 mobile-tuned temporal AA / upscaler), "
+                      "qnn_sr (Qualcomm Hexagon HTP NPU SR, falls back to sgsr2), "
+                      "anf_sr (Adreno Neural Fusion SR on 8 Elite+, falls back to sgsr2); "
                       "FSR 1 when the temporal upscaler is unavailable")
     .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3", "fsr4", "dlss", "xess", "gsr", "taa",
-              "sgsr2"});
+              "sgsr2", "qnn_sr", "anf_sr"});
 
 REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
                       rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessDefault,
@@ -140,6 +146,12 @@ GuestOutputPaintConfig::Effect ParsePresentEffect(const std::string& effect_name
   }
   if (lowered == "sgsr2") {
     return GuestOutputPaintConfig::Effect::kSgsr2;
+  }
+  if (lowered == "qnn_sr") {
+    return GuestOutputPaintConfig::Effect::kQnnSr;
+  }
+  if (lowered == "anf_sr") {
+    return GuestOutputPaintConfig::Effect::kAnfSr;
   }
 #endif
   if (lowered == "gsr") {

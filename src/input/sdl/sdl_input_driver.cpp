@@ -50,6 +50,16 @@ REXCVAR_DEFINE_INT32(pad_gyro_sensitivity, 100, "Input",
                      "of tilt, 200 at 22.5")
     .range(25, 400)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+#if REX_PLATFORM_ANDROID
+REXCVAR_DEFINE_DOUBLE(pad_outer_deadzone, 0.05, "Input",
+#else
+REXCVAR_DEFINE_DOUBLE(pad_outer_deadzone, 0.0, "Input",
+#endif
+                      "Outer stick saturation margin (0.0-0.25): rescales [-(1-dz), +(1-dz)] to "
+                      "[-32767, +32767] so circular or under-travelling Android gamepads reliably "
+                      "cross FH1's 0.90 digital menu threshold")
+    .range(0.0, 0.25)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 // Racing wheels (FB-2). The guest sees one XInput wheel: steering on the left
 // stick X, throttle on the right trigger, brake on the left trigger.
@@ -1001,16 +1011,33 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
   }
 }
 
+namespace {
+
+int16_t NormalizeStickAxis(int16_t raw, bool invert_y) {
+  // Symmetric negation clamped to [-32767, +32767]: avoids ~v turning rest 0
+  // into -1, full down +32767 into -32768 (INT16_MIN), and TU4 sub_82CB9CB8
+  // signed int32 overflow when (-32768)^2 + (-32768)^2 wraps negative.
+  int32_t v = invert_y ? -int32_t(raw) : int32_t(raw);
+  v = std::clamp(v, -32767, 32767);
+  const double outer_dz = std::clamp(REXCVAR_GET(pad_outer_deadzone), 0.0, 0.25);
+  if (outer_dz > 0.0) {
+    const double scale = 1.0 / (1.0 - outer_dz);
+    v = std::clamp(int32_t(std::lround(double(v) * scale)), -32767, 32767);
+  }
+  return static_cast<int16_t>(v);
+}
+
+}  // namespace
+
 void SDLInputDriver::SyncAxesFromSdlLocked(ControllerState& controller) {
   if (!controller.sdl) {
     return;
   }
-  auto invert_y = [](int16_t v) -> int16_t { return v == 0 ? int16_t(0) : static_cast<int16_t>(~v); };
   auto& pad = controller.state.gamepad;
-  const int16_t lx = SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_LEFTX);
-  const int16_t ly = invert_y(SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_LEFTY));
-  const int16_t rx = SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_RIGHTX);
-  const int16_t ry = invert_y(SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_RIGHTY));
+  const int16_t lx = NormalizeStickAxis(SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_LEFTX), false);
+  const int16_t ly = NormalizeStickAxis(SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_LEFTY), true);
+  const int16_t rx = NormalizeStickAxis(SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_RIGHTX), false);
+  const int16_t ry = NormalizeStickAxis(SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_RIGHTY), true);
   const uint8_t lt = static_cast<uint8_t>(
       std::max<int16_t>(0, SDL_GetGamepadAxis(controller.sdl, SDL_GAMEPAD_AXIS_LEFT_TRIGGER)) >> 7);
   const uint8_t rt = static_cast<uint8_t>(
@@ -1053,16 +1080,16 @@ void SDLInputDriver::OnControllerDeviceAxisMotionLocked(const SDL_Event& event) 
   auto& pad = controllers_.at(*idx).state.gamepad;
   switch (event.gaxis.axis) {
     case SDL_GAMEPAD_AXIS_LEFTX:
-      pad.thumb_lx = event.gaxis.value;
+      pad.thumb_lx = NormalizeStickAxis(event.gaxis.value, false);
       break;
     case SDL_GAMEPAD_AXIS_LEFTY:
-      pad.thumb_ly = ~event.gaxis.value;
+      pad.thumb_ly = NormalizeStickAxis(event.gaxis.value, true);
       break;
     case SDL_GAMEPAD_AXIS_RIGHTX:
-      pad.thumb_rx = event.gaxis.value;
+      pad.thumb_rx = NormalizeStickAxis(event.gaxis.value, false);
       break;
     case SDL_GAMEPAD_AXIS_RIGHTY:
-      pad.thumb_ry = ~event.gaxis.value;
+      pad.thumb_ry = NormalizeStickAxis(event.gaxis.value, true);
       break;
     case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:
       pad.left_trigger = static_cast<uint8_t>(event.gaxis.value >> 7);

@@ -77,6 +77,35 @@ class VulkanFrameGenerator {
   // present_color and this one's into output; false if nothing was recorded.
   virtual bool Dispatch(VkCommandBuffer command_buffer,
                         const VulkanFrameGeneratorInputs& inputs) = 0;
+  // Optional split-submit seam for hybrid GPU+NPU frame generation.
+  virtual bool RequiresSplitSubmit() const { return false; }
+  virtual VkSemaphore GetPrePassSignalSemaphore() const { return VK_NULL_HANDLE; }
+  virtual int ExportPrePassSyncFd() { return -1; }
+  virtual VkSemaphore ImportPostPassSyncFd(int sync_fd) {
+    (void)sync_fd;
+    return VK_NULL_HANDLE;
+  }
+  virtual bool RecordPrePass(VkCommandBuffer command_buffer,
+                             const VulkanFrameGeneratorInputs& inputs,
+                             int* out_wait_sync_fd = nullptr) {
+    (void)command_buffer;
+    (void)inputs;
+    if (out_wait_sync_fd) *out_wait_sync_fd = -1;
+    return false;
+  }
+  virtual bool ExecuteExternal(const VulkanFrameGeneratorInputs& inputs, int wait_sync_fd,
+                               int* out_signal_sync_fd = nullptr) {
+    (void)inputs;
+    (void)wait_sync_fd;
+    if (out_signal_sync_fd) *out_signal_sync_fd = -1;
+    return false;
+  }
+  virtual bool RecordPostPass(VkCommandBuffer command_buffer,
+                              const VulkanFrameGeneratorInputs& inputs) {
+    (void)command_buffer;
+    (void)inputs;
+    return false;
+  }
   // Frees what Prepare made (the GPU must be done with it).
   virtual void Release() = 0;
   // Generated frames per Dispatch, up to info().max_generated; set while
@@ -95,6 +124,10 @@ std::unique_ptr<VulkanFrameGenerator> CreateVulkanLsfgFrameGenerator(const Vulka
 // Lightweight Vulkan compute motion-vector 2x frame generator (works on every
 // Vulkan 1.1+ device including Android without external SDK runtimes).
 std::unique_ptr<VulkanFrameGenerator> CreateVulkanMvfgFrameGenerator(const VulkanDevice* device);
+// Hybrid Qualcomm Hexagon HTP NPU 2x frame generator (dynamic QNN / LiteRT).
+std::unique_ptr<VulkanFrameGenerator> CreateVulkanQnnFrameGenerator(const VulkanDevice* device);
+// Qualcomm Adreno Neural Fusion 2x frame generator (dynamic libanf.so on 8 Elite+).
+std::unique_ptr<VulkanFrameGenerator> CreateVulkanAnfFrameGenerator(const VulkanDevice* device);
 
 }  // namespace vulkan
 }  // namespace ui

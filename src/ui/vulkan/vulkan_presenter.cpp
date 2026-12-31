@@ -31,6 +31,7 @@
 #include <rex/platform.h>
 #include <rex/thread.h>
 #include <rex/ui/flags.h>
+#include <rex/ui/vulkan/npu_device_probe.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
@@ -113,8 +114,10 @@ REXCVAR_DEFINE_STRING(present_frame_generation, "off", "UI/Presenter",
                       "(NVIDIA DLSS frame generation, RTX 40 and newer), lsfg (Lossless Scaling "
                       "frame generation from the player's Lossless.dll), or mvfg (built-in "
                       "Vulkan compute motion-vector 2x frame generation for all GPUs including "
-                      "Android). The swapchain is remade when it is turned on")
-    .allowed({"off", "fsr3", "dlss", "lsfg", "mvfg"})
+                      "Android), qnn_fg (Qualcomm Hexagon HTP hybrid 2x FG, falls back to mvfg), "
+                      "or anf_fg (Adreno Neural Fusion 2x FG on 8 Elite+, falls back to mvfg). "
+                      "The swapchain is remade when it is turned on")
+    .allowed({"off", "fsr3", "dlss", "lsfg", "mvfg", "qnn_fg", "anf_fg"})
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(present_latency_log, false, "UI/Presenter",
@@ -372,14 +375,17 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
   command_buffer_allocate_info.pNext = nullptr;
   command_buffer_allocate_info.commandPool = draw_command_pool_;
   command_buffer_allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  command_buffer_allocate_info.commandBufferCount = 1;
-  if (dfn.vkAllocateCommandBuffers(device, &command_buffer_allocate_info, &draw_command_buffer_) !=
+  command_buffer_allocate_info.commandBufferCount = 2;
+  VkCommandBuffer allocated_cmds[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  if (dfn.vkAllocateCommandBuffers(device, &command_buffer_allocate_info, allocated_cmds) !=
       VK_SUCCESS) {
     REXLOG_ERROR(
-        "VulkanPresenter: Failed to allocate a command buffer for drawing to a "
+        "VulkanPresenter: Failed to allocate command buffers for drawing to a "
         "swapchain");
     return false;
   }
+  draw_command_buffer_ = allocated_cmds[0];
+  split_pre_command_buffer_ = allocated_cmds[1];
 
   return true;
 }
@@ -687,6 +693,14 @@ void VulkanPresenter::ProbeUpscalersAndFrameGenerators() const {
             CreateVulkanMvfgFrameGenerator(vulkan_device_)) {
       local_generators.push_back(std::move(generator));
     }
+    if (std::unique_ptr<VulkanFrameGenerator> generator =
+            CreateVulkanQnnFrameGenerator(vulkan_device_)) {
+      local_generators.push_back(std::move(generator));
+    }
+    if (std::unique_ptr<VulkanFrameGenerator> generator =
+            CreateVulkanAnfFrameGenerator(vulkan_device_)) {
+      local_generators.push_back(std::move(generator));
+    }
   }
   if (upscaler_probe_cancel_.load(std::memory_order_acquire)) {
     for (std::unique_ptr<VulkanUpscaler>& upscaler : local_upscalers) {
@@ -810,13 +824,30 @@ VulkanUpscaler* VulkanPresenter::GetTemporalUpscaler(const GuestOutputPaintConfi
     case GuestOutputPaintConfig::Effect::kSgsr2:
       id = "sgsr2";
       break;
+    case GuestOutputPaintConfig::Effect::kQnnSr:
+      id = "qnn_sr";
+      break;
+    case GuestOutputPaintConfig::Effect::kAnfSr:
+      id = "anf_sr";
+      break;
     default:
       return nullptr;
   }
   EnsureUpscalersProbed();
   for (const std::unique_ptr<VulkanUpscaler>& upscaler : upscalers_) {
     if (upscaler->info().id == id) {
-      return upscaler->info().available ? upscaler.get() : nullptr;
+      if (upscaler->info().available) {
+        return upscaler.get();
+      }
+      break;
+    }
+  }
+  const std::string_view fallback_id = ResolveUpscalerFallbackId(id, false);
+  if (!fallback_id.empty()) {
+    for (const std::unique_ptr<VulkanUpscaler>& upscaler : upscalers_) {
+      if (upscaler->info().id == fallback_id && upscaler->info().available) {
+        return upscaler.get();
+      }
     }
   }
   return nullptr;
@@ -953,7 +984,47 @@ bool VulkanPresenter::DispatchTemporalUpscaler(
   }
   inputs.frame = frame;
   const uint32_t query_slot = BeginTemporalUpscaleTiming(command_buffer, upscaler, frame);
-  if (!upscaler.Dispatch(command_buffer, inputs)) {
+  bool dispatched = false;
+  if (upscaler.RequiresSplitSubmit() && active_split_pre_cmd_ != VK_NULL_HANDLE) {
+    const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+    VkCommandBufferBeginInfo pre_bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    pre_bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (dfn.vkBeginCommandBuffer(active_split_pre_cmd_, &pre_bi) == VK_SUCCESS) {
+      int unused_fd = -1;
+      const bool pre_ok = upscaler.RecordPrePass(active_split_pre_cmd_, inputs, &unused_fd);
+      const VkResult end_res = dfn.vkEndCommandBuffer(active_split_pre_cmd_);
+      if (pre_ok && end_res == VK_SUCCESS) {
+        VkSemaphore pre_sig_sem = upscaler.GetPrePassSignalSemaphore();
+        VkSubmitInfo pre_submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        pre_submit.commandBufferCount = 1;
+        pre_submit.pCommandBuffers = &active_split_pre_cmd_;
+        if (pre_sig_sem != VK_NULL_HANDLE) {
+          pre_submit.signalSemaphoreCount = 1;
+          pre_submit.pSignalSemaphores = &pre_sig_sem;
+        }
+        VkResult sub_res = VK_ERROR_UNKNOWN;
+        {
+          const VulkanDevice::Queue::Acquisition q =
+              vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+          sub_res = dfn.vkQueueSubmit(q.queue(), 1, &pre_submit, VK_NULL_HANDLE);
+        }
+        if (sub_res == VK_SUCCESS) {
+          const int wait_fd = upscaler.ExportPrePassSyncFd();
+          int signal_fd = -1;
+          if (upscaler.ExecuteExternal(inputs, wait_fd, &signal_fd)) {
+            VkSemaphore post_wait_sem = upscaler.ImportPostPassSyncFd(signal_fd);
+            if (post_wait_sem != VK_NULL_HANDLE) {
+              active_split_wait_semaphores_.push_back(post_wait_sem);
+            }
+            dispatched = upscaler.RecordPostPass(command_buffer, inputs);
+          }
+        }
+      }
+    }
+  } else {
+    dispatched = upscaler.Dispatch(command_buffer, inputs);
+  }
+  if (!dispatched) {
     state.output_valid = false;
     return false;
   }
@@ -1070,6 +1141,14 @@ VulkanFrameGenerator* VulkanPresenter::GetFrameGenerator() const {
   for (const std::unique_ptr<VulkanFrameGenerator>& candidate : frame_generators_) {
     if (candidate->info().id == id && candidate->info().available) {
       return candidate.get();
+    }
+  }
+  const std::string_view fallback_id = ResolveFrameGenFallbackId(id, false);
+  if (!fallback_id.empty()) {
+    for (const std::unique_ptr<VulkanFrameGenerator>& candidate : frame_generators_) {
+      if (candidate->info().id == fallback_id && candidate->info().available) {
+        return candidate.get();
+      }
     }
   }
   return nullptr;
@@ -1612,7 +1691,45 @@ bool VulkanPresenter::RecordFrameGeneration(
       inputs.generation_height = uint32_t(y1 - y0);
     }
   }
-  const bool generated = generator->Dispatch(command_buffer, inputs);
+  bool generated = false;
+  if (generator->RequiresSplitSubmit() && active_split_pre_cmd_ != VK_NULL_HANDLE) {
+    VkCommandBufferBeginInfo pre_bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    pre_bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (dfn.vkBeginCommandBuffer(active_split_pre_cmd_, &pre_bi) == VK_SUCCESS) {
+      int unused_fd = -1;
+      const bool pre_ok = generator->RecordPrePass(active_split_pre_cmd_, inputs, &unused_fd);
+      const VkResult end_res = dfn.vkEndCommandBuffer(active_split_pre_cmd_);
+      if (pre_ok && end_res == VK_SUCCESS) {
+        VkSemaphore pre_sig_sem = generator->GetPrePassSignalSemaphore();
+        VkSubmitInfo pre_submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        pre_submit.commandBufferCount = 1;
+        pre_submit.pCommandBuffers = &active_split_pre_cmd_;
+        if (pre_sig_sem != VK_NULL_HANDLE) {
+          pre_submit.signalSemaphoreCount = 1;
+          pre_submit.pSignalSemaphores = &pre_sig_sem;
+        }
+        VkResult sub_res = VK_ERROR_UNKNOWN;
+        {
+          const VulkanDevice::Queue::Acquisition q =
+              vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+          sub_res = dfn.vkQueueSubmit(q.queue(), 1, &pre_submit, VK_NULL_HANDLE);
+        }
+        if (sub_res == VK_SUCCESS) {
+          const int wait_fd = generator->ExportPrePassSyncFd();
+          int signal_fd = -1;
+          if (generator->ExecuteExternal(inputs, wait_fd, &signal_fd)) {
+            VkSemaphore post_wait_sem = generator->ImportPostPassSyncFd(signal_fd);
+            if (post_wait_sem != VK_NULL_HANDLE) {
+              active_split_wait_semaphores_.push_back(post_wait_sem);
+            }
+            generated = generator->RecordPostPass(command_buffer, inputs);
+          }
+        }
+      }
+    }
+  } else {
+    generated = generator->Dispatch(command_buffer, inputs);
+  }
   const int32_t capture_mode = REXCVAR_GET(present_frame_generation_capture);
   const bool debug_grid = generated && capture_mode == 2 && !paint_context_.swapchain_hdr &&
                           state.debug.image != VK_NULL_HANDLE;
@@ -2649,6 +2766,10 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     VkSwapchainKHR old_swapchain = paint_context_.PrepareForSwapchainRetirement();
     bool surface_unusable;
     paint_context_.swapchain_last_present_id = 0;
+    paint_context_.display_timing_present_id = 0;
+    paint_context_.display_timing_refresh_ns = 0;
+    paint_context_.display_timing_last_actual_ns = 0;
+    paint_context_.display_timing_next_target_ns = 0;
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
         vulkan_device_, paint_context_.vulkan_surface, new_surface_width, new_surface_height,
         old_swapchain, paint_context_.present_queue_family, new_swapchain_format,
@@ -2761,6 +2882,10 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     }
     bool surface_unusable;
     paint_context_.swapchain_last_present_id = 0;
+    paint_context_.display_timing_present_id = 0;
+    paint_context_.display_timing_refresh_ns = 0;
+    paint_context_.display_timing_last_actual_ns = 0;
+    paint_context_.display_timing_next_target_ns = 0;
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
         vulkan_device_, paint_context_.vulkan_surface, new_surface_width, new_surface_height,
         VK_NULL_HANDLE, paint_context_.present_queue_family, new_swapchain_format,
@@ -3201,22 +3326,31 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   // Android's swapchain scales its images to the window, so a smaller one
   // costs no composition: on a Mali-G720 at 2960x1848, half the size saved
   // 0.4-2 ms of GPU time a frame (MALI_BACKLOG MT-1.9 in Pinyon Shift).
+  // Under Native ForzaTech, ComputeNativeFrameSizing already governs render
+  // and output resolution, so only auto-divide from Xenos draw_resolution_scale
+  // when running the Xenos renderer (explicit android_present_divisor > 1
+  // still applies in all modes).
   {
     uint32_t divisor = uint32_t(std::max(REXCVAR_GET(android_present_divisor), int32_t(0)));
     if (!divisor) {
-      auto scale = [](const char* name) {
-        const std::string value = rex::cvar::GetFlagByName(name);
-        const uint32_t parsed = uint32_t(std::strtoul(value.c_str(), nullptr, 10));
-        return std::max(parsed, uint32_t(1));
-      };
-      const uint32_t output_long = 1280 * scale("draw_resolution_scale_x");
-      const uint32_t output_short = 720 * scale("draw_resolution_scale_y");
-      const uint32_t surface_long = std::max(width, height);
-      const uint32_t surface_short = std::min(width, height);
-      divisor = 1;
-      while (surface_long / (divisor + 1) >= output_long &&
-             surface_short / (divisor + 1) >= output_short) {
-        ++divisor;
+      const std::string native_renderer = rex::cvar::GetFlagByName("pinyon_shift_native_renderer");
+      if (native_renderer == "xenos") {
+        auto scale = [](const char* name) {
+          const std::string value = rex::cvar::GetFlagByName(name);
+          const uint32_t parsed = uint32_t(std::strtoul(value.c_str(), nullptr, 10));
+          return std::max(parsed, uint32_t(1));
+        };
+        const uint32_t output_long = 1280 * scale("draw_resolution_scale_x");
+        const uint32_t output_short = 720 * scale("draw_resolution_scale_y");
+        const uint32_t surface_long = std::max(width, height);
+        const uint32_t surface_short = std::min(width, height);
+        divisor = 1;
+        while (surface_long / (divisor + 1) >= output_long &&
+               surface_short / (divisor + 1) >= output_short) {
+          ++divisor;
+        }
+      } else {
+        divisor = 1;
       }
     }
     if (divisor > 1) {
@@ -4153,6 +4287,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   }
 
   VkCommandBuffer draw_command_buffer = paint_submission.draw_command_buffer();
+  active_split_pre_cmd_ = paint_submission.split_pre_command_buffer();
+  active_split_wait_semaphores_.clear();
   VkCommandBufferBeginInfo command_buffer_begin_info;
   command_buffer_begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   command_buffer_begin_info.pNext = nullptr;
@@ -5182,25 +5318,32 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   VkSemaphore present_semaphore =
       paint_context_.swapchain_framebuffers[swapchain_image_index].present_semaphore;
   // UP-4: each generated frame's image is acquired and presented on its own.
-  std::array<VkSemaphore, 1 + kMaxGeneratedFrames> wait_semaphores = {acquire_semaphore};
-  std::array<VkPipelineStageFlags, 1 + kMaxGeneratedFrames> wait_stages = {
-      acquire_semaphore_wait_stage};
+  std::vector<VkSemaphore> wait_semaphores;
+  std::vector<VkPipelineStageFlags> wait_stages;
+  wait_semaphores.reserve(1 + kMaxGeneratedFrames + active_split_wait_semaphores_.size());
+  wait_stages.reserve(1 + kMaxGeneratedFrames + active_split_wait_semaphores_.size());
+  wait_semaphores.push_back(acquire_semaphore);
+  wait_stages.push_back(acquire_semaphore_wait_stage);
   std::array<VkSemaphore, 1 + kMaxGeneratedFrames> signal_semaphores = {present_semaphore};
   std::array<VkSemaphore, kMaxGeneratedFrames> generated_present_semaphores = {};
   if (!frame_generated) {
     generated_count = 0;
   }
   for (uint32_t k = 0; k < generated_count; ++k) {
-    wait_semaphores[1 + k] = generated_acquire_semaphores[k];
-    wait_stages[1 + k] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    wait_semaphores.push_back(generated_acquire_semaphores[k]);
+    wait_stages.push_back(VK_PIPELINE_STAGE_TRANSFER_BIT);
     generated_present_semaphores[k] =
         paint_context_.swapchain_framebuffers[generated_image_indices[k]].present_semaphore;
     signal_semaphores[1 + k] = generated_present_semaphores[k];
   }
+  for (VkSemaphore split_sem : active_split_wait_semaphores_) {
+    wait_semaphores.push_back(split_sem);
+    wait_stages.push_back(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  }
   VkSubmitInfo submit_info;
   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submit_info.pNext = nullptr;
-  submit_info.waitSemaphoreCount = 1 + generated_count;
+  submit_info.waitSemaphoreCount = uint32_t(wait_semaphores.size());
   submit_info.pWaitSemaphores = wait_semaphores.data();
   submit_info.pWaitDstStageMask = wait_stages.data();
   submit_info.commandBufferCount = command_buffer_count;
@@ -5311,6 +5454,79 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       present_id_info.pPresentIds = &present_id;
       present_info.pNext = &present_id_info;
       reflex_marked = reflex && wanted_id && present_id == reflex_present_id;
+    }
+    // VK_GOOGLE_display_timing fallback pacing (Android Adreno/Mali lack
+    // VK_KHR_present_wait): anchor presents to hardware refresh edges so a
+    // 60/90/120 fps target doesn't beat unevenly against a 144/165 Hz OLED.
+    VkPresentTimeGOOGLE display_timing_entry = {};
+    VkPresentTimesInfoGOOGLE display_timing_info = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
+    if (!present_wait && vulkan_device_->extensions().ext_GOOGLE_display_timing &&
+        paint_context_.swapchain_is_fifo && dfn.vkGetRefreshCycleDurationGOOGLE &&
+        dfn.vkGetPastPresentationTimingGOOGLE) {
+      if (paint_context_.display_timing_refresh_ns == 0) {
+        VkRefreshCycleDurationGOOGLE cycle{};
+        if (dfn.vkGetRefreshCycleDurationGOOGLE(vulkan_device_->device(), paint_context_.swapchain,
+                                                &cycle) == VK_SUCCESS &&
+            cycle.refreshDuration > 0) {
+          paint_context_.display_timing_refresh_ns = cycle.refreshDuration;
+        }
+      }
+      uint32_t past_count = 0;
+      if (dfn.vkGetPastPresentationTimingGOOGLE(vulkan_device_->device(), paint_context_.swapchain,
+                                                &past_count, nullptr) == VK_SUCCESS &&
+          past_count > 0) {
+        VkPastPresentationTimingGOOGLE past_buf[8];
+        uint32_t fetch = std::min<uint32_t>(past_count, 8u);
+        if (dfn.vkGetPastPresentationTimingGOOGLE(vulkan_device_->device(),
+                                                  paint_context_.swapchain, &fetch,
+                                                  past_buf) == VK_SUCCESS) {
+          for (uint32_t pi = 0; pi < fetch; ++pi) {
+            if (past_buf[pi].actualPresentTime > paint_context_.display_timing_last_actual_ns) {
+              paint_context_.display_timing_last_actual_ns = past_buf[pi].actualPresentTime;
+            }
+          }
+        }
+      }
+      const uint64_t refresh_ns = paint_context_.display_timing_refresh_ns;
+      uint64_t desired_ns = 0;
+      if (refresh_ns > 0) {
+        const std::string fps_str = rex::cvar::GetFlagByName("pinyon_shift_fh1_render_fps_limit");
+        const uint32_t render_fps = uint32_t(std::strtoul(fps_str.c_str(), nullptr, 10));
+        const std::string host_fps_str = rex::cvar::GetFlagByName("host_present_fps_limit");
+        const uint32_t host_fps = uint32_t(std::strtoul(host_fps_str.c_str(), nullptr, 10));
+        uint32_t target_fps = 0;
+        if (render_fps > 0 && host_fps > 0) {
+          target_fps = std::min(render_fps, host_fps);
+        } else {
+          target_fps = render_fps ? render_fps : host_fps;
+        }
+        if (target_fps > 0 && !frame_generated) {
+          const uint64_t target_interval_ns = UINT64_C(1000000000) / target_fps;
+          if (target_interval_ns > (refresh_ns * 5u) / 4u) {
+            const uint64_t mult = std::max<uint64_t>(
+                1u, (target_interval_ns + refresh_ns / 2u) / refresh_ns);
+            const uint64_t snapped_interval_ns = mult * refresh_ns;
+            uint64_t base_ns = paint_context_.display_timing_next_target_ns;
+            if (paint_context_.display_timing_last_actual_ns > base_ns) {
+              base_ns = paint_context_.display_timing_last_actual_ns;
+            }
+            if (base_ns > 0) {
+              paint_context_.display_timing_next_target_ns = base_ns + snapped_interval_ns;
+              // Present half a refresh early so SurfaceFlinger latches the exact
+              // target vsync edge rather than slipping into the next cycle.
+              desired_ns = (paint_context_.display_timing_next_target_ns > refresh_ns / 2u)
+                               ? (paint_context_.display_timing_next_target_ns - refresh_ns / 2u)
+                               : 0u;
+            }
+          }
+        }
+      }
+      display_timing_entry.presentID = ++paint_context_.display_timing_present_id;
+      display_timing_entry.desiredPresentTime = desired_ns;
+      display_timing_info.pNext = present_info.pNext;
+      display_timing_info.swapchainCount = 1;
+      display_timing_info.pTimes = &display_timing_entry;
+      present_info.pNext = &display_timing_info;
     }
     if (reflex_marked) {
       ReflexMark(VK_LATENCY_MARKER_PRESENT_START_NV, guest_output_reflex_frame);
@@ -5813,7 +6029,7 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
   const bool need_upscaler_at_boot =
       (active_effect == "dlss" || active_effect == "fsr2" || active_effect == "fsr3" ||
        active_effect == "fsr4" || active_effect == "xess" || active_effect == "taa" ||
-       active_effect == "sgsr2") ||
+       active_effect == "sgsr2" || active_effect == "qnn_sr" || active_effect == "anf_sr") ||
       (!active_fg.empty() && active_fg != "off");
   if (need_upscaler_at_boot) {
     ProbeUpscalersAndFrameGenerators();

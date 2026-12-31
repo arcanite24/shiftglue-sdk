@@ -427,6 +427,11 @@ void AccumulateSuppress(PadChordTerm& dst, const PadChordTerm& add) {
 }
 }  // namespace
 
+void InputSystem::SetPhysicalGamepadActivityCallback(std::function<void()> callback) {
+  std::lock_guard<std::mutex> lock(activity_callback_mutex_);
+  physical_gamepad_activity_callback_ = std::move(callback);
+}
+
 X_RESULT InputSystem::GetMergedState(uint32_t user_index, bool host_pads_only,
                                      X_INPUT_STATE* out_state) {
   SCOPE_profile_cpu_f("hid");
@@ -434,103 +439,120 @@ X_RESULT InputSystem::GetMergedState(uint32_t user_index, bool host_pads_only,
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
-  std::lock_guard<std::mutex> lock(devices_mutex_);
-  RefreshDevices();
-  std::vector<DeviceId> ids;
-  assignment_->DevicesForUser(user_index, ids);
+  bool any_physical_pad_active = false;
+  {
+    std::lock_guard<std::mutex> lock(devices_mutex_);
+    RefreshDevices();
+    std::vector<DeviceId> ids;
+    assignment_->DevicesForUser(user_index, ids);
 
-  struct ReadDevice {
-    X_INPUT_STATE state = {};
-    bool physical_pad = false;
-    bool is_kbm = false;
-  };
-  std::vector<ReadDevice> reads;
-  reads.reserve(ids.size());
-  PadExtraState merged_extra = {};
-  bool any_physical_pad = false;
-  for (DeviceId id : ids) {
-    auto* driver = DriverForDevice(id);
-    if (!driver || (host_pads_only && driver->is_keyboard_and_mouse())) {
-      continue;
-    }
-    X_INPUT_STATE state = {};
-    if (driver->GetDeviceState(id, &state) != X_ERROR_SUCCESS) {
-      continue;
-    }
-    active_devices_.Observe(user_index, id, state.gamepad);
-    const DeviceInfo* info = DeviceInfoFor(id);
-    const bool is_kbm = driver->is_keyboard_and_mouse();
-    const bool is_physical_pad = !is_kbm && (!info || !info->synthetic);
-    if (is_physical_pad) {
-      PadExtraState extra = {};
-      if (driver->GetDeviceExtraState(id, &extra) != X_ERROR_SUCCESS) {
-        extra.raw_xbuttons = uint16_t(state.gamepad.buttons);
-        extra.left_trigger = state.gamepad.left_trigger;
-        extra.right_trigger = state.gamepad.right_trigger;
+    struct ReadDevice {
+      X_INPUT_STATE state = {};
+      bool physical_pad = false;
+      bool is_kbm = false;
+    };
+    std::vector<ReadDevice> reads;
+    reads.reserve(ids.size());
+    PadExtraState merged_extra = {};
+    bool any_physical_pad = false;
+    for (DeviceId id : ids) {
+      auto* driver = DriverForDevice(id);
+      if (!driver || (host_pads_only && driver->is_keyboard_and_mouse())) {
+        continue;
       }
-      merged_extra.extra_buttons |= extra.extra_buttons;
-      merged_extra.raw_buttons |= extra.raw_buttons;
-      merged_extra.raw_xbuttons |= extra.raw_xbuttons;
-      merged_extra.left_trigger = std::max(merged_extra.left_trigger, extra.left_trigger);
-      merged_extra.right_trigger = std::max(merged_extra.right_trigger, extra.right_trigger);
-      any_physical_pad = true;
-    }
-    reads.push_back({state, is_physical_pad, is_kbm});
-  }
-
-  if (reads.empty()) {
-    return X_ERROR_DEVICE_NOT_CONNECTED;
-  }
-
-  // Evaluate host pad chords ONCE on the OR-merged state across all physical
-  // pads so idle/synthetic drivers (e.g. NopInputDriver) never clear chord
-  // latches mid-press. While interactive capture is suppressed, still latch
-  // currently-held chords without firing so cancelling capture never misfires.
-  PadChordTerm total_suppress = {};
-  if (any_physical_pad) {
-    const bool suppress_triggers = chord_capture_suppressed_.load(std::memory_order_relaxed);
-    AccumulateSuppress(total_suppress,
-                       ApplyPadChord(g_pad_chord_debug_overlay, REXCVAR_GET(pad_chord_debug_overlay),
-                                     user_index, merged_extra, suppress_triggers));
-    AccumulateSuppress(total_suppress,
-                       ApplyPadChord(g_pad_chord_game_menu, REXCVAR_GET(pad_chord_game_menu),
-                                     user_index, merged_extra, suppress_triggers));
-    AccumulateSuppress(total_suppress,
-                       ApplyPadChord(g_pad_chord_renderer_toggle,
-                                     REXCVAR_GET(pad_chord_renderer_toggle), user_index,
-                                     merged_extra, suppress_triggers));
-    AccumulateSuppress(total_suppress,
-                       ApplyPadChord(g_pad_chord_renderer_capture,
-                                     REXCVAR_GET(pad_chord_renderer_capture), user_index,
-                                     merged_extra, suppress_triggers));
-  }
-
-  X_INPUT_STATE merged = {};
-  bool any = false;
-  for (auto& rd : reads) {
-    if (!host_pads_only && !rd.is_kbm) {
-      if (rd.physical_pad) {
-        if (total_suppress.xbuttons) {
-          rd.state.gamepad.buttons =
-              uint16_t(rd.state.gamepad.buttons & ~total_suppress.xbuttons);
+      X_INPUT_STATE state = {};
+      if (driver->GetDeviceState(id, &state) != X_ERROR_SUCCESS) {
+        continue;
+      }
+      active_devices_.Observe(user_index, id, state.gamepad);
+      const DeviceInfo* info = DeviceInfoFor(id);
+      const bool is_kbm = driver->is_keyboard_and_mouse();
+      const bool is_physical_pad = !is_kbm && (!info || !info->synthetic);
+      if (is_physical_pad) {
+        PadExtraState extra = {};
+        if (driver->GetDeviceExtraState(id, &extra) != X_ERROR_SUCCESS) {
+          extra.raw_xbuttons = uint16_t(state.gamepad.buttons);
+          extra.left_trigger = state.gamepad.left_trigger;
+          extra.right_trigger = state.gamepad.right_trigger;
         }
-        if (total_suppress.left_trigger) rd.state.gamepad.left_trigger = 0;
-        if (total_suppress.right_trigger) rd.state.gamepad.right_trigger = 0;
+        if (!IsNeutral(state.gamepad) || extra.extra_buttons != 0u) {
+          any_physical_pad_active = true;
+        }
+        merged_extra.extra_buttons |= extra.extra_buttons;
+        merged_extra.raw_buttons |= extra.raw_buttons;
+        merged_extra.raw_xbuttons |= extra.raw_xbuttons;
+        merged_extra.left_trigger = std::max(merged_extra.left_trigger, extra.left_trigger);
+        merged_extra.right_trigger = std::max(merged_extra.right_trigger, extra.right_trigger);
+        any_physical_pad = true;
       }
-      ApplyPadRemap(rd.state.gamepad);
+      reads.push_back({state, is_physical_pad, is_kbm});
     }
-    if (!any) {
-      merged = rd.state;
-      any = true;
-    } else {
-      MergeInto(merged, rd.state);
+
+    if (reads.empty()) {
+      return X_ERROR_DEVICE_NOT_CONNECTED;
+    }
+
+    // Evaluate host pad chords ONCE on the OR-merged state across all physical
+    // pads so idle/synthetic drivers (e.g. NopInputDriver) never clear chord
+    // latches mid-press. While interactive capture is suppressed, still latch
+    // currently-held chords without firing so cancelling capture never misfires.
+    PadChordTerm total_suppress = {};
+    if (any_physical_pad) {
+      const bool suppress_triggers = chord_capture_suppressed_.load(std::memory_order_relaxed);
+      AccumulateSuppress(total_suppress,
+                         ApplyPadChord(g_pad_chord_debug_overlay,
+                                       REXCVAR_GET(pad_chord_debug_overlay), user_index,
+                                       merged_extra, suppress_triggers));
+      AccumulateSuppress(total_suppress,
+                         ApplyPadChord(g_pad_chord_game_menu, REXCVAR_GET(pad_chord_game_menu),
+                                       user_index, merged_extra, suppress_triggers));
+      AccumulateSuppress(total_suppress,
+                         ApplyPadChord(g_pad_chord_renderer_toggle,
+                                       REXCVAR_GET(pad_chord_renderer_toggle), user_index,
+                                       merged_extra, suppress_triggers));
+      AccumulateSuppress(total_suppress,
+                         ApplyPadChord(g_pad_chord_renderer_capture,
+                                       REXCVAR_GET(pad_chord_renderer_capture), user_index,
+                                       merged_extra, suppress_triggers));
+    }
+
+    X_INPUT_STATE merged = {};
+    bool any = false;
+    for (auto& rd : reads) {
+      if (!host_pads_only && !rd.is_kbm) {
+        if (rd.physical_pad) {
+          if (total_suppress.xbuttons) {
+            rd.state.gamepad.buttons =
+                uint16_t(rd.state.gamepad.buttons & ~total_suppress.xbuttons);
+          }
+          if (total_suppress.left_trigger) rd.state.gamepad.left_trigger = 0;
+          if (total_suppress.right_trigger) rd.state.gamepad.right_trigger = 0;
+        }
+        ApplyPadRemap(rd.state.gamepad);
+      }
+      if (!any) {
+        merged = rd.state;
+        any = true;
+      } else {
+        MergeInto(merged, rd.state);
+      }
+    }
+    if (!host_pads_only) {
+      UpdateFeedbackLocked(user_index, ids, merged);
+    }
+    if (out_state) {
+      *out_state = merged;
     }
   }
-  if (!host_pads_only) {
-    UpdateFeedbackLocked(user_index, ids, merged);
-  }
-  if (out_state) {
-    *out_state = merged;
+  if (any_physical_pad_active) {
+    std::function<void()> cb;
+    {
+      std::lock_guard<std::mutex> cb_lock(activity_callback_mutex_);
+      cb = physical_gamepad_activity_callback_;
+    }
+    if (cb) {
+      cb();
+    }
   }
   return X_ERROR_SUCCESS;
 }

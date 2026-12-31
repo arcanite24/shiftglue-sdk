@@ -364,18 +364,25 @@ void* OpenAndroidCustomVulkanDriver(const std::filesystem::path& drivers_root) {
     return nullptr;
   }
   // Settings the driver reads from the environment when it loads.
+  // TU_DEBUG=sysmem and IR3_SHADER_DEBUG=nopreamble are Xenos PM4 workarounds
+  // (many tiny passes/draws); Native ForzaTech relies on Adreno GMEM transient
+  // MSAA and uniform preambles, so only apply them when running the Xenos
+  // renderer unless the user explicitly sets them in android_gpu_driver_env.
+  const std::string native_renderer = rex::cvar::GetFlagByName("pinyon_shift_native_renderer");
+  const bool xenos_renderer = (native_renderer == "xenos");
   const std::string driver_env = REXCVAR_GET(android_gpu_driver_env);
-  if (REXCVAR_GET(android_gpu_driver_no_preamble) && !getenv("IR3_SHADER_DEBUG") &&
+  if (xenos_renderer && REXCVAR_GET(android_gpu_driver_no_preamble) &&
+      !getenv("IR3_SHADER_DEBUG") &&
       driver_env.find("IR3_SHADER_DEBUG=") == std::string::npos) {
     setenv("IR3_SHADER_DEBUG", "nopreamble", 0);
-    REXLOG_INFO("Custom GPU driver {}: IR3_SHADER_DEBUG=nopreamble", name);
+    REXLOG_INFO("Custom GPU driver {}: IR3_SHADER_DEBUG=nopreamble (xenos)", name);
   }
   const bool is_turnip = name.find("turnip") != std::string::npos ||
                          library.find("freedreno") != std::string::npos;
-  if (is_turnip && REXCVAR_GET(android_gpu_driver_sysmem) && !getenv("TU_DEBUG") &&
-      driver_env.find("TU_DEBUG=") == std::string::npos) {
+  if (xenos_renderer && is_turnip && REXCVAR_GET(android_gpu_driver_sysmem) &&
+      !getenv("TU_DEBUG") && driver_env.find("TU_DEBUG=") == std::string::npos) {
     setenv("TU_DEBUG", "sysmem", 0);
-    REXLOG_INFO("Custom GPU driver {}: TU_DEBUG=sysmem", name);
+    REXLOG_INFO("Custom GPU driver {}: TU_DEBUG=sysmem (xenos)", name);
   }
   if (is_turnip) {
     const std::filesystem::path mesa_cache = std::filesystem::path(internal) / "mesa_shader_cache";

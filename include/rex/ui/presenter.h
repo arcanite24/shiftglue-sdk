@@ -239,6 +239,10 @@ class Presenter {
       kTaa,
       // Mobile-tuned 2-pass Qualcomm SGSR 2 temporal AA & upscaler (every Vulkan GPU).
       kSgsr2,
+      // Qualcomm Hexagon HTP NPU temporal neural SR (falls back to SGSR 2 if unavailable).
+      kQnnSr,
+      // Qualcomm Adreno Neural Fusion temporal SR (falls back to SGSR 2 if unavailable).
+      kAnfSr,
 #endif
       // Snapdragon Game Super Resolution 1 (one spatial pass) where the
       // presenter has it (SupportsGsr), bilinear elsewhere.
@@ -250,7 +254,7 @@ class Presenter {
     static constexpr bool IsTemporalEffect(Effect effect) {
       return effect == Effect::kFsr2 || effect == Effect::kFsr3 || effect == Effect::kFsr4 ||
              effect == Effect::kDlss || effect == Effect::kXess || effect == Effect::kTaa ||
-             effect == Effect::kSgsr2;
+             effect == Effect::kSgsr2 || effect == Effect::kQnnSr || effect == Effect::kAnfSr;
     }
 #endif
 

@@ -11,10 +11,12 @@
 #include <cctype>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <list>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -140,6 +142,7 @@ struct CachedFileEntry {
   const uint64_t write_timestamp;
   const bool whole_file_mode;
   std::atomic<bool> whole_file_ready{false};
+  std::atomic<uint64_t> last_chunk_index{UINT64_MAX};
 
   std::mutex io_mutex;
   std::unique_ptr<FileHandle> handle;
@@ -294,6 +297,19 @@ class ReadCacheState {
       if (avail < take) {
         break;
       }
+      if (!use_whole_file) {
+        const uint64_t prev_chunk =
+            file->last_chunk_index.exchange(chunk_index, std::memory_order_acq_rel);
+        if (prev_chunk != UINT64_MAX && chunk_index == prev_chunk + 1) {
+          const uint64_t next_chunk = chunk_index + 1;
+          const uint64_t next_base = next_chunk * chunk_size;
+          if (next_base < file->file_size) {
+            const size_t next_len = static_cast<size_t>(
+                std::min<uint64_t>(chunk_size, file->file_size - next_base));
+            EnqueueReadAhead(file, next_chunk, next_base, next_len, budget);
+          }
+        }
+      }
     }
     *out_bytes_read = copied;
     return X_STATUS_SUCCESS;
@@ -317,6 +333,10 @@ class ReadCacheState {
   void RecordBypassedFile() { bypassed_files_.fetch_add(1, std::memory_order_relaxed); }
 
   void Clear() {
+    {
+      std::lock_guard<std::mutex> ra_lock(readahead_mutex_);
+      readahead_queue_.clear();
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     chunks_.clear();
     lru_.clear();
@@ -509,6 +529,81 @@ class ReadCacheState {
     }
   }
 
+  struct ReadAheadJob {
+    std::shared_ptr<CachedFileEntry> file;
+    uint64_t chunk_index = 0;
+    uint64_t chunk_base = 0;
+    size_t chunk_len = 0;
+    uint64_t budget = 0;
+  };
+
+  void EnqueueReadAhead(const std::shared_ptr<CachedFileEntry>& file, uint64_t chunk_index,
+                        uint64_t chunk_base, size_t chunk_len, uint64_t budget) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (chunks_.find(ChunkKey{file->file_id, chunk_index}) != chunks_.end()) {
+        return;
+      }
+    }
+    std::lock_guard<std::mutex> ra_lock(readahead_mutex_);
+    if (!readahead_started_) {
+      readahead_started_ = true;
+      readahead_thread_ = std::thread([this]() { ReadAheadLoop(); });
+    }
+    if (readahead_queue_.size() >= 4u) {
+      return;
+    }
+    for (const auto& j : readahead_queue_) {
+      if (j.file->file_id == file->file_id && j.chunk_index == chunk_index) {
+        return;
+      }
+    }
+    readahead_queue_.push_back(ReadAheadJob{file, chunk_index, chunk_base, chunk_len, budget});
+    readahead_cv_.notify_one();
+  }
+
+  void ReadAheadLoop() {
+    for (;;) {
+      ReadAheadJob job{};
+      {
+        std::unique_lock<std::mutex> ra_lock(readahead_mutex_);
+        readahead_cv_.wait(ra_lock,
+                           [&]() { return readahead_stop_ || !readahead_queue_.empty(); });
+        if (readahead_stop_) {
+          return;
+        }
+        job = std::move(readahead_queue_.front());
+        readahead_queue_.pop_front();
+      }
+      if (BudgetBytes() == 0) {
+        continue;
+      }
+      (void)GetOrLoadChunk(job.file, job.chunk_index, job.chunk_base, job.chunk_len, false,
+                           job.budget);
+    }
+  }
+
+ public:
+  ~ReadCacheState() {
+    {
+      std::lock_guard<std::mutex> ra_lock(readahead_mutex_);
+      readahead_stop_ = true;
+      readahead_queue_.clear();
+    }
+    readahead_cv_.notify_all();
+    if (readahead_thread_.joinable()) {
+      readahead_thread_.join();
+    }
+  }
+
+ private:
+  std::mutex readahead_mutex_;
+  std::condition_variable readahead_cv_;
+  std::deque<ReadAheadJob> readahead_queue_;
+  std::thread readahead_thread_;
+  bool readahead_started_ = false;
+  bool readahead_stop_ = false;
+
   std::mutex mutex_;
   std::condition_variable cv_;
   std::unordered_map<std::string, std::shared_ptr<CachedFileEntry>> files_;
@@ -615,6 +710,21 @@ bool HostPathReadCache::IsEligibleEntry(const HostPathEntry* entry, uint32_t des
 uint64_t HostPathReadCache::DetectDefaultBudgetBytes() {
   static const uint64_t kDetected = []() -> uint64_t {
     const uint64_t ram = QueryTotalPhysicalRamBytes();
+#if defined(__ANDROID__)
+    // Android physical RAM reported by sysconf(_SC_PHYS_PAGES) excludes
+    // modem/firmware carveout (~0.6-0.9 GiB), so a 12 GB device reports
+    // ~11.1-11.4 GiB and an 8 GB device reports ~7.3-7.6 GiB.
+    if (ram >= 11ull * kGiB) {
+      return 256ull * kMiB;
+    }
+    if (ram >= 7ull * kGiB) {
+      return 128ull * kMiB;
+    }
+    if (ram >= 5ull * kGiB) {
+      return 64ull * kMiB;
+    }
+    return 0;
+#else
     if (ram >= 96ull * kGiB) {
       return 4096ull * kMiB;
     }
@@ -625,6 +735,7 @@ uint64_t HostPathReadCache::DetectDefaultBudgetBytes() {
       return 512ull * kMiB;
     }
     return 0;
+#endif
   }();
   return kDetected;
 }

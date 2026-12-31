@@ -451,6 +451,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   if (with_swapchain) {
     // #2.
     XE_UI_VULKAN_STRUCT_EXTENSION(KHR_swapchain)
+    // #93, for Android presentation timing when VK_KHR_present_wait is absent.
+    XE_UI_VULKAN_STRUCT_EXTENSION(GOOGLE_display_timing)
     if (get_physical_device_properties2_supported) {
       // #295 and #249, for presentation pacing (vulkan_present_wait).
       XE_UI_VULKAN_STRUCT_EXTENSION(KHR_present_id)
@@ -535,6 +537,16 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       // VK_KHR_create_renderpass2, core in 1.2).
       XE_UI_VULKAN_STRUCT_EXTENSION(KHR_fragment_shading_rate)
     }
+#if defined(VK_KHR_external_semaphore_fd)
+    XE_UI_VULKAN_STRUCT_EXTENSION(KHR_external_semaphore_fd)
+#endif
+#if defined(VK_ANDROID_external_memory_android_hardware_buffer)
+    XE_UI_VULKAN_STRUCT_EXTENSION(ANDROID_external_memory_android_hardware_buffer)
+#endif
+    requested_extensions.emplace("VK_QCOM_tile_memory_heap",
+                                 &device->extensions_.ext_QCOM_tile_memory_heap);
+    requested_extensions.emplace("VK_QCOM_image_processing",
+                                 &device->extensions_.ext_QCOM_image_processing);
   }
 
 #undef XE_UI_VULKAN_STRUCT_EXTENSION
@@ -1327,6 +1339,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   if (device->extensions_.ext_KHR_present_wait) {
 #include <rex/ui/vulkan/functions/device_khr_present_wait.inc>
   }
+  if (device->extensions_.ext_GOOGLE_display_timing) {
+#include <rex/ui/vulkan/functions/device_google_display_timing.inc>
+  }
   if (device->extensions_.ext_EXT_hdr_metadata) {
 #include <rex/ui/vulkan/functions/device_ext_hdr_metadata.inc>
   }
@@ -1336,6 +1351,21 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   if (device->extensions_.ext_KHR_fragment_shading_rate) {
 #include <rex/ui/vulkan/functions/device_khr_fragment_shading_rate.inc>
   }
+#if defined(VK_KHR_external_semaphore_fd)
+  if (device->extensions_.ext_KHR_external_semaphore_fd) {
+    dfn.vkGetSemaphoreFdKHR = PFN_vkGetSemaphoreFdKHR(
+        ifn.vkGetDeviceProcAddr(device->device_, "vkGetSemaphoreFdKHR"));
+    dfn.vkImportSemaphoreFdKHR = PFN_vkImportSemaphoreFdKHR(
+        ifn.vkGetDeviceProcAddr(device->device_, "vkImportSemaphoreFdKHR"));
+  }
+#endif
+#if defined(VK_ANDROID_external_memory_android_hardware_buffer)
+  if (device->extensions_.ext_ANDROID_external_memory_android_hardware_buffer) {
+    dfn.vkGetAndroidHardwareBufferPropertiesANDROID =
+        PFN_vkGetAndroidHardwareBufferPropertiesANDROID(ifn.vkGetDeviceProcAddr(
+            device->device_, "vkGetAndroidHardwareBufferPropertiesANDROID"));
+  }
+#endif
 #undef XE_UI_VULKAN_FUNCTION_PROMOTED
 
 #undef XE_UI_VULKAN_FUNCTION

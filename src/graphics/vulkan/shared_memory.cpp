@@ -96,10 +96,16 @@ bool VulkanSharedMemory::Initialize() {
       case 0:
         sparse_broken = true;
         break;
-      case 1:
-        sparse_broken = std::string_view(vulkan_device->properties().deviceName).find("740") ==
-                        std::string_view::npos;
+      case 1: {
+        const std::string_view dev_name(vulkan_device->properties().deviceName);
+        // Allowlist Adreno 740 (Odin 2 / 8 Gen 2) and Adreno 8xx (830 / 8 Elite)
+        // on modern Turnip Gen8, saving ~290 MB of dense shared-memory RAM.
+        const bool allowlisted = dev_name.find("740") != std::string_view::npos ||
+                                 dev_name.find("830") != std::string_view::npos ||
+                                 dev_name.find("Adreno (TM) 8") != std::string_view::npos;
+        sparse_broken = !allowlisted;
         break;
+      }
       default:
         break;
     }

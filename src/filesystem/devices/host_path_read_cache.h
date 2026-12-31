@@ -35,7 +35,11 @@ struct HostPathReadCacheStats {
 
 class HostPathReadCache {
  public:
+#if defined(__ANDROID__)
+  static constexpr size_t kChunkSize = 512u * 1024u;
+#else
   static constexpr size_t kChunkSize = 256u * 1024u;
+#endif
   static constexpr size_t kWholeFileThreshold = 16u * 1024u * 1024u;
 
   static bool IsEligiblePath(const std::filesystem::path& host_path);

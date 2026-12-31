@@ -275,6 +275,8 @@ class VulkanDevice {
     // Have optional features not implied by these being true.
     bool ext_KHR_present_id = false;    // #295
     bool ext_KHR_present_wait = false;  // #249
+    // Android display timing for smooth frame pacing when present_wait is absent.
+    bool ext_GOOGLE_display_timing = false;  // #93
     // The mastering levels of an HDR10 swapchain.
     bool ext_EXT_hdr_metadata = false;  // #106
     // NVIDIA Reflex, with timelineSemaphore for its sleep.
@@ -285,6 +287,11 @@ class VulkanDevice {
     bool ext_KHR_fragment_shading_rate = false;  // #227
     // Only with vulkan_image_compression_report.
     bool ext_EXT_image_compression_control = false;  // #339
+    // Zero-copy GPU <-> NPU external memory & sync_fd + Adreno Neural Fusion hints.
+    bool ext_ANDROID_external_memory_android_hardware_buffer = false;  // #130
+    bool ext_KHR_external_semaphore_fd = false;                        // #80
+    bool ext_QCOM_tile_memory_heap = false;
+    bool ext_QCOM_image_processing = false;
   };
 
   const Extensions& extensions() const { return extensions_; }
@@ -312,12 +319,22 @@ class VulkanDevice {
 #include <rex/ui/vulkan/functions/device_khr_push_descriptor.inc>
     // VK_KHR_present_wait (#249)
 #include <rex/ui/vulkan/functions/device_khr_present_wait.inc>
+    // VK_GOOGLE_display_timing (#93)
+#include <rex/ui/vulkan/functions/device_google_display_timing.inc>
     // VK_EXT_hdr_metadata (#106)
 #include <rex/ui/vulkan/functions/device_ext_hdr_metadata.inc>
     // VK_NV_low_latency2 (#506)
 #include <rex/ui/vulkan/functions/device_nv_low_latency2.inc>
     // VK_KHR_fragment_shading_rate (#227)
 #include <rex/ui/vulkan/functions/device_khr_fragment_shading_rate.inc>
+#if defined(VK_KHR_external_semaphore_fd)
+    PFN_vkGetSemaphoreFdKHR vkGetSemaphoreFdKHR = nullptr;
+    PFN_vkImportSemaphoreFdKHR vkImportSemaphoreFdKHR = nullptr;
+#endif
+#if defined(VK_ANDROID_external_memory_android_hardware_buffer)
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID vkGetAndroidHardwareBufferPropertiesANDROID =
+        nullptr;
+#endif
 #undef XE_UI_VULKAN_FUNCTION_PROMOTED
 #undef XE_UI_VULKAN_FUNCTION
   };

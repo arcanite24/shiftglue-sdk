@@ -470,6 +470,7 @@ class VulkanPresenter final : public Presenter {
       }
       VkCommandPool draw_command_pool() const { return draw_command_pool_; }
       VkCommandBuffer draw_command_buffer() const { return draw_command_buffer_; }
+      VkCommandBuffer split_pre_command_buffer() const { return split_pre_command_buffer_; }
 
      private:
       explicit Submission(const VulkanDevice* const vulkan_device)
@@ -481,6 +482,7 @@ class VulkanPresenter final : public Presenter {
       std::array<VkSemaphore, kMaxGeneratedFrames> frame_generation_acquire_semaphores_ = {};
       VkCommandPool draw_command_pool_ = VK_NULL_HANDLE;
       VkCommandBuffer draw_command_buffer_ = VK_NULL_HANDLE;
+      VkCommandBuffer split_pre_command_buffer_ = VK_NULL_HANDLE;
     };
 
     static constexpr uint32_t kSubmissionCount = 3;
@@ -650,6 +652,13 @@ class VulkanPresenter final : public Presenter {
     // vulkan_present_wait: the last present ID given on `swapchain`, 0 for
     // none yet.
     uint64_t swapchain_last_present_id = 0;
+    // VK_GOOGLE_display_timing state on `swapchain` (used on Android when
+    // VK_KHR_present_wait is unavailable to pace FIFO frames cleanly against
+    // high-refresh panels such as 144/165 Hz OLEDs).
+    uint32_t display_timing_present_id = 0;
+    uint64_t display_timing_refresh_ns = 0;
+    uint64_t display_timing_last_actual_ns = 0;
+    uint64_t display_timing_next_target_ns = 0;
     // NVIDIA Reflex: `swapchain` while its latency sleep mode is on, for the
     // guest threads that sleep and mark (rex/latency.h). Null before the
     // swapchain is retired or destroyed, under reflex_mutex.
@@ -824,6 +833,10 @@ class VulkanPresenter final : public Presenter {
   // (ConnectOrReconnectPaintingToSurfaceFromUIThread,
   // DisconnectPaintingFromSurfaceFromUIThreadImpl) by the thread doing it, as
   // well as by presenter initialization and shutdown.
+  // Split-submit state for external co-processors (e.g. Qualcomm Hexagon HTP).
+  VkCommandBuffer active_split_pre_cmd_ = VK_NULL_HANDLE;
+  std::vector<VkSemaphore> active_split_wait_semaphores_;
+
   PaintContext paint_context_;
 
   // Advanced by every guest output refresh (refresher thread; the consumer

@@ -511,6 +511,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   void StopSubmissionWorker();
   void SubmissionWorkerMain();
   void AwaitSubmissionWorker();
+  // Waits only until in-flight deferred present steps drop below
+  // `max_in_flight` and a guest-output mailbox slot is writable (or the worker
+  // goes idle), avoiding draining the entire queue to zero on transient >16ms
+  // submission spikes.
+  void AwaitSubmissionWorkerPresentSlot(ui::Presenter* presenter, uint64_t max_in_flight);
   // Waits until the worker has passed `submission` to vkQueueSubmit: its fence
   // must not be waited for before (the fence is externally synchronized, and
   // an AMD driver fails a wait for a fence that was never submitted).

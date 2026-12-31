@@ -58,6 +58,10 @@ class InputSystem : public system::IInputSystem {
   /// Merged physical extra/raw button state (paddles, L4/R4, MISC1..6, touchpad,
   /// unmapped BTN0..63, raw Xbox buttons & triggers) for host UI & bind capture.
   X_RESULT GetHostPadExtraState(uint32_t user_index, PadExtraState* out_extra);
+  /// Registers a callback invoked whenever a non-synthetic physical gamepad
+  /// reports non-neutral input (e.g. to auto-hide on-screen touch controls).
+  void SetPhysicalGamepadActivityCallback(std::function<void()> callback);
+
   /// Suppresses host pad-chord triggers while an interactive bind prompt is recording.
   void SetChordCaptureSuppressed(bool suppressed) {
     chord_capture_suppressed_.store(suppressed, std::memory_order_relaxed);
@@ -114,6 +118,8 @@ class InputSystem : public system::IInputSystem {
   std::vector<InputDriver*> device_owners_;
 
   std::function<bool()> active_callback_;
+  std::mutex activity_callback_mutex_;
+  std::function<void()> physical_gamepad_activity_callback_;
 
   // DualSense feedback, per guest user.
   std::array<dualsense::TriggerModel, kMaxGuestUsers> trigger_models_;

@@ -44,8 +44,15 @@ set(REXUI_VULKAN_SOURCES
     vulkan/vulkan_xess_upscaler.cpp
     vulkan/vulkan_taa_upscaler.cpp
     vulkan/vulkan_sgsr2_upscaler.cpp
+    vulkan/npu_device_probe.cpp
+    vulkan/qnn_htp_backend.cpp
+    vulkan/ahwb_vk_bridge.cpp
+    vulkan/vulkan_qnn_upscaler.cpp
+    vulkan/vulkan_anf_upscaler.cpp
     vulkan/vulkan_lsfg_frame_generator.cpp
     vulkan/vulkan_mvfg_frame_generator.cpp
+    vulkan/vulkan_qnn_frame_generator.cpp
+    vulkan/vulkan_anf_frame_generator.cpp
     vulkan/vulkan_device.cpp
     vulkan/vulkan_immediate_drawer.cpp
     vulkan/vulkan_instance.cpp

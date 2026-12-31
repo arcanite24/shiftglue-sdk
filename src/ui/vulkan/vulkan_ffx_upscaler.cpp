@@ -931,6 +931,12 @@ std::vector<std::unique_ptr<VulkanUpscaler>> CreateVulkanUpscalers(
   if (std::unique_ptr<VulkanUpscaler> sgsr2 = CreateVulkanSgsr2Upscaler(device)) {
     upscalers.push_back(std::move(sgsr2));
   }
+  if (std::unique_ptr<VulkanUpscaler> qnn_sr = CreateVulkanQnnUpscaler(device)) {
+    upscalers.push_back(std::move(qnn_sr));
+  }
+  if (std::unique_ptr<VulkanUpscaler> anf_sr = CreateVulkanAnfUpscaler(device)) {
+    upscalers.push_back(std::move(anf_sr));
+  }
   return upscalers;
 }
 

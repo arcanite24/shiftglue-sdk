@@ -4872,11 +4872,12 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
     present_deferred_presenter_ = presenter;
   }
   // Allow up to 2 frames of CPU/submission overlap matching kMaxFramesInFlight=3
-  // and kGuestOutputMailboxSize=3; only drain if the queue depth hits 2 or no
-  // writable mailbox slot is free.
+  // and kGuestOutputMailboxSize=3; only wait until depth drops below 2 and a
+  // writable mailbox slot is free (never drain the whole queue to zero, which
+  // causes a 2-frame ping-pong sawtooth whenever one submission exceeds 16ms).
   if (present_steps_queued_ - present_steps_done_.load(std::memory_order_acquire) >= 2 ||
       (presenter->IsGuestOutputPublishDeferred() && !presenter->HasWritableGuestOutputSlot())) {
-    AwaitSubmissionWorker();
+    AwaitSubmissionWorkerPresentSlot(presenter, 2);
   }
 
   if (pending_pipeline_binds_) {
@@ -10801,9 +10802,9 @@ void VulkanCommandProcessor::SubmissionWorkerMain() {
     if (job.tape) {
       submission_free_tapes_.push_back(std::move(job.tape));
       submission_worker_submitted_.store(job.submission, std::memory_order_release);
-      submission_worker_progress_.notify_all();
     }
     submission_worker_busy_ = false;
+    submission_worker_progress_.notify_all();
     if (submission_jobs_.empty()) {
       submission_worker_idle_.notify_all();
     }
@@ -10878,6 +10879,34 @@ void VulkanCommandProcessor::AwaitSubmissionWorker() {
     REXGPU_WARN("FENCE_WAIT[10078:AwaitWorkerIdle] {:.2f} ms frame={} pres_done={} pres_queued={}",
                 double(wait_ns) / 1e6, frame_current_,
                 present_steps_done_.load(std::memory_order_relaxed), present_steps_queued_);
+  }
+}
+
+void VulkanCommandProcessor::AwaitSubmissionWorkerPresentSlot(ui::Presenter* presenter,
+                                                              uint64_t max_in_flight) {
+  if (!async_submission_) {
+    return;
+  }
+  const auto wait_start = std::chrono::steady_clock::now();
+  std::unique_lock<std::mutex> lock(submission_worker_mutex_);
+  submission_worker_progress_.wait(lock, [this, presenter, max_in_flight]() {
+    const uint64_t in_flight =
+        present_steps_queued_ - present_steps_done_.load(std::memory_order_acquire);
+    const bool slot_ready =
+        in_flight < max_in_flight &&
+        (!presenter || !presenter->IsGuestOutputPublishDeferred() ||
+         presenter->HasWritableGuestOutputSlot());
+    return slot_ready || (submission_jobs_.empty() && !submission_worker_busy_);
+  });
+  const int64_t wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - wait_start)
+                              .count();
+  PERF_counter_add(kGpuThreadFenceWaitNs, wait_ns);
+  if (wait_ns >= 20'000'000) {
+    REXGPU_WARN(
+        "FENCE_WAIT[10079:AwaitPresentSlot] {:.2f} ms frame={} pres_done={} pres_queued={}",
+        double(wait_ns) / 1e6, frame_current_,
+        present_steps_done_.load(std::memory_order_relaxed), present_steps_queued_);
   }
 }
 
