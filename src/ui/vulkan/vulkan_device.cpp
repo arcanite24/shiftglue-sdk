@@ -537,6 +537,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       // VK_KHR_create_renderpass2, core in 1.2).
       XE_UI_VULKAN_STRUCT_EXTENSION(KHR_fragment_shading_rate)
     }
+#if defined(VK_KHR_external_memory_fd)
+    XE_UI_VULKAN_STRUCT_EXTENSION(KHR_external_memory_fd)
+#endif
 #if defined(VK_KHR_external_semaphore_fd)
     XE_UI_VULKAN_STRUCT_EXTENSION(KHR_external_semaphore_fd)
 #endif

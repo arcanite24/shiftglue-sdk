@@ -86,6 +86,10 @@ const char* HexagonArchName(HexagonArch arch) noexcept {
       return "V75";
     case HexagonArch::kV79:
       return "V79";
+    case HexagonArch::kV81:
+      return "V81";
+    case HexagonArch::kV85:
+      return "V85";
     default:
       return "unknown";
   }
@@ -99,6 +103,10 @@ const char* HexagonQnnStubLibraryName(HexagonArch arch) noexcept {
       return "libQnnHtpV75Stub.so";
     case HexagonArch::kV79:
       return "libQnnHtpV79Stub.so";
+    case HexagonArch::kV81:
+      return "libQnnHtpV81Stub.so";
+    case HexagonArch::kV85:
+      return "libQnnHtpV85Stub.so";
     default:
       return "";
   }
@@ -112,6 +120,10 @@ const char* HexagonQnnSkelLibraryName(HexagonArch arch) noexcept {
       return "libQnnHtpV75Skel.so";
     case HexagonArch::kV79:
       return "libQnnHtpV79Skel.so";
+    case HexagonArch::kV81:
+      return "libQnnHtpV81Skel.so";
+    case HexagonArch::kV85:
+      return "libQnnHtpV85Skel.so";
     default:
       return "";
   }
@@ -119,6 +131,15 @@ const char* HexagonQnnSkelLibraryName(HexagonArch arch) noexcept {
 
 HexagonArch DetectHexagonArchFromSocModel(std::string_view soc_model,
                                           std::string_view gpu_model) noexcept {
+  // Snapdragon 8 Elite Gen 6+ (Adreno 845 / 850) -> Hexagon V85
+  if (ContainsInsensitive(soc_model, "SM8950") || ContainsInsensitive(gpu_model, "850") ||
+      ContainsInsensitive(gpu_model, "845")) {
+    return HexagonArch::kV85;
+  }
+  // Snapdragon 8 Elite Gen 5 (SM8850 / Adreno 840) -> Hexagon V81
+  if (ContainsInsensitive(soc_model, "SM8850") || ContainsInsensitive(gpu_model, "840")) {
+    return HexagonArch::kV81;
+  }
   // Snapdragon 8 Gen Elite (SM8750 / Adreno 830) -> Hexagon V79
   if (ContainsInsensitive(soc_model, "SM8750") || ContainsInsensitive(soc_model, "QCS8750") ||
       ContainsInsensitive(soc_model, "8 ELITE") || ContainsInsensitive(gpu_model, "830") ||
@@ -295,6 +316,7 @@ NpuCapabilities ProbeNpuCapabilities(const VulkanDevice* device,
     caps.gpu_model = device->properties().deviceName;
     caps.vk_ahwb_external_memory =
         device->extensions().ext_ANDROID_external_memory_android_hardware_buffer;
+    caps.vk_external_memory_fd = device->extensions().ext_KHR_external_memory_fd;
     caps.vk_external_semaphore_fd = device->extensions().ext_KHR_external_semaphore_fd;
     caps.vk_qcom_tile_memory_heap = device->extensions().ext_QCOM_tile_memory_heap;
     caps.vk_qcom_image_processing = device->extensions().ext_QCOM_image_processing;
@@ -320,16 +342,21 @@ NpuCapabilities ProbeNpuCapabilities(const VulkanDevice* device,
   if (!runtime_search_root.empty()) {
     search_dirs.push_back(runtime_search_root);
   }
-  search_dirs.push_back(DefaultNpuRuntimeDir());
   const std::string extra_dir = ReadEnvString("PINYON_SHIFT_NPU_RUNTIME_DIR");
   if (!extra_dir.empty()) {
     search_dirs.emplace_back(extra_dir);
   }
+  const std::string native_lib_dir = ReadEnvString("PINYON_SHIFT_NATIVE_LIB_DIR");
+  if (!native_lib_dir.empty()) {
+    search_dirs.emplace_back(native_lib_dir);
+  }
+  search_dirs.push_back(DefaultNpuRuntimeDir());
 #if defined(__ANDROID__)
   search_dirs.emplace_back("/vendor/lib64");
 #endif
 
   const char* stub_name = HexagonQnnStubLibraryName(caps.arch);
+  const char* skel_name = HexagonQnnSkelLibraryName(caps.arch);
   for (const auto& dir : search_dirs) {
     if (!caps.has_qnn_htp && FileExistsNonEmpty(dir / "libQnnHtp.so")) {
       const bool has_stub =
@@ -338,6 +365,10 @@ NpuCapabilities ProbeNpuCapabilities(const VulkanDevice* device,
         caps.has_qnn_htp = true;
         caps.qnn_runtime_dir = dir.string();
       }
+    }
+    if (!caps.has_qnn_skel && skel_name[0] != '\0' && FileExistsNonEmpty(dir / skel_name)) {
+      caps.has_qnn_skel = true;
+      caps.qnn_skel_dir = dir.string();
     }
     if (!caps.has_litert_qualcomm &&
         FileExistsNonEmpty(dir / "libLiteRtDispatch_Qualcomm.so")) {
@@ -349,22 +380,41 @@ NpuCapabilities ProbeNpuCapabilities(const VulkanDevice* device,
       caps.anf_lib_path = (dir / "libanf.so").string();
     }
   }
+#if defined(__ANDROID__)
+  if (!caps.has_qnn_skel && skel_name[0] != '\0') {
+    for (const char* dsp_dir : {"/vendor/dsp/cdsp", "/vendor/lib/rfsa/adsp"}) {
+      if (FileExistsNonEmpty(std::filesystem::path(dsp_dir) / skel_name)) {
+        caps.has_qnn_skel = true;
+        caps.qnn_skel_dir = dsp_dir;
+        break;
+      }
+    }
+  }
+#endif
 
   // Construct clear, honest unavailability explanations.
   if (caps.arch == HexagonArch::kUnknown) {
     caps.unavailable_reason_qnn =
-        "Requires Qualcomm Snapdragon 8 Gen 2/3/Elite (Hexagon HTP V73/V75/V79)";
+        "Requires Qualcomm Snapdragon 8 Gen 2/3/Elite+ (Hexagon HTP V73/V75/V79/V81/V85)";
   } else if (!caps.has_cdsprpc && !caps.has_fastrpc_cdsp) {
     caps.unavailable_reason_qnn =
         "Qualcomm FastRPC CDSP (/vendor/lib64/libcdsprpc.so) unavailable on this device";
   } else if (!caps.has_qnn_htp && !caps.has_litert_qualcomm) {
     caps.unavailable_reason_qnn =
         "Install QNN HTP runtime (libQnnHtp.so + " + std::string(stub_name) +
-        ") or LiteRT Qualcomm dispatch in npu/runtime/ and a model pack in npu/models/";
+        ") in npu/runtime/ and a model pack in npu/models/";
+  } else if (caps.has_qnn_htp && !caps.has_qnn_skel && skel_name[0] != '\0') {
+    caps.unavailable_reason_qnn =
+        "Downloading/missing Hexagon DSP skel (" + std::string(skel_name) +
+        ") in npu/runtime/ (falling back to GPU)";
   }
 
-  if (caps.arch != HexagonArch::kV79) {
-    caps.unavailable_reason_anf = "Requires libanf.so on Snapdragon 8 Elite+ (Adreno 830+)";
+  const bool is_anf_arch =
+      (caps.arch == HexagonArch::kV79 || caps.arch == HexagonArch::kV81 ||
+       caps.arch == HexagonArch::kV85);
+  if (!is_anf_arch) {
+    caps.unavailable_reason_anf =
+        "Requires Adreno 840/845/850 (Snapdragon 8 Elite Gen 5/6+) + libanf.so";
   } else if (!caps.has_anf) {
     caps.unavailable_reason_anf =
         "Install libanf.so (Qualcomm Adreno Neural Fusion SDK) in npu/runtime/";

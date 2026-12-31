@@ -1,9 +1,10 @@
 /**
  * Hybrid Qualcomm Hexagon HTP NPU Frame Generator (id = "qnn_fg", 2x).
- * Combines Adreno INT8 NHWC pre-pack compute shader + half-res Hexagon HTP
- * disocclusion/fusion U-Net + post-unpack compute shader via the 2-submit
- * sync_fd VulkanFrameGenerator split-submit seam. Strictly gates availability
- * on a materialized executable HTP graph so MVFG fallback never breaks.
+ * Combines 2-frame Adreno motion-compensated INT8 NHWC pre-pack compute shader
+ * + half-res Hexagon HTP disocclusion/fusion ConvNet + full-res guided post-unpack
+ * compute shader via the 2-submit sync_fd VulkanFrameGenerator split-submit seam.
+ * Strictly gates availability on a materialized executable HTP graph so MVFG
+ * fallback never breaks.
  */
 
 #include <algorithm>
@@ -21,8 +22,8 @@
 #include <rex/ui/vulkan/qnn_htp_backend.h>
 #include <rex/ui/vulkan/util.h>
 
-#include "ui/shaders/vulkan_spirv/npu_pack_nhwc_int8_cs.h"
-#include "ui/shaders/vulkan_spirv/npu_unpack_nhwc_int8_cs.h"
+#include "ui/shaders/vulkan_spirv/npu_fg_pack_nhwc_int8_cs.h"
+#include "ui/shaders/vulkan_spirv/npu_fg_unpack_nhwc_int8_cs.h"
 
 namespace rex {
 namespace ui {
@@ -33,17 +34,23 @@ namespace {
 struct NpuFgPackPushConstants {
   uint32_t input_size[2];
   float input_inv[2];
+  float mv_scale[2];
   uint32_t flags;
-  uint32_t pad[3];
+  uint32_t pad0;
 };
 static_assert(sizeof(NpuFgPackPushConstants) == 32);
 
 struct NpuFgUnpackPushConstants {
   uint32_t output_size[2];
-  float sharpness;
+  uint32_t npu_size[2];
+  float output_inv[2];
+  float mv_scale[2];
   uint32_t flags;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
 };
-static_assert(sizeof(NpuFgUnpackPushConstants) == 16);
+static_assert(sizeof(NpuFgUnpackPushConstants) == 48);
 
 class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
  public:
@@ -63,9 +70,17 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
     }
     const std::vector<NpuModelPack> models = DiscoverNpuModelPacks(DefaultNpuModelsDir(), "fg");
     if (models.empty()) {
-      info_.unavailable_reason =
-          "Install a half-res INT8 optical-flow/fusion FG model pack (.qnn.bin or .tflite) in "
-          "npu/models/ (falling back to MVFG)";
+      std::string rt_status;
+      const bool rt_ok = QnnHtpBackend::ProbeHtpRuntime(caps_, &rt_status);
+      if (rt_ok && !rt_status.empty()) {
+        REXLOG_INFO("VulkanQnnFrameGenerator: {}", rt_status);
+        info_.unavailable_reason =
+            rt_status + "; install an INT8 FG model pack (.qnn.bin) in npu/models/ (fallback: MVFG)";
+      } else {
+        info_.unavailable_reason =
+            "Install a half-res INT8 optical-flow/fusion FG model pack (.qnn.bin) in "
+            "npu/models/ (falling back to MVFG)";
+      }
       return;
     }
     selected_model_ = models.front();
@@ -117,22 +132,34 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
         !display_width || !display_height) {
       return false;
     }
+    if (prepared_) {
+      return true;
+    }
     if (!EnsureComputePipelines()) {
       Release();
       return false;
     }
-    // Half-res INT8 input keeps Hexagon HTP within VTCM budget (~1.8-3.5 ms).
-    const uint32_t half_w = std::max(1u, display_width / 2u);
-    const uint32_t half_h = std::max(1u, display_height / 2u);
-    const size_t in_bytes = size_t(half_w) * size_t(half_h) * 4u;
-    const size_t out_bytes = size_t(display_width) * size_t(display_height) * 4u;
+    const auto& in_dims = backend_.InputDims();
+    const auto& out_dims = backend_.OutputDims();
+    half_width_ =
+        (in_dims.size() >= 3 && in_dims[2] > 0) ? in_dims[2] : std::max(1u, display_width / 2u);
+    half_height_ =
+        (in_dims.size() >= 2 && in_dims[1] > 0) ? in_dims[1] : std::max(1u, display_height / 2u);
+    in_channels_ = (in_dims.size() >= 4 && in_dims[3] > 0) ? in_dims[3] : 8u;
+    out_width_ = (out_dims.size() >= 3 && out_dims[2] > 0) ? out_dims[2] : half_width_;
+    out_height_ = (out_dims.size() >= 2 && out_dims[1] > 0) ? out_dims[1] : half_height_;
+    out_channels_ = (out_dims.size() >= 4 && out_dims[3] > 0) ? out_dims[3] : 4u;
+
+    const size_t in_bytes = size_t(half_width_) * size_t(half_height_) * size_t(in_channels_);
+    const size_t out_bytes = size_t(out_width_) * size_t(out_height_) * size_t(out_channels_);
     if (!ahwb_in_.Initialize(device_, in_bytes) || !ahwb_out_.Initialize(device_, out_bytes)) {
       Release();
       return false;
     }
-    half_width_ = half_w;
-    half_height_ = half_h;
     prepared_ = true;
+    REXLOG_INFO("VulkanQnnFrameGenerator: prepared {} ({}x{}x{} -> {}x{}x{}, ahwb_mode={})",
+                selected_model_.name, half_width_, half_height_, in_channels_, out_width_,
+                out_height_, out_channels_, int(ahwb_in_.GetTelemetry().active_mode));
     return true;
   }
 
@@ -154,9 +181,12 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
     const VkDevice vk_dev = device_->device();
     const uint32_t dset_idx = ring_idx_++ % AhwbVkBridge::kRingSlots;
     const VkDescriptorSet dset = pack_dsets_[dset_idx];
-    const bool has_cam = inputs.depth.view != VK_NULL_HANDLE &&
-                         inputs.motion_vectors.view != VK_NULL_HANDLE;
-    VkDescriptorImageInfo img_infos[3] = {
+    const bool has_cam =
+        inputs.depth.view != VK_NULL_HANDLE && inputs.motion_vectors.view != VK_NULL_HANDLE;
+    const bool has_prev = inputs.prev_present_color.view != VK_NULL_HANDLE && !inputs.frame.reset;
+    VkDescriptorImageInfo img_infos[4] = {
+        {sampler_, has_prev ? inputs.prev_present_color.view : inputs.present_color.view,
+         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {sampler_, inputs.present_color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {sampler_, has_cam ? inputs.depth.view : inputs.present_color.view,
          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -164,8 +194,8 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
     };
     VkDescriptorBufferInfo buf_info = {active_in_slot_->vk_buffer, 0, active_in_slot_->size_bytes};
-    VkWriteDescriptorSet writes[4] = {};
-    for (uint32_t b = 0; b < 3; ++b) {
+    VkWriteDescriptorSet writes[5] = {};
+    for (uint32_t b = 0; b < 4; ++b) {
       writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       writes[b].dstSet = dset;
       writes[b].dstBinding = b;
@@ -173,20 +203,24 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
       writes[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
       writes[b].pImageInfo = &img_infos[b];
     }
-    writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[3].dstSet = dset;
-    writes[3].dstBinding = 3;
-    writes[3].descriptorCount = 1;
-    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[3].pBufferInfo = &buf_info;
-    dfn.vkUpdateDescriptorSets(vk_dev, 4, writes, 0, nullptr);
+    writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[4].dstSet = dset;
+    writes[4].dstBinding = 4;
+    writes[4].descriptorCount = 1;
+    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[4].pBufferInfo = &buf_info;
+    dfn.vkUpdateDescriptorSets(vk_dev, 5, writes, 0, nullptr);
 
+    const float rw = float(std::max(1u, inputs.frame.render_width));
+    const float rh = float(std::max(1u, inputs.frame.render_height));
     NpuFgPackPushConstants pc = {};
     pc.input_size[0] = half_width_;
     pc.input_size[1] = half_height_;
     pc.input_inv[0] = 1.0f / float(half_width_);
     pc.input_inv[1] = 1.0f / float(half_height_);
-    pc.flags = has_cam ? 1u : 0u;
+    pc.mv_scale[0] = inputs.frame.motion_vector_scale_x / rw;
+    pc.mv_scale[1] = inputs.frame.motion_vector_scale_y / rh;
+    pc.flags = (has_cam ? 1u : 0u) | (has_prev ? 2u : 0u);
 
     dfn.vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pack_pipeline_);
     dfn.vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pack_layout_, 0, 1,
@@ -226,51 +260,87 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
     req.wait_sync_fd = wait_sync_fd;
     req.width = half_width_;
     req.height = half_height_;
-    return backend_.ExecuteSyncOrFallback(req, 10);
+    const bool ok = backend_.ExecuteSyncOrFallback(req, 20);
+    if (ok && !logged_first_exec_) {
+      logged_first_exec_ = true;
+      const auto t = backend_.GetTelemetry();
+      REXLOG_INFO(
+          "VulkanQnnFrameGenerator: first live Hexagon {} 2x FG frame executed ({:.2f} ms, "
+          "dma_buf_regs={})",
+          caps_.arch_name, t.last_npu_ms, t.dma_buf_registrations);
+    }
+    return ok;
   }
 
   bool RecordPostPass(VkCommandBuffer command_buffer,
                       const VulkanFrameGeneratorInputs& inputs) override {
     if (!prepared_ || !device_ || unpack_pipeline_ == VK_NULL_HANDLE || !active_out_slot_ ||
         active_out_slot_->vk_buffer == VK_NULL_HANDLE || !inputs.output.view ||
-        inputs.frame.output_width == 0 || inputs.frame.output_height == 0) {
+        inputs.output.width == 0 || inputs.output.height == 0) {
       return false;
     }
     const VulkanDevice::Functions& dfn = device_->functions();
     const VkDevice vk_dev = device_->device();
     const uint32_t dset_idx = (ring_idx_ - 1u) % AhwbVkBridge::kRingSlots;
     const VkDescriptorSet dset = unpack_dsets_[dset_idx];
+    const bool has_cam = inputs.motion_vectors.view != VK_NULL_HANDLE;
+    const bool has_prev = inputs.prev_present_color.view != VK_NULL_HANDLE && !inputs.frame.reset;
+
     VkDescriptorBufferInfo buf_info = {active_out_slot_->vk_buffer, 0,
                                        active_out_slot_->size_bytes};
+    VkDescriptorImageInfo img_infos[3] = {
+        {sampler_, has_prev ? inputs.prev_present_color.view : inputs.present_color.view,
+         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {sampler_, inputs.present_color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {sampler_, has_cam ? inputs.motion_vectors.view : inputs.present_color.view,
+         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+    };
     VkDescriptorImageInfo out_info = {VK_NULL_HANDLE, inputs.output.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet writes[2] = {};
+
+    VkWriteDescriptorSet writes[5] = {};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].dstSet = dset;
     writes[0].dstBinding = 0;
     writes[0].descriptorCount = 1;
     writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[0].pBufferInfo = &buf_info;
-    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[1].dstSet = dset;
-    writes[1].dstBinding = 1;
-    writes[1].descriptorCount = 1;
-    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    writes[1].pImageInfo = &out_info;
-    dfn.vkUpdateDescriptorSets(vk_dev, 2, writes, 0, nullptr);
+    for (uint32_t i = 0; i < 3; ++i) {
+      writes[1 + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[1 + i].dstSet = dset;
+      writes[1 + i].dstBinding = 1 + i;
+      writes[1 + i].descriptorCount = 1;
+      writes[1 + i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      writes[1 + i].pImageInfo = &img_infos[i];
+    }
+    writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[4].dstSet = dset;
+    writes[4].dstBinding = 4;
+    writes[4].descriptorCount = 1;
+    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[4].pImageInfo = &out_info;
+    dfn.vkUpdateDescriptorSets(vk_dev, 5, writes, 0, nullptr);
 
+    const uint32_t out_w = inputs.output.width;
+    const uint32_t out_h = inputs.output.height;
+    const float rw = float(std::max(1u, inputs.frame.render_width));
+    const float rh = float(std::max(1u, inputs.frame.render_height));
     NpuFgUnpackPushConstants pc = {};
-    pc.output_size[0] = inputs.frame.output_width;
-    pc.output_size[1] = inputs.frame.output_height;
-    pc.sharpness = 0.0f;
-    pc.flags = 0u;
+    pc.output_size[0] = out_w;
+    pc.output_size[1] = out_h;
+    pc.npu_size[0] = out_width_;
+    pc.npu_size[1] = out_height_;
+    pc.output_inv[0] = 1.0f / float(out_w);
+    pc.output_inv[1] = 1.0f / float(out_h);
+    pc.mv_scale[0] = inputs.frame.motion_vector_scale_x / rw;
+    pc.mv_scale[1] = inputs.frame.motion_vector_scale_y / rh;
+    pc.flags = (has_cam ? 1u : 0u) | (has_prev ? 2u : 0u);
 
     dfn.vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, unpack_pipeline_);
     dfn.vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, unpack_layout_, 0,
                                 1, &dset, 0, nullptr);
     dfn.vkCmdPushConstants(command_buffer, unpack_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                            sizeof(pc), &pc);
-    dfn.vkCmdDispatch(command_buffer, (inputs.frame.output_width + 15u) / 16u,
-                      (inputs.frame.output_height + 7u) / 8u, 1u);
+    dfn.vkCmdDispatch(command_buffer, (out_w + 15u) / 16u, (out_h + 7u) / 8u, 1u);
     return true;
   }
 
@@ -312,34 +382,40 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
     sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (dfn.vkCreateSampler(vk_dev, &sci, nullptr, &sampler_) != VK_SUCCESS) return false;
 
-    VkDescriptorSetLayoutBinding pack_bindings[4] = {};
-    for (uint32_t i = 0; i < 3; ++i) {
+    VkDescriptorSetLayoutBinding pack_bindings[5] = {};
+    for (uint32_t i = 0; i < 4; ++i) {
       pack_bindings[i].binding = i;
       pack_bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
       pack_bindings[i].descriptorCount = 1;
       pack_bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
-    pack_bindings[3].binding = 3;
-    pack_bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pack_bindings[3].descriptorCount = 1;
-    pack_bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pack_bindings[4].binding = 4;
+    pack_bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    pack_bindings[4].descriptorCount = 1;
+    pack_bindings[4].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     VkDescriptorSetLayoutCreateInfo dsl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dsl.bindingCount = 4;
+    dsl.bindingCount = 5;
     dsl.pBindings = pack_bindings;
     if (dfn.vkCreateDescriptorSetLayout(vk_dev, &dsl, nullptr, &pack_dset_layout_) != VK_SUCCESS) {
       return false;
     }
 
-    VkDescriptorSetLayoutBinding unpack_bindings[2] = {};
+    VkDescriptorSetLayoutBinding unpack_bindings[5] = {};
     unpack_bindings[0].binding = 0;
     unpack_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     unpack_bindings[0].descriptorCount = 1;
     unpack_bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    unpack_bindings[1].binding = 1;
-    unpack_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    unpack_bindings[1].descriptorCount = 1;
-    unpack_bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    dsl.bindingCount = 2;
+    for (uint32_t i = 0; i < 3; ++i) {
+      unpack_bindings[1 + i].binding = 1 + i;
+      unpack_bindings[1 + i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      unpack_bindings[1 + i].descriptorCount = 1;
+      unpack_bindings[1 + i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    unpack_bindings[4].binding = 4;
+    unpack_bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    unpack_bindings[4].descriptorCount = 1;
+    unpack_bindings[4].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    dsl.bindingCount = 5;
     dsl.pBindings = unpack_bindings;
     if (dfn.vkCreateDescriptorSetLayout(vk_dev, &dsl, nullptr, &unpack_dset_layout_) !=
         VK_SUCCESS) {
@@ -363,7 +439,7 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
     }
 
     VkDescriptorPoolSize pool_sizes[3] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * AhwbVkBridge::kRingSlots},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 7 * AhwbVkBridge::kRingSlots},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * AhwbVkBridge::kRingSlots},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, AhwbVkBridge::kRingSlots},
     };
@@ -387,10 +463,10 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
       return false;
     }
 
-    pack_pipeline_ = util::CreateComputePipeline(device_, pack_layout_, npu_pack_nhwc_int8_cs,
-                                                 sizeof(npu_pack_nhwc_int8_cs));
-    unpack_pipeline_ = util::CreateComputePipeline(device_, unpack_layout_, npu_unpack_nhwc_int8_cs,
-                                                   sizeof(npu_unpack_nhwc_int8_cs));
+    pack_pipeline_ = util::CreateComputePipeline(device_, pack_layout_, npu_fg_pack_nhwc_int8_cs,
+                                                 sizeof(npu_fg_pack_nhwc_int8_cs));
+    unpack_pipeline_ = util::CreateComputePipeline(
+        device_, unpack_layout_, npu_fg_unpack_nhwc_int8_cs, sizeof(npu_fg_unpack_nhwc_int8_cs));
     return pack_pipeline_ != VK_NULL_HANDLE && unpack_pipeline_ != VK_NULL_HANDLE;
   }
 
@@ -438,6 +514,11 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
   uint32_t ring_idx_ = 0;
   uint32_t half_width_ = 0;
   uint32_t half_height_ = 0;
+  uint32_t in_channels_ = 8;
+  uint32_t out_width_ = 0;
+  uint32_t out_height_ = 0;
+  uint32_t out_channels_ = 4;
+  bool logged_first_exec_ = false;
   bool prepared_ = false;
 };
 

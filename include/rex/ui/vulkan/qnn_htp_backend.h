@@ -11,9 +11,11 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <rex/ui/vulkan/npu_device_probe.h>
+#include <rex/ui/vulkan/qnn_c_abi.h>
 
 namespace rex {
 namespace ui {
@@ -22,6 +24,7 @@ namespace vulkan {
 struct QnnHtpTelemetry {
   uint64_t executed_frames = 0;
   uint64_t fallback_count = 0;
+  uint64_t dma_buf_registrations = 0;
   double last_npu_ms = 0.0;
   double avg_npu_ms = 0.0;
   bool burst_power_active = false;
@@ -40,6 +43,16 @@ struct QnnHtpExecutionRequest {
   uint32_t height = 0;
 };
 
+struct QnnTensorSpec {
+  uint32_t id = 0;
+  std::string name;
+  uint32_t type = qnn_abi::kTensorTypeAppWrite;
+  uint32_t data_format = qnn_abi::kTensorDataFormatFlatBuffer;
+  uint32_t data_type = qnn_abi::kDataTypeUfixedPoint8;
+  qnn_abi::QuantizeParams quantize_params{};
+  std::vector<uint32_t> dims;
+};
+
 class QnnHtpBackend {
  public:
   QnnHtpBackend() = default;
@@ -48,9 +61,14 @@ class QnnHtpBackend {
   QnnHtpBackend(const QnnHtpBackend&) = delete;
   QnnHtpBackend& operator=(const QnnHtpBackend&) = delete;
 
-  // Dynamically loads libQnnHtp.so (with ADSP_LIBRARY_PATH configured) or
-  // libLiteRtDispatch_Qualcomm.so and validates/loads the target model pack.
-  // Returns false with explicit error_out on missing runtime or invalid model.
+  // Probes libQnnHtp.so + Hexagon HTP backend/device creation without a model
+  // binary, logging exact QNN API version and FastRPC/CDSP readiness.
+  static bool ProbeHtpRuntime(const NpuCapabilities& caps, std::string* details_out = nullptr);
+
+  // Dynamically loads libQnnHtp.so (via QnnInterface_getProviders v2 vtable,
+  // with ADSP_LIBRARY_PATH configured) and optional libQnnSystem.so
+  // (QnnSystemInterface_getProviders), validates/loads the target model pack,
+  // and extracts input/output tensor metadata.
   bool Initialize(const NpuCapabilities& caps, const std::filesystem::path& model_path,
                   uint32_t expected_in_w = 0, uint32_t expected_in_h = 0,
                   uint32_t expected_in_c = 0, std::string* error_out = nullptr);
@@ -60,6 +78,14 @@ class QnnHtpBackend {
   bool IsReady() const noexcept { return ready_.load(std::memory_order_acquire); }
   bool HasExecutableGraph() const noexcept { return qnn_graph_handle_ != nullptr; }
   const NpuModelPack& LoadedModel() const noexcept { return loaded_model_; }
+  const std::vector<uint32_t>& InputDims() const noexcept {
+    static const std::vector<uint32_t> kEmpty;
+    return input_specs_.empty() ? kEmpty : input_specs_[0].dims;
+  }
+  const std::vector<uint32_t>& OutputDims() const noexcept {
+    static const std::vector<uint32_t> kEmpty;
+    return output_specs_.empty() ? kEmpty : output_specs_[0].dims;
+  }
   QnnHtpTelemetry GetTelemetry() const;
 
   // Submits one inference job onto the dedicated async NPU worker thread and
@@ -70,18 +96,24 @@ class QnnHtpBackend {
  private:
   void WorkerMain();
   bool ExecuteOnHtpLocked(const QnnHtpExecutionRequest& req);
+  qnn_abi::MemHandle GetOrRegisterDmaBufLocked(int dma_fd, void* mapped_ptr,
+                                               const QnnTensorSpec& spec);
+  void DeregisterAllMemsLocked();
 
   std::atomic<bool> ready_{false};
   std::atomic<bool> stop_worker_{false};
   void* qnn_lib_handle_ = nullptr;
   void* qnn_sys_lib_handle_ = nullptr;
   void* litert_lib_handle_ = nullptr;
-  void* qnn_backend_handle_ = nullptr;
-  void* qnn_device_handle_ = nullptr;
-  void* qnn_context_handle_ = nullptr;
-  void* qnn_graph_handle_ = nullptr;
-  const void* qnn_vtable_ = nullptr;
-  void* cached_graph_execute_ = nullptr;
+  qnn_abi::InterfaceV2Table qnn_ops_{};
+  qnn_abi::BackendHandle qnn_backend_handle_ = nullptr;
+  qnn_abi::DeviceHandle qnn_device_handle_ = nullptr;
+  qnn_abi::ContextHandle qnn_context_handle_ = nullptr;
+  qnn_abi::GraphHandle qnn_graph_handle_ = nullptr;
+  std::string graph_name_;
+  std::vector<QnnTensorSpec> input_specs_;
+  std::vector<QnnTensorSpec> output_specs_;
+  std::unordered_map<int, qnn_abi::MemHandle> registered_dma_mems_;
   NpuModelPack loaded_model_{};
   std::vector<uint8_t> model_bytes_;
 

@@ -289,6 +289,7 @@ class VulkanDevice {
     bool ext_EXT_image_compression_control = false;  // #339
     // Zero-copy GPU <-> NPU external memory & sync_fd + Adreno Neural Fusion hints.
     bool ext_ANDROID_external_memory_android_hardware_buffer = false;  // #130
+    bool ext_KHR_external_memory_fd = false;                           // #75
     bool ext_KHR_external_semaphore_fd = false;                        // #80
     bool ext_QCOM_tile_memory_heap = false;
     bool ext_QCOM_image_processing = false;

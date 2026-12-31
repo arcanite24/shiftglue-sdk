@@ -65,9 +65,17 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
     }
     const std::vector<NpuModelPack> models = DiscoverNpuModelPacks(DefaultNpuModelsDir(), "sr");
     if (models.empty()) {
-      info_.unavailable_reason =
-          "Install an INT8 SR model pack (e.g. QuickSRNet-Small / XLSR .qnn.bin or .tflite) in "
-          "npu/models/ (falling back to SGSR 2)";
+      std::string rt_status;
+      const bool rt_ok = QnnHtpBackend::ProbeHtpRuntime(caps_, &rt_status);
+      if (rt_ok && !rt_status.empty()) {
+        REXLOG_INFO("VulkanQnnUpscaler: {}", rt_status);
+        info_.unavailable_reason =
+            rt_status + "; install an INT8 SR model pack (.qnn.bin) in npu/models/ (fallback: SGSR 2)";
+      } else {
+        info_.unavailable_reason =
+            "Install an INT8 SR model pack (e.g. QuickSRNet-Small / XLSR .qnn.bin) in "
+            "npu/models/ (falling back to SGSR 2)";
+      }
       return;
     }
     selected_model_ = models.front();
@@ -118,17 +126,29 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
         !max_render_width || !max_render_height || !max_output_width || !max_output_height) {
       return false;
     }
+    if (prepared_) {
+      return true;
+    }
     if (!EnsureComputePipelines()) {
       Release();
       return false;
     }
-    const size_t in_bytes = size_t(max_render_width) * size_t(max_render_height) * 4u;
-    const size_t out_bytes = size_t(max_output_width) * size_t(max_output_height) * 4u;
+    const auto& in_dims = backend_.InputDims();
+    const auto& out_dims = backend_.OutputDims();
+    model_in_w_ = (in_dims.size() >= 3 && in_dims[2] > 0) ? in_dims[2] : max_render_width;
+    model_in_h_ = (in_dims.size() >= 2 && in_dims[1] > 0) ? in_dims[1] : max_render_height;
+    model_out_w_ = (out_dims.size() >= 3 && out_dims[2] > 0) ? out_dims[2] : max_output_width;
+    model_out_h_ = (out_dims.size() >= 2 && out_dims[1] > 0) ? out_dims[1] : max_output_height;
+    const size_t in_bytes = size_t(model_in_w_) * size_t(model_in_h_) * 4u;
+    const size_t out_bytes = size_t(model_out_w_) * size_t(model_out_h_) * 4u;
     if (!ahwb_in_.Initialize(device_, in_bytes) || !ahwb_out_.Initialize(device_, out_bytes)) {
       Release();
       return false;
     }
     prepared_ = true;
+    REXLOG_INFO("VulkanQnnUpscaler: prepared {} ({}x{} -> {}x{}, ahwb_mode={})",
+                selected_model_.name, model_in_w_, model_in_h_, model_out_w_, model_out_h_,
+                int(ahwb_in_.GetTelemetry().active_mode));
     return true;
   }
 
@@ -178,10 +198,10 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
     dfn.vkUpdateDescriptorSets(vk_dev, 4, writes, 0, nullptr);
 
     NpuPackPushConstants pc = {};
-    pc.input_size[0] = inputs.frame.render_width;
-    pc.input_size[1] = inputs.frame.render_height;
-    pc.input_inv[0] = 1.0f / float(inputs.frame.render_width);
-    pc.input_inv[1] = 1.0f / float(inputs.frame.render_height);
+    pc.input_size[0] = model_in_w_;
+    pc.input_size[1] = model_in_h_;
+    pc.input_inv[0] = 1.0f / float(model_in_w_);
+    pc.input_inv[1] = 1.0f / float(model_in_h_);
     pc.flags = has_cam ? 1u : 0u;
 
     dfn.vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pack_pipeline_);
@@ -189,8 +209,7 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
                                 &dset, 0, nullptr);
     dfn.vkCmdPushConstants(command_buffer, pack_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc),
                            &pc);
-    dfn.vkCmdDispatch(command_buffer, (inputs.frame.render_width + 15u) / 16u,
-                      (inputs.frame.render_height + 7u) / 8u, 1u);
+    dfn.vkCmdDispatch(command_buffer, (model_in_w_ + 15u) / 16u, (model_in_h_ + 7u) / 8u, 1u);
 
     VkBufferMemoryBarrier bb = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     bb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -220,9 +239,16 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
     req.input_dma_fd = active_in_slot_->dma_buf_fd;
     req.output_dma_fd = active_out_slot_->dma_buf_fd;
     req.wait_sync_fd = wait_sync_fd;
-    req.width = inputs.frame.render_width;
-    req.height = inputs.frame.render_height;
-    return backend_.ExecuteSyncOrFallback(req, 10);
+    req.width = model_in_w_;
+    req.height = model_in_h_;
+    const bool ok = backend_.ExecuteSyncOrFallback(req, 25);
+    if (ok && !logged_first_exec_) {
+      logged_first_exec_ = true;
+      const auto t = backend_.GetTelemetry();
+      REXLOG_INFO("VulkanQnnUpscaler: first live Hexagon {} SR frame executed ({:.2f} ms, dma_buf_regs={})",
+                  caps_.arch_name, t.last_npu_ms, t.dma_buf_registrations);
+    }
+    return ok;
   }
 
   bool RecordPostPass(VkCommandBuffer command_buffer, const VulkanUpscalerInputs& inputs) override {
@@ -430,6 +456,11 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
   VkPipeline pack_pipeline_ = VK_NULL_HANDLE;
   VkPipeline unpack_pipeline_ = VK_NULL_HANDLE;
   uint32_t ring_idx_ = 0;
+  uint32_t model_in_w_ = 0;
+  uint32_t model_in_h_ = 0;
+  uint32_t model_out_w_ = 0;
+  uint32_t model_out_h_ = 0;
+  bool logged_first_exec_ = false;
   bool prepared_ = false;
 };
 

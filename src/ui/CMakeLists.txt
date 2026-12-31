@@ -139,6 +139,7 @@ target_include_directories(rexui PRIVATE
     ${PROJECT_BINARY_DIR}/include  # Generated macOS Vulkan path data
     ${REXGLUE_ROOT}/src  # For ui/shaders/bytecode includes
     ${REXGLUE_ROOT}/thirdparty/stb  # stb_image.h for icon decoding
+    ${REXGLUE_ROOT}/thirdparty/anf/include  # BSD-3-Clause Adreno Neural Fusion public headers
 )
 
 target_link_libraries(rexui PUBLIC

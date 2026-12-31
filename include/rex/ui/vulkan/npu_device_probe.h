@@ -21,6 +21,8 @@ enum class HexagonArch : uint8_t {
   kV73 = 73,  // Snapdragon 8 Gen 2 (SM8550 / QCS8550 / Adreno 740)
   kV75 = 75,  // Snapdragon 8 Gen 3 (SM8650 / Adreno 750)
   kV79 = 79,  // Snapdragon 8 Gen Elite (SM8750 / Adreno 830)
+  kV81 = 81,  // Snapdragon 8 Elite Gen 5 (SM8850 / Adreno 840)
+  kV85 = 85,  // Snapdragon 8 Elite Gen 6+ (Adreno 845 / 850)
 };
 
 const char* HexagonArchName(HexagonArch arch) noexcept;
@@ -53,14 +55,17 @@ struct NpuCapabilities {
 
   bool has_cdsprpc = false;          // /vendor/lib64/libcdsprpc.so
   bool has_fastrpc_cdsp = false;     // /dev/fastrpc-cdsp
-  bool has_qnn_htp = false;          // libQnnHtp.so + arch stub/skel
+  bool has_qnn_htp = false;          // libQnnHtp.so + arch stub
   std::string qnn_runtime_dir;
+  bool has_qnn_skel = false;         // libQnnHtpVxxSkel.so on ADSP search path
+  std::string qnn_skel_dir;
   bool has_litert_qualcomm = false;  // libLiteRtDispatch_Qualcomm.so
   std::string litert_runtime_dir;
   bool has_anf = false;              // libanf.so (Adreno Neural Fusion)
   std::string anf_lib_path;
 
   bool vk_ahwb_external_memory = false;
+  bool vk_external_memory_fd = false;
   bool vk_external_semaphore_fd = false;
   bool vk_qcom_tile_memory_heap = false;
   bool vk_qcom_image_processing = false;

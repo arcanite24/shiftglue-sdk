@@ -1,9 +1,10 @@
 /**
  * Clean-room Qualcomm QNN HTP / LiteRT NPU runtime loader & async execution
- * backend. Dynamically loads libQnnHtp.so (+ optional libQnnSystem.so) or
- * libLiteRtDispatch_Qualcomm.so via dlopen() so zero proprietary blobs exist
- * at compile time. Strictly gates ready/HasExecutableGraph on real handle
- * materialization (backend -> device -> context -> graph).
+ * backend. Dynamically loads libQnnHtp.so (via QnnInterface_getProviders v2
+ * vtable) and optional libQnnSystem.so (via QnnSystemInterface_getProviders)
+ * via dlopen() so zero proprietary blobs exist at compile time. Supports
+ * zero-copy DMA-BUF / ION tensor binding via QnnMem_register with raw-buffer
+ * fallback and strict handle-gated execution.
  */
 
 #include <rex/ui/vulkan/qnn_htp_backend.h>
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <vector>
 
 #include <rex/logging.h>
 
@@ -27,118 +29,271 @@ namespace vulkan {
 
 namespace {
 
-// Clean-room QNN C API v2.x provider header & function signatures matching
-// Qualcomm's publicly documented QNN Interface header layout.
-constexpr uint32_t kQnnSuccess = 0u;
-constexpr uint32_t kQnnCoreApiMajorV2 = 2u;
-constexpr uint32_t kQnnMemTypeIon = 1u;
-
-struct QnnVersion {
-  uint32_t major;
-  uint32_t minor;
-  uint32_t patch;
-};
-
-struct QnnApiVersion {
-  QnnVersion coreApiVersion;
-  QnnVersion backendApiVersion;
-};
-
-// Minimal QNN v2 provider descriptor header (name + apiVersion + vtable).
-struct QnnInterfaceHeader {
-  const char* providerName;
-  QnnApiVersion apiVersion;
-  const void* vtable_start;
-};
-
-using PfnQnnInterfaceGetProviders = int32_t (*)(const QnnInterfaceHeader*** provider_list,
-                                                uint32_t* num_providers);
-using PfnQnnSystemContextCreate = int32_t (*)(void** sys_ctx_handle);
-using PfnQnnSystemContextGetBinaryInfo = int32_t (*)(void* sys_ctx_handle, void* binary_buffer,
-                                                     uint64_t binary_size,
-                                                     const void** binary_info,
-                                                     uint32_t* binary_info_size);
-using PfnQnnSystemContextFree = int32_t (*)(void* sys_ctx_handle);
 using PfnLiteRtGetDispatchApi = int32_t (*)(void* out_api);
 
-// Clean-room dynamic QNN backend/device/context/graph/memory entry points
-// resolved by symbol name when exported or via verified QNN v2 provider table.
-struct QnnDynamicOps {
-  using PfnBackendCreate = int32_t (*)(void* logger, const void** cfg, void** backend);
-  using PfnBackendFree = int32_t (*)(void* backend);
-  using PfnDeviceCreate = int32_t (*)(void* logger, const void** cfg, void** device);
-  using PfnDeviceFree = int32_t (*)(void* device);
-  using PfnDeviceGetInfra = int32_t (*)(const void** infra);
-  using PfnContextCreateFromBinary = int32_t (*)(void* backend, void* device, const void** cfg,
-                                                 const void* bin_buf, uint64_t bin_size,
-                                                 void** context, void* profile);
-  using PfnContextFree = int32_t (*)(void* context, void* profile);
-  using PfnGraphRetrieve = int32_t (*)(void* context, const char* graph_name, void** graph);
-  using PfnMemRegister = int32_t (*)(void* context, const void* mem_descs, uint32_t num_descs,
-                                     void** mem_handles);
-  using PfnMemDeRegister = int32_t (*)(const void** mem_handles, uint32_t num_handles);
-  using PfnGraphExecute = int32_t (*)(void* graph, const void* inputs, uint32_t num_inputs,
-                                      void* outputs, uint32_t num_outputs, void* profile,
-                                      void* signal);
+void AppendAdspDir(std::string& path_list, const std::string& dir) {
+  if (dir.empty()) return;
+  if (path_list.find(dir) != std::string::npos) return;
+  if (!path_list.empty()) path_list += ";";
+  path_list += dir;
+}
 
-  PfnBackendCreate backend_create = nullptr;
-  PfnBackendFree backend_free = nullptr;
-  PfnDeviceCreate device_create = nullptr;
-  PfnDeviceFree device_free = nullptr;
-  PfnDeviceGetInfra device_get_infra = nullptr;
-  PfnContextCreateFromBinary context_create_from_binary = nullptr;
-  PfnContextFree context_free = nullptr;
-  PfnGraphRetrieve graph_retrieve = nullptr;
-  PfnMemRegister mem_register = nullptr;
-  PfnMemDeRegister mem_deregister = nullptr;
-  PfnGraphExecute graph_execute = nullptr;
-
-  bool ResolveFromLibrary(void* handle) {
+void ConfigureAdspLibraryPath(const NpuCapabilities& caps) {
 #if defined(__ANDROID__)
-    if (!handle) return false;
-    backend_create = reinterpret_cast<PfnBackendCreate>(dlsym(handle, "QnnBackend_create"));
-    backend_free = reinterpret_cast<PfnBackendFree>(dlsym(handle, "QnnBackend_free"));
-    device_create = reinterpret_cast<PfnDeviceCreate>(dlsym(handle, "QnnDevice_create"));
-    device_free = reinterpret_cast<PfnDeviceFree>(dlsym(handle, "QnnDevice_free"));
-    device_get_infra =
-        reinterpret_cast<PfnDeviceGetInfra>(dlsym(handle, "QnnDevice_getInfrastructure"));
-    context_create_from_binary = reinterpret_cast<PfnContextCreateFromBinary>(
-        dlsym(handle, "QnnContext_createFromBinary"));
-    context_free = reinterpret_cast<PfnContextFree>(dlsym(handle, "QnnContext_free"));
-    graph_retrieve = reinterpret_cast<PfnGraphRetrieve>(dlsym(handle, "QnnGraph_retrieve"));
-    mem_register = reinterpret_cast<PfnMemRegister>(dlsym(handle, "QnnMem_register"));
-    mem_deregister = reinterpret_cast<PfnMemDeRegister>(dlsym(handle, "QnnMem_deRegister"));
-    graph_execute = reinterpret_cast<PfnGraphExecute>(dlsym(handle, "QnnGraph_execute"));
-    return backend_create && backend_free && context_create_from_binary && context_free &&
-           graph_retrieve && graph_execute;
-#else
-    (void)handle;
-    return false;
-#endif
+  std::string updated;
+  AppendAdspDir(updated, caps.qnn_skel_dir);
+  AppendAdspDir(updated, caps.qnn_runtime_dir);
+  AppendAdspDir(updated, DefaultNpuRuntimeDir().string());
+  if (const char* native_dir = std::getenv("PINYON_SHIFT_NATIVE_LIB_DIR");
+      native_dir && *native_dir) {
+    AppendAdspDir(updated, native_dir);
   }
-};
-
-void ConfigureAdspLibraryPath(const std::string& runtime_dir) {
-#if defined(__ANDROID__)
-  if (runtime_dir.empty()) return;
-  const char* cur = std::getenv("ADSP_LIBRARY_PATH");
-  std::string updated = runtime_dir;
-  if (cur && *cur) {
-    if (std::strstr(cur, runtime_dir.c_str()) != nullptr) return;
-    updated += ";";
-    updated += cur;
-  } else {
-    updated += ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
+  if (const char* cur = std::getenv("ADSP_LIBRARY_PATH"); cur && *cur) {
+    AppendAdspDir(updated, cur);
   }
+  AppendAdspDir(updated, "/vendor/lib/rfsa/adsp");
+  AppendAdspDir(updated, "/vendor/dsp/cdsp");
+  AppendAdspDir(updated, "/system/lib/rfsa/adsp");
   setenv("ADSP_LIBRARY_PATH", updated.c_str(), 1);
 #else
-  (void)runtime_dir;
+  (void)caps;
 #endif
 }
+
+#if defined(__ANDROID__)
+void* OpenQnnSharedLib(const std::string& runtime_dir, const char* filename) {
+  if (!runtime_dir.empty()) {
+    const std::string full = (std::filesystem::path(runtime_dir) / filename).string();
+    if (void* h = dlopen(full.c_str(), RTLD_NOW | RTLD_LOCAL)) {
+      return h;
+    }
+  }
+  return dlopen(filename, RTLD_NOW | RTLD_LOCAL);
+}
+
+bool ResolveQnnV2Interface(void* lib_handle, qnn_abi::InterfaceV2Table* out_table,
+                           std::string* out_version_str, std::string* out_error) {
+  auto get_providers = reinterpret_cast<qnn_abi::PfnInterfaceGetProviders>(
+      dlsym(lib_handle, "QnnInterface_getProviders"));
+  if (!get_providers) {
+    if (out_error) *out_error = "libQnnHtp.so missing QnnInterface_getProviders symbol";
+    return false;
+  }
+  const qnn_abi::InterfaceRecord** providers = nullptr;
+  uint32_t num_providers = 0;
+  const qnn_abi::ErrorHandle rc = get_providers(&providers, &num_providers);
+  if (rc != qnn_abi::kSuccess || num_providers == 0 || !providers) {
+    if (out_error) {
+      *out_error = "QnnInterface_getProviders returned 0 providers (rc=" + std::to_string(rc) + ")";
+    }
+    return false;
+  }
+
+  const qnn_abi::InterfaceRecord* best = nullptr;
+  for (uint32_t i = 0; i < num_providers; ++i) {
+    if (!providers[i]) continue;
+    if (providers[i]->api_version.core_api_version.major == qnn_abi::kCoreApiMajorV2) {
+      if (!best || providers[i]->api_version.core_api_version.minor >
+                       best->api_version.core_api_version.minor) {
+        best = providers[i];
+      }
+    }
+  }
+  if (!best) {
+    if (out_error) *out_error = "libQnnHtp.so exposed no QNN Core API v2.x provider";
+    return false;
+  }
+  *out_table = best->v2;
+  if (out_version_str) {
+    const auto& v = best->api_version.core_api_version;
+    *out_version_str =
+        std::to_string(v.major) + "." + std::to_string(v.minor) + "." + std::to_string(v.patch);
+  }
+  if (!out_table->backend_create || !out_table->backend_free ||
+      !out_table->context_create_from_binary || !out_table->context_free ||
+      !out_table->graph_retrieve || !out_table->graph_execute) {
+    if (out_error) {
+      *out_error = "QNN v2 provider vtable missing required backend/context/graph pointers";
+    }
+    return false;
+  }
+  return true;
+}
+
+QnnTensorSpec CopyTensorSpec(const qnn_abi::Tensor& src, uint32_t fallback_type) {
+  QnnTensorSpec spec{};
+  const qnn_abi::TensorV1& v1 = src.v1;
+  spec.id = v1.id;
+  spec.name = v1.name ? std::string(v1.name) : std::string{};
+  spec.type = (v1.type != qnn_abi::kTensorTypeUndefined) ? v1.type : fallback_type;
+  spec.data_format = v1.data_format;
+  spec.data_type = v1.data_type;
+  spec.quantize_params = v1.quantize_params;
+  if (v1.dimensions && v1.rank > 0 && v1.rank <= 8u) {
+    spec.dims.assign(v1.dimensions, v1.dimensions + v1.rank);
+  }
+  return spec;
+}
+
+bool ExtractGraphMetadataWithSystemLib(void* sys_handle, const uint8_t* payload_ptr,
+                                       uint64_t payload_size, std::string* out_graph_name,
+                                       std::vector<QnnTensorSpec>* out_inputs,
+                                       std::vector<QnnTensorSpec>* out_outputs,
+                                       std::string* out_error) {
+  auto get_sys_providers = reinterpret_cast<qnn_abi::PfnSystemInterfaceGetProviders>(
+      dlsym(sys_handle, "QnnSystemInterface_getProviders"));
+  if (!get_sys_providers) {
+    return false;
+  }
+  const qnn_abi::SystemInterfaceRecord** providers = nullptr;
+  uint32_t num_providers = 0;
+  if (get_sys_providers(&providers, &num_providers) != qnn_abi::kSuccess || num_providers == 0 ||
+      !providers || !providers[0]) {
+    return false;
+  }
+  const auto& v1 = providers[0]->v1;
+  if (!v1.system_context_create || !v1.system_context_get_binary_info || !v1.system_context_free) {
+    return false;
+  }
+  qnn_abi::SystemContextHandle sys_ctx = nullptr;
+  if (v1.system_context_create(&sys_ctx) != qnn_abi::kSuccess || !sys_ctx) {
+    return false;
+  }
+  const qnn_abi::BinaryInfo* bin_info = nullptr;
+  uint32_t bin_info_size = 0;
+  const qnn_abi::ErrorHandle rc = v1.system_context_get_binary_info(
+      sys_ctx, const_cast<uint8_t*>(payload_ptr), payload_size, &bin_info, &bin_info_size);
+  if (rc != qnn_abi::kSuccess || !bin_info) {
+    v1.system_context_free(sys_ctx);
+    if (out_error) {
+      *out_error =
+          "libQnnSystem rejected QNN context binary payload (rc=" + std::to_string(rc) + ")";
+    }
+    return false;
+  }
+
+  uint32_t num_graphs = 0;
+  const qnn_abi::GraphInfo* graphs = nullptr;
+  if (bin_info->version == qnn_abi::kBinaryInfoV1) {
+    num_graphs = bin_info->v1.num_graphs;
+    graphs = bin_info->v1.graphs;
+  } else if (bin_info->version == qnn_abi::kBinaryInfoV2) {
+    num_graphs = bin_info->v2.num_graphs;
+    graphs = bin_info->v2.graphs;
+  } else if (bin_info->version == qnn_abi::kBinaryInfoV3) {
+    num_graphs = bin_info->v3.num_graphs;
+    graphs = bin_info->v3.graphs;
+  }
+
+  if (num_graphs > 0 && graphs) {
+    const qnn_abi::GraphInfo& g = graphs[0];
+    const char* gname = nullptr;
+    uint32_t n_in = 0;
+    const qnn_abi::Tensor* ins = nullptr;
+    uint32_t n_out = 0;
+    const qnn_abi::Tensor* outs = nullptr;
+    if (g.version == qnn_abi::kGraphInfoV1) {
+      gname = g.v1.graph_name;
+      n_in = g.v1.num_graph_inputs;
+      ins = g.v1.graph_inputs;
+      n_out = g.v1.num_graph_outputs;
+      outs = g.v1.graph_outputs;
+    } else if (g.version == qnn_abi::kGraphInfoV2) {
+      gname = g.v2.graph_name;
+      n_in = g.v2.num_graph_inputs;
+      ins = g.v2.graph_inputs;
+      n_out = g.v2.num_graph_outputs;
+      outs = g.v2.graph_outputs;
+    } else if (g.version == qnn_abi::kGraphInfoV3) {
+      gname = g.v3.graph_name;
+      n_in = g.v3.num_graph_inputs;
+      ins = g.v3.graph_inputs;
+      n_out = g.v3.num_graph_outputs;
+      outs = g.v3.graph_outputs;
+    }
+    if (gname && *gname && out_graph_name) {
+      *out_graph_name = gname;
+    }
+    if (out_inputs && ins && n_in > 0 && n_in <= 16u) {
+      out_inputs->clear();
+      for (uint32_t i = 0; i < n_in; ++i) {
+        out_inputs->push_back(CopyTensorSpec(ins[i], qnn_abi::kTensorTypeAppWrite));
+      }
+    }
+    if (out_outputs && outs && n_out > 0 && n_out <= 16u) {
+      out_outputs->clear();
+      for (uint32_t i = 0; i < n_out; ++i) {
+        out_outputs->push_back(CopyTensorSpec(outs[i], qnn_abi::kTensorTypeAppRead));
+      }
+    }
+  }
+  v1.system_context_free(sys_ctx);
+  return true;
+}
+#endif
 
 }  // namespace
 
 QnnHtpBackend::~QnnHtpBackend() { Shutdown(); }
+
+bool QnnHtpBackend::ProbeHtpRuntime(const NpuCapabilities& caps, std::string* details_out) {
+#if defined(__ANDROID__)
+  if (caps.arch == HexagonArch::kUnknown || !caps.has_qnn_htp) {
+    if (details_out) {
+      *details_out = caps.unavailable_reason_qnn.empty() ? "QNN HTP unavailable"
+                                                         : caps.unavailable_reason_qnn;
+    }
+    return false;
+  }
+  ConfigureAdspLibraryPath(caps);
+  void* lib = OpenQnnSharedLib(caps.qnn_runtime_dir, "libQnnHtp.so");
+  if (!lib) {
+    if (details_out) {
+      const char* err = dlerror();
+      *details_out = std::string("dlopen(libQnnHtp.so) failed: ") + (err ? err : "unknown");
+    }
+    return false;
+  }
+  qnn_abi::InterfaceV2Table ops{};
+  std::string api_ver;
+  std::string err;
+  if (!ResolveQnnV2Interface(lib, &ops, &api_ver, &err)) {
+    dlclose(lib);
+    if (details_out) *details_out = err;
+    return false;
+  }
+  qnn_abi::BackendHandle backend = nullptr;
+  const qnn_abi::ErrorHandle brc = ops.backend_create(nullptr, nullptr, &backend);
+  if (brc != qnn_abi::kSuccess || !backend) {
+    dlclose(lib);
+    if (details_out) {
+      *details_out = "QnnBackend_create failed on Hexagon " + caps.arch_name + " (rc=" +
+                     std::to_string(brc) + ")";
+    }
+    return false;
+  }
+  qnn_abi::DeviceHandle dev = nullptr;
+  qnn_abi::ErrorHandle drc = qnn_abi::kSuccess;
+  if (ops.device_create) {
+    drc = ops.device_create(nullptr, nullptr, &dev);
+    if (dev && ops.device_free) {
+      ops.device_free(dev);
+    }
+  }
+  ops.backend_free(backend);
+  dlclose(lib);
+  if (details_out) {
+    *details_out = "QNN HTP API v" + api_ver + " ready on Hexagon " + caps.arch_name +
+                   " (device_create rc=" + std::to_string(drc) +
+                   ", skel=" + (caps.has_qnn_skel ? caps.qnn_skel_dir : "missing") + ")";
+  }
+  return true;
+#else
+  (void)caps;
+  if (details_out) *details_out = "QNN HTP probe is Android-only";
+  return false;
+#endif
+}
 
 bool QnnHtpBackend::Initialize(const NpuCapabilities& caps,
                                const std::filesystem::path& model_path,
@@ -162,7 +317,7 @@ bool QnnHtpBackend::Initialize(const NpuCapabilities& caps,
 
   if (caps.arch == HexagonArch::kUnknown) {
     return fail(caps.unavailable_reason_qnn.empty()
-                    ? "Qualcomm Hexagon HTP (V73/V75/V79) not detected"
+                    ? "Qualcomm Hexagon HTP (V73/V75/V79/V81/V85) not detected"
                     : caps.unavailable_reason_qnn);
   }
 
@@ -192,99 +347,105 @@ bool QnnHtpBackend::Initialize(const NpuCapabilities& caps,
   }
 
   if (pack.format == "qnn_bin" && caps.has_qnn_htp) {
-    ConfigureAdspLibraryPath(caps.qnn_runtime_dir);
-    const std::string lib_path =
-        (std::filesystem::path(caps.qnn_runtime_dir) / "libQnnHtp.so").string();
-    qnn_lib_handle_ = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    ConfigureAdspLibraryPath(caps);
+    qnn_lib_handle_ = OpenQnnSharedLib(caps.qnn_runtime_dir, "libQnnHtp.so");
     if (!qnn_lib_handle_) {
       const char* err = dlerror();
       return fail(std::string("dlopen(libQnnHtp.so) failed: ") + (err ? err : "unknown"));
     }
 
-    auto get_providers = reinterpret_cast<PfnQnnInterfaceGetProviders>(
-        dlsym(qnn_lib_handle_, "QnnInterface_getProviders"));
-    if (!get_providers) {
-      return fail("libQnnHtp.so missing QnnInterface_getProviders symbol");
-    }
-    const QnnInterfaceHeader** providers = nullptr;
-    uint32_t num_providers = 0;
-    if (get_providers(&providers, &num_providers) != int32_t(kQnnSuccess) || num_providers == 0 ||
-        !providers || !providers[0]) {
-      return fail("QnnInterface_getProviders returned 0 valid HTP providers");
-    }
-    if (providers[0]->apiVersion.coreApiVersion.major != kQnnCoreApiMajorV2) {
-      return fail("unsupported QNN Core API major version (" +
-                  std::to_string(providers[0]->apiVersion.coreApiVersion.major) +
-                  ", expected 2)");
+    std::string api_ver;
+    std::string iface_err;
+    if (!ResolveQnnV2Interface(qnn_lib_handle_, &qnn_ops_, &api_ver, &iface_err)) {
+      return fail(iface_err);
     }
 
-    // Optional libQnnSystem.so validation for raw QAIRT context binaries.
-    const std::string sys_path =
-        (std::filesystem::path(caps.qnn_runtime_dir) / "libQnnSystem.so").string();
-    qnn_sys_lib_handle_ = dlopen(sys_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    // Optional libQnnSystem.so inspection extracts exact graph & tensor specs.
+    qnn_sys_lib_handle_ = OpenQnnSharedLib(caps.qnn_runtime_dir, "libQnnSystem.so");
     if (qnn_sys_lib_handle_) {
-      auto sys_create = reinterpret_cast<PfnQnnSystemContextCreate>(
-          dlsym(qnn_sys_lib_handle_, "QnnSystemContext_create"));
-      auto sys_info = reinterpret_cast<PfnQnnSystemContextGetBinaryInfo>(
-          dlsym(qnn_sys_lib_handle_, "QnnSystemContext_getBinaryInfo"));
-      auto sys_free = reinterpret_cast<PfnQnnSystemContextFree>(
-          dlsym(qnn_sys_lib_handle_, "QnnSystemContext_free"));
-      if (sys_create && sys_info && sys_free) {
-        void* sys_ctx = nullptr;
-        if (sys_create(&sys_ctx) == int32_t(kQnnSuccess) && sys_ctx) {
-          const void* bin_info = nullptr;
-          uint32_t bin_info_sz = 0;
-          const int32_t rc = sys_info(sys_ctx, const_cast<uint8_t*>(payload_ptr), payload_size,
-                                      &bin_info, &bin_info_sz);
-          sys_free(sys_ctx);
-          if (rc != int32_t(kQnnSuccess) || !bin_info) {
-            return fail("libQnnSystem rejected QNN context binary payload (rc=" +
-                        std::to_string(rc) + ")");
-          }
-        }
+      std::string sys_err;
+      if (!ExtractGraphMetadataWithSystemLib(qnn_sys_lib_handle_, payload_ptr, payload_size,
+                                             &graph_name_, &input_specs_, &output_specs_,
+                                             &sys_err) &&
+          !sys_err.empty()) {
+        return fail(sys_err);
       }
     }
 
-    QnnDynamicOps ops{};
-    if (!ops.ResolveFromLibrary(qnn_lib_handle_)) {
-      return fail("libQnnHtp.so missing direct QNN v2 C API symbols (QnnBackend_create / "
-                  "QnnContext_createFromBinary / QnnGraph_retrieve / QnnGraph_execute)");
+    const qnn_abi::ErrorHandle brc = qnn_ops_.backend_create(nullptr, nullptr, &qnn_backend_handle_);
+    if (brc != qnn_abi::kSuccess || !qnn_backend_handle_) {
+      return fail("QnnBackend_create failed on Hexagon " + caps.arch_name + " (rc=" +
+                  std::to_string(brc) + ")");
     }
-    if (ops.backend_create(nullptr, nullptr, &qnn_backend_handle_) != int32_t(kQnnSuccess) ||
-        !qnn_backend_handle_) {
-      return fail("QnnBackend_create failed on Hexagon " + caps.arch_name);
-    }
-    if (ops.device_create) {
-      if (ops.device_create(nullptr, nullptr, &qnn_device_handle_) != int32_t(kQnnSuccess)) {
+    if (qnn_ops_.device_create) {
+      if (qnn_ops_.device_create(nullptr, nullptr, &qnn_device_handle_) != qnn_abi::kSuccess) {
         qnn_device_handle_ = nullptr;
       }
     }
-    if (ops.context_create_from_binary(qnn_backend_handle_, qnn_device_handle_, nullptr,
-                                       payload_ptr, payload_size, &qnn_context_handle_,
-                                       nullptr) != int32_t(kQnnSuccess) ||
-        !qnn_context_handle_) {
-      return fail("QnnContext_createFromBinary failed for " + pack.name);
+    const qnn_abi::ErrorHandle crc = qnn_ops_.context_create_from_binary(
+        qnn_backend_handle_, qnn_device_handle_, nullptr, payload_ptr, payload_size,
+        &qnn_context_handle_, nullptr);
+    if (crc != qnn_abi::kSuccess || !qnn_context_handle_) {
+      return fail("QnnContext_createFromBinary failed for " + pack.name + " (rc=" +
+                  std::to_string(crc) + ")");
     }
-    // Retrieve default graph name ("main" or stem).
+
+    // Retrieve graph by inspected name first, then "main" or filename stem.
     const std::string stem = model_path.stem().stem().string();
-    if (ops.graph_retrieve(qnn_context_handle_, "main", &qnn_graph_handle_) !=
-            int32_t(kQnnSuccess) ||
-        !qnn_graph_handle_) {
-      if (ops.graph_retrieve(qnn_context_handle_, stem.c_str(), &qnn_graph_handle_) !=
-              int32_t(kQnnSuccess) ||
-          !qnn_graph_handle_) {
-        return fail("QnnGraph_retrieve failed for graph 'main' / '" + stem + "'");
+    std::vector<std::string> candidate_names;
+    if (!graph_name_.empty()) candidate_names.push_back(graph_name_);
+    candidate_names.emplace_back("main");
+    if (!stem.empty()) candidate_names.push_back(stem);
+    for (const std::string& cand : candidate_names) {
+      if (qnn_ops_.graph_retrieve(qnn_context_handle_, cand.c_str(), &qnn_graph_handle_) ==
+              qnn_abi::kSuccess &&
+          qnn_graph_handle_) {
+        graph_name_ = cand;
+        break;
       }
     }
-    qnn_vtable_ = providers[0];
-    cached_graph_execute_ = reinterpret_cast<void*>(ops.graph_execute);
+    if (!qnn_graph_handle_) {
+      return fail("QnnGraph_retrieve failed for graph '" + graph_name_ + "' / 'main' / '" + stem +
+                  "'");
+    }
+
+    // Synthesize fallback single-input / single-output INT8 NHWC specs if
+    // libQnnSystem.so was not present to inspect the binary metadata.
+    if (input_specs_.empty()) {
+      QnnTensorSpec in_spec{};
+      in_spec.name = "input";
+      in_spec.type = qnn_abi::kTensorTypeAppWrite;
+      in_spec.data_type = qnn_abi::kDataTypeUfixedPoint8;
+      in_spec.quantize_params.encoding_definition = qnn_abi::kDefinitionDefined;
+      in_spec.quantize_params.quantization_encoding = qnn_abi::kQuantEncodingScaleOffset;
+      in_spec.quantize_params.scale_offset = {1.0f / 255.0f, 0};
+      in_spec.dims = {1u, pack.input_height ? pack.input_height : expected_in_h,
+                      pack.input_width ? pack.input_width : expected_in_w,
+                      pack.input_channels ? pack.input_channels : 4u};
+      input_specs_.push_back(std::move(in_spec));
+    }
+    if (output_specs_.empty()) {
+      QnnTensorSpec out_spec{};
+      out_spec.name = "output";
+      out_spec.type = qnn_abi::kTensorTypeAppRead;
+      out_spec.data_type = qnn_abi::kDataTypeUfixedPoint8;
+      out_spec.quantize_params.encoding_definition = qnn_abi::kDefinitionDefined;
+      out_spec.quantize_params.quantization_encoding = qnn_abi::kQuantEncodingScaleOffset;
+      out_spec.quantize_params.scale_offset = {1.0f / 255.0f, 0};
+      const uint32_t scale = pack.scale_factor ? pack.scale_factor : 1u;
+      out_spec.dims = {1u, (pack.input_height ? pack.input_height : expected_in_h) * scale,
+                       (pack.input_width ? pack.input_width : expected_in_w) * scale, 4u};
+      output_specs_.push_back(std::move(out_spec));
+    }
+
     telemetry_.using_litert = false;
     telemetry_.burst_power_active = true;
+    REXLOG_INFO("QnnHtpBackend: loaded QNN v{} graph '{}' ({} in, {} out) on Hexagon {}", api_ver,
+                graph_name_, input_specs_.size(), output_specs_.size(), caps.arch_name);
   } else if (pack.format == "tflite" && caps.has_litert_qualcomm) {
-    ConfigureAdspLibraryPath(caps.litert_runtime_dir);
-    const std::string lib_path =
-        (std::filesystem::path(caps.litert_runtime_dir) / "libLiteRtDispatch_Qualcomm.so").string();
-    litert_lib_handle_ = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    ConfigureAdspLibraryPath(caps);
+    litert_lib_handle_ =
+        OpenQnnSharedLib(caps.litert_runtime_dir, "libLiteRtDispatch_Qualcomm.so");
     if (!litert_lib_handle_) {
       const char* err = dlerror();
       return fail(std::string("dlopen(libLiteRtDispatch_Qualcomm.so) failed: ") +
@@ -295,14 +456,11 @@ bool QnnHtpBackend::Initialize(const NpuCapabilities& caps,
     if (!get_api) {
       return fail("libLiteRtDispatch_Qualcomm.so missing LiteRtGetDispatchApi symbol");
     }
-    // LiteRT compiled-model interpreter wiring requires libLiteRt.so alongside
-    // the Qualcomm dispatch library; keep qnn_graph_handle_ null unless fully
-    // materialized so callers fall back cleanly to SGSR 2 / MVFG.
     return fail("LiteRT Qualcomm dispatch found, but compiled LiteRT graph execution requires "
                 "libLiteRt.so host runtime");
   } else {
     return fail(caps.unavailable_reason_qnn.empty()
-                    ? "QNN HTP / LiteRT Qualcomm runtime not installed in npu/runtime/"
+                    ? "QNN HTP runtime not installed in npu/runtime/"
                     : caps.unavailable_reason_qnn);
   }
 
@@ -310,13 +468,27 @@ bool QnnHtpBackend::Initialize(const NpuCapabilities& caps,
   stop_worker_.store(false, std::memory_order_release);
   worker_ = std::thread(&QnnHtpBackend::WorkerMain, this);
   ready_.store(true, std::memory_order_release);
-  REXLOG_INFO("QnnHtpBackend: initialized {} on Hexagon {} (QNN-HTP-BURST, {} bytes)",
-              loaded_model_.name, caps.arch_name, payload_size);
   return true;
 #else
   (void)caps;
   return fail("Qualcomm Hexagon HTP execution is only supported on Android Snapdragon devices");
 #endif
+}
+
+void QnnHtpBackend::DeregisterAllMemsLocked() {
+#if defined(__ANDROID__)
+  if (qnn_ops_.mem_deregister && !registered_dma_mems_.empty()) {
+    std::vector<qnn_abi::MemHandle> handles;
+    handles.reserve(registered_dma_mems_.size());
+    for (const auto& kv : registered_dma_mems_) {
+      if (kv.second) handles.push_back(kv.second);
+    }
+    if (!handles.empty()) {
+      qnn_ops_.mem_deregister(handles.data(), static_cast<uint32_t>(handles.size()));
+    }
+  }
+#endif
+  registered_dma_mems_.clear();
 }
 
 void QnnHtpBackend::Shutdown() {
@@ -330,17 +502,16 @@ void QnnHtpBackend::Shutdown() {
     worker_.join();
   }
 #if defined(__ANDROID__)
+  DeregisterAllMemsLocked();
   if (qnn_lib_handle_) {
-    QnnDynamicOps ops{};
-    (void)ops.ResolveFromLibrary(qnn_lib_handle_);
-    if (qnn_context_handle_ && ops.context_free) {
-      ops.context_free(qnn_context_handle_, nullptr);
+    if (qnn_context_handle_ && qnn_ops_.context_free) {
+      qnn_ops_.context_free(qnn_context_handle_, nullptr);
     }
-    if (qnn_device_handle_ && ops.device_free) {
-      ops.device_free(qnn_device_handle_);
+    if (qnn_device_handle_ && qnn_ops_.device_free) {
+      qnn_ops_.device_free(qnn_device_handle_);
     }
-    if (qnn_backend_handle_ && ops.backend_free) {
-      ops.backend_free(qnn_backend_handle_);
+    if (qnn_backend_handle_ && qnn_ops_.backend_free) {
+      qnn_ops_.backend_free(qnn_backend_handle_);
     }
     dlclose(qnn_lib_handle_);
     qnn_lib_handle_ = nullptr;
@@ -354,12 +525,14 @@ void QnnHtpBackend::Shutdown() {
     litert_lib_handle_ = nullptr;
   }
 #endif
+  qnn_ops_ = {};
   qnn_backend_handle_ = nullptr;
   qnn_device_handle_ = nullptr;
   qnn_context_handle_ = nullptr;
   qnn_graph_handle_ = nullptr;
-  qnn_vtable_ = nullptr;
-  cached_graph_execute_ = nullptr;
+  graph_name_.clear();
+  input_specs_.clear();
+  output_specs_.clear();
   model_bytes_.clear();
   loaded_model_ = {};
 }
@@ -417,9 +590,7 @@ void QnnHtpBackend::WorkerMain() {
         ++telemetry_.executed_frames;
         telemetry_.last_npu_ms = ms;
         telemetry_.avg_npu_ms =
-            (telemetry_.executed_frames == 1)
-                ? ms
-                : (telemetry_.avg_npu_ms * 0.9 + ms * 0.1);
+            (telemetry_.executed_frames == 1) ? ms : (telemetry_.avg_npu_ms * 0.9 + ms * 0.1);
       }
       job_succeeded_ = ok;
       job_completed_ = true;
@@ -428,9 +599,52 @@ void QnnHtpBackend::WorkerMain() {
   }
 }
 
+qnn_abi::MemHandle QnnHtpBackend::GetOrRegisterDmaBufLocked(int dma_fd, void* mapped_ptr,
+                                                            const QnnTensorSpec& spec) {
+#if defined(__ANDROID__)
+  if (dma_fd < 0 || !qnn_context_handle_ || !qnn_ops_.mem_register || spec.dims.empty()) {
+    return nullptr;
+  }
+  if (auto it = registered_dma_mems_.find(dma_fd); it != registered_dma_mems_.end()) {
+    return it->second;
+  }
+
+  qnn_abi::MemDescriptor desc{};
+  desc.mem_shape.num_dim = static_cast<uint32_t>(spec.dims.size());
+  desc.mem_shape.dim_size = const_cast<uint32_t*>(spec.dims.data());
+  desc.mem_shape.shape_config = nullptr;
+  desc.data_type = spec.data_type;
+
+  // Prefer QNN_MEM_TYPE_DMA_BUF (modern Android), fall back to QNN_MEM_TYPE_ION.
+  qnn_abi::MemHandle handle = nullptr;
+  desc.mem_type = qnn_abi::kMemTypeDmaBuf;
+  desc.dma_buf_info.fd = dma_fd;
+  desc.dma_buf_info.data = mapped_ptr;
+  if (qnn_ops_.mem_register(qnn_context_handle_, &desc, 1u, &handle) != qnn_abi::kSuccess ||
+      !handle) {
+    handle = nullptr;
+    desc.mem_type = qnn_abi::kMemTypeIon;
+    desc.ion_info.fd = dma_fd;
+    if (qnn_ops_.mem_register(qnn_context_handle_, &desc, 1u, &handle) != qnn_abi::kSuccess) {
+      handle = nullptr;
+    }
+  }
+  if (handle) {
+    registered_dma_mems_.emplace(dma_fd, handle);
+    ++telemetry_.dma_buf_registrations;
+  }
+  return handle;
+#else
+  (void)dma_fd;
+  (void)mapped_ptr;
+  (void)spec;
+  return nullptr;
+#endif
+}
+
 bool QnnHtpBackend::ExecuteOnHtpLocked(const QnnHtpExecutionRequest& req) {
-  if (!qnn_graph_handle_ || !cached_graph_execute_ || req.input_bytes == 0 ||
-      req.output_bytes == 0) {
+  if (!qnn_graph_handle_ || !qnn_ops_.graph_execute || req.input_bytes == 0 ||
+      req.output_bytes == 0 || input_specs_.empty() || output_specs_.empty()) {
     return false;
   }
 #if defined(__ANDROID__)
@@ -445,12 +659,43 @@ bool QnnHtpBackend::ExecuteOnHtpLocked(const QnnHtpExecutionRequest& req) {
       return false;
     }
   }
-  auto graph_execute =
-      reinterpret_cast<QnnDynamicOps::PfnGraphExecute>(cached_graph_execute_);
-  // Zero-copy DMA-BUF fd registration when available via QnnMem_register.
-  (void)kQnnMemTypeIon;
-  return graph_execute(qnn_graph_handle_, nullptr, 0, nullptr, 0, nullptr, nullptr) ==
-         int32_t(kQnnSuccess);
+
+  auto build_tensor = [&](const QnnTensorSpec& spec, int dma_fd, void* ptr,
+                          size_t bytes) -> qnn_abi::Tensor {
+    qnn_abi::Tensor t{};
+    t.version = qnn_abi::kTensorVersion1;
+    t.v1.id = spec.id;
+    t.v1.name = spec.name.empty() ? nullptr : spec.name.c_str();
+    t.v1.type = spec.type;
+    t.v1.data_format = spec.data_format;
+    t.v1.data_type = spec.data_type;
+    t.v1.quantize_params = spec.quantize_params;
+    t.v1.rank = static_cast<uint32_t>(spec.dims.size());
+    t.v1.dimensions = spec.dims.empty() ? nullptr : const_cast<uint32_t*>(spec.dims.data());
+    if (qnn_abi::MemHandle mh = GetOrRegisterDmaBufLocked(dma_fd, ptr, spec)) {
+      t.v1.mem_type = qnn_abi::kTensorMemTypeMemHandle;
+      t.v1.mem_handle = mh;
+    } else {
+      t.v1.mem_type = qnn_abi::kTensorMemTypeRaw;
+      t.v1.client_buf.data = ptr;
+      t.v1.client_buf.data_size = static_cast<uint32_t>(bytes);
+    }
+    return t;
+  };
+
+  qnn_abi::Tensor in_tensor = build_tensor(input_specs_[0], req.input_dma_fd,
+                                           const_cast<void*>(req.input_ptr), req.input_bytes);
+  qnn_abi::Tensor out_tensor =
+      build_tensor(output_specs_[0], req.output_dma_fd, req.output_ptr, req.output_bytes);
+  if (in_tensor.v1.mem_type == qnn_abi::kTensorMemTypeRaw && !in_tensor.v1.client_buf.data) {
+    return false;
+  }
+  if (out_tensor.v1.mem_type == qnn_abi::kTensorMemTypeRaw && !out_tensor.v1.client_buf.data) {
+    return false;
+  }
+
+  return qnn_ops_.graph_execute(qnn_graph_handle_, &in_tensor, 1u, &out_tensor, 1u, nullptr,
+                                nullptr) == qnn_abi::kSuccess;
 #else
   return false;
 #endif
