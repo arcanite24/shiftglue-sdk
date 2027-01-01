@@ -7,6 +7,7 @@
  */
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -39,10 +40,15 @@ static_assert(sizeof(NpuPackPushConstants) == 32);
 
 struct NpuUnpackPushConstants {
   uint32_t output_size[2];
+  uint32_t npu_size[2];
+  float output_inv[2];
+  float mv_scale[2];
   float sharpness;
   uint32_t flags;
+  uint32_t pad0;
+  uint32_t pad1;
 };
-static_assert(sizeof(NpuUnpackPushConstants) == 16);
+static_assert(sizeof(NpuUnpackPushConstants) == 48);
 
 class VulkanQnnUpscaler final : public VulkanUpscaler {
  public:
@@ -78,21 +84,26 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
       }
       return;
     }
-    selected_model_ = models.front();
-    std::string init_err;
-    if (!backend_.Initialize(caps_, selected_model_.path, 0, 0, 0, &init_err)) {
+    bool loaded_any = false;
+    std::string last_err;
+    backend_.SetPowerProfile(QnnHtpPowerProfile::kAsyncEco);
+    for (const NpuModelPack& cand : models) {
+      std::string init_err;
+      if (backend_.Initialize(caps_, cand.path, 0, 0, 0, &init_err) &&
+          backend_.HasExecutableGraph()) {
+        selected_model_ = cand;
+        loaded_any = true;
+        break;
+      }
+      last_err = init_err;
+      backend_.Shutdown();
+    }
+    if (!loaded_any) {
       info_.unavailable_reason =
-          init_err.empty() ? "Failed to initialize Qualcomm QNN HTP SR backend" : init_err;
+          last_err.empty() ? "Failed to initialize Qualcomm QNN HTP SR backend" : last_err;
       return;
     }
     info_.version = std::string(caps_.arch_name) + " (" + selected_model_.name + ")";
-    if (!backend_.HasExecutableGraph()) {
-      info_.unavailable_reason =
-          "Detected Hexagon " + caps_.arch_name + " + " + selected_model_.name +
-          "; no executable HTP graph materialized (falling back to SGSR 2)";
-      backend_.Shutdown();
-      return;
-    }
     info_.available = (device_ != nullptr);
   }
 
@@ -145,8 +156,16 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
       Release();
       return false;
     }
+    if (!EnsureHistoryImages(max_output_width, max_output_height)) {
+      Release();
+      return false;
+    }
     prepared_ = true;
-    REXLOG_INFO("VulkanQnnUpscaler: prepared {} ({}x{} -> {}x{}, ahwb_mode={})",
+    async_primed_ = false;
+    history_valid_ = false;
+    prev_out_slot_ = nullptr;
+    post_out_slot_ = nullptr;
+    REXLOG_INFO("VulkanQnnUpscaler: prepared {} ({}x{} -> {}x{}, ahwb_mode={}, async=1, temporal=1)",
                 selected_model_.name, model_in_w_, model_in_h_, model_out_w_, model_out_h_,
                 int(ahwb_in_.GetTelemetry().active_mode));
     return true;
@@ -241,19 +260,61 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
     req.wait_sync_fd = wait_sync_fd;
     req.width = model_in_w_;
     req.height = model_in_h_;
-    const bool ok = backend_.ExecuteSyncOrFallback(req, 25);
-    if (ok && !logged_first_exec_) {
-      logged_first_exec_ = true;
+
+    // Double-buffered async Hexagon pipeline:
+    // - Frame 0 / reset: execute synchronously so frame 0 is never black and
+    //   populates prev_out_slot_.
+    // - Frame N >= 1: await the already-finished frame N-1 job (~0.01 ms),
+    //   enqueue frame N asynchronously onto the non-Prime NPU worker thread
+    //   (0 ms GPU stall), and unpack frame N-1 in RecordPostPass().
+    bool ok = false;
+    if (!async_primed_ || inputs.frame.reset || !prev_out_slot_) {
+      if (backend_.HasInFlightAsync()) {
+        backend_.WaitAsync(25);
+      }
+      ok = backend_.ExecuteSyncOrFallback(req, 25);
+      if (ok) {
+        post_out_slot_ = active_out_slot_;
+        prev_out_slot_ = active_out_slot_;
+        async_primed_ = true;
+        history_valid_ = false;
+      }
+    } else {
+      const bool prev_ok = backend_.WaitAsync(25);
+      post_out_slot_ = prev_out_slot_;
+      const bool sub_ok = backend_.SubmitAsync(req);
+      if (sub_ok) {
+        prev_out_slot_ = active_out_slot_;
+      }
+      ok = prev_ok && sub_ok;
+      if (!ok) {
+        async_primed_ = false;
+      }
+    }
+
+    if (ok) {
       const auto t = backend_.GetTelemetry();
-      REXLOG_INFO("VulkanQnnUpscaler: first live Hexagon {} SR frame executed ({:.2f} ms, dma_buf_regs={})",
-                  caps_.arch_name, t.last_npu_ms, t.dma_buf_registrations);
+      if (!logged_first_exec_) {
+        logged_first_exec_ = true;
+        REXLOG_INFO(
+            "VulkanQnnUpscaler: first live Hexagon {} async SR frame executed ({:.2f} ms, "
+            "dma_buf_regs={}, perf_infra={})",
+            caps_.arch_name, t.last_npu_ms, t.dma_buf_registrations, t.perf_infra_active ? 1 : 0);
+      } else if (t.executed_frames > 0 && (t.executed_frames % 300u) == 0u) {
+        REXLOG_INFO(
+            "VulkanQnnUpscaler: Hexagon {} SR stats ({}f): avg_npu={:.2f} ms last={:.2f} ms "
+            "profile={} fallbacks={}",
+            caps_.arch_name, t.executed_frames, t.avg_npu_ms, t.last_npu_ms,
+            uint32_t(t.active_power_profile), t.fallback_count);
+      }
     }
     return ok;
   }
 
   bool RecordPostPass(VkCommandBuffer command_buffer, const VulkanUpscalerInputs& inputs) override {
-    if (!prepared_ || !device_ || unpack_pipeline_ == VK_NULL_HANDLE || !active_out_slot_ ||
-        active_out_slot_->vk_buffer == VK_NULL_HANDLE || !inputs.output.view ||
+    AhwbBufferSlot* read_slot = post_out_slot_ ? post_out_slot_ : active_out_slot_;
+    if (!prepared_ || !device_ || unpack_pipeline_ == VK_NULL_HANDLE || !read_slot ||
+        read_slot->vk_buffer == VK_NULL_HANDLE || !inputs.output.view ||
         inputs.frame.output_width == 0 || inputs.frame.output_height == 0) {
       return false;
     }
@@ -261,10 +322,58 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
     const VkDevice vk_dev = device_->device();
     const uint32_t dset_idx = (ring_idx_ - 1u) % AhwbVkBridge::kRingSlots;
     const VkDescriptorSet dset = unpack_dsets_[dset_idx];
-    VkDescriptorBufferInfo buf_info = {active_out_slot_->vk_buffer, 0,
-                                       active_out_slot_->size_bytes};
+    const uint32_t hist_read_idx = history_write_idx_ ^ 1u;
+    const uint32_t hist_write_idx = history_write_idx_;
+
+    // Transition write history image to GENERAL and read history image to SHADER_READ_ONLY.
+    VkImageMemoryBarrier hbars[2] = {};
+    uint32_t hbar_count = 0;
+    {
+      VkImageMemoryBarrier& b = hbars[hbar_count++];
+      b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+      b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      b.oldLayout = history_layouts_[hist_write_idx];
+      b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      b.image = history_images_[hist_write_idx];
+      b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      history_layouts_[hist_write_idx] = VK_IMAGE_LAYOUT_GENERAL;
+    }
+    if (history_layouts_[hist_read_idx] != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+      VkImageMemoryBarrier& b = hbars[hbar_count++];
+      b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      b.oldLayout = history_layouts_[hist_read_idx];
+      b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      b.image = history_images_[hist_read_idx];
+      b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      history_layouts_[hist_read_idx] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                             hbar_count, hbars);
+
+    const bool has_motion = inputs.motion_vectors.view != VK_NULL_HANDLE;
+    const bool use_history = history_valid_ && !inputs.frame.reset &&
+                             inputs.frame.output_width == history_w_ &&
+                             inputs.frame.output_height == history_h_;
+
+    VkDescriptorBufferInfo buf_info = {read_slot->vk_buffer, 0, read_slot->size_bytes};
+    VkDescriptorImageInfo hist_read_info = {sampler_, history_views_[hist_read_idx],
+                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo mv_info = {
+        sampler_, has_motion ? inputs.motion_vectors.view : history_views_[hist_read_idx],
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo out_info = {VK_NULL_HANDLE, inputs.output.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet writes[2] = {};
+    VkDescriptorImageInfo hist_write_info = {VK_NULL_HANDLE, history_views_[hist_write_idx],
+                                             VK_IMAGE_LAYOUT_GENERAL};
+
+    VkWriteDescriptorSet writes[5] = {};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].dstSet = dset;
     writes[0].dstBinding = 0;
@@ -275,15 +384,41 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
     writes[1].dstSet = dset;
     writes[1].dstBinding = 1;
     writes[1].descriptorCount = 1;
-    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    writes[1].pImageInfo = &out_info;
-    dfn.vkUpdateDescriptorSets(vk_dev, 2, writes, 0, nullptr);
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[1].pImageInfo = &hist_read_info;
+    writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[2].dstSet = dset;
+    writes[2].dstBinding = 2;
+    writes[2].descriptorCount = 1;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[2].pImageInfo = &mv_info;
+    writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[3].dstSet = dset;
+    writes[3].dstBinding = 3;
+    writes[3].descriptorCount = 1;
+    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[3].pImageInfo = &out_info;
+    writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[4].dstSet = dset;
+    writes[4].dstBinding = 4;
+    writes[4].descriptorCount = 1;
+    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[4].pImageInfo = &hist_write_info;
+    dfn.vkUpdateDescriptorSets(vk_dev, 5, writes, 0, nullptr);
 
+    const float rw = float(inputs.frame.render_width ? inputs.frame.render_width : 1u);
+    const float rh = float(inputs.frame.render_height ? inputs.frame.render_height : 1u);
     NpuUnpackPushConstants pc = {};
     pc.output_size[0] = inputs.frame.output_width;
     pc.output_size[1] = inputs.frame.output_height;
+    pc.npu_size[0] = model_out_w_;
+    pc.npu_size[1] = model_out_h_;
+    pc.output_inv[0] = 1.0f / float(inputs.frame.output_width);
+    pc.output_inv[1] = 1.0f / float(inputs.frame.output_height);
+    pc.mv_scale[0] = inputs.frame.motion_vector_scale_x / rw;
+    pc.mv_scale[1] = inputs.frame.motion_vector_scale_y / rh;
     pc.sharpness = inputs.frame.sharpness;
-    pc.flags = 0u;
+    pc.flags = (use_history ? 2u : 0u) | (has_motion ? 4u : 0u);
 
     dfn.vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, unpack_pipeline_);
     dfn.vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, unpack_layout_, 0,
@@ -292,6 +427,9 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
                            sizeof(pc), &pc);
     dfn.vkCmdDispatch(command_buffer, (inputs.frame.output_width + 15u) / 16u,
                       (inputs.frame.output_height + 7u) / 8u, 1u);
+
+    history_write_idx_ ^= 1u;
+    history_valid_ = true;
     return true;
   }
 
@@ -308,15 +446,91 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
 
   void Release() override {
     prepared_ = false;
+    async_primed_ = false;
+    history_valid_ = false;
     active_in_slot_ = nullptr;
     active_out_slot_ = nullptr;
+    prev_out_slot_ = nullptr;
+    post_out_slot_ = nullptr;
+    backend_.Shutdown();
+    DestroyHistoryImages();
     DestroyComputePipelines();
     ahwb_in_.Release();
     ahwb_out_.Release();
-    backend_.Shutdown();
   }
 
  private:
+  bool EnsureHistoryImages(uint32_t width, uint32_t height) {
+    if (history_images_[0] != VK_NULL_HANDLE && history_w_ == width && history_h_ == height) {
+      return true;
+    }
+    DestroyHistoryImages();
+    if (!device_ || width == 0 || height == 0) return false;
+    const VulkanDevice::Functions& dfn = device_->functions();
+    const VkDevice vk_dev = device_->device();
+    for (uint32_t i = 0; i < 2; ++i) {
+      VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      ici.imageType = VK_IMAGE_TYPE_2D;
+      ici.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+      ici.extent = {width, height, 1};
+      ici.mipLevels = 1;
+      ici.arrayLayers = 1;
+      ici.samples = VK_SAMPLE_COUNT_1_BIT;
+      ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+      ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+      ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      if (dfn.vkCreateImage(vk_dev, &ici, nullptr, &history_images_[i]) != VK_SUCCESS) {
+        DestroyHistoryImages();
+        return false;
+      }
+      VkMemoryRequirements mr{};
+      dfn.vkGetImageMemoryRequirements(vk_dev, history_images_[i], &mr);
+      const uint32_t local_bits = device_->memory_types().device_local & mr.memoryTypeBits;
+      const uint32_t mem_idx =
+          static_cast<uint32_t>(std::countr_zero(local_bits ? local_bits : mr.memoryTypeBits));
+      VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      mai.allocationSize = mr.size;
+      mai.memoryTypeIndex = mem_idx;
+      if (dfn.vkAllocateMemory(vk_dev, &mai, nullptr, &history_mems_[i]) != VK_SUCCESS ||
+          dfn.vkBindImageMemory(vk_dev, history_images_[i], history_mems_[i], 0) != VK_SUCCESS) {
+        DestroyHistoryImages();
+        return false;
+      }
+      VkImageViewCreateInfo ivci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      ivci.image = history_images_[i];
+      ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      ivci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+      ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      if (dfn.vkCreateImageView(vk_dev, &ivci, nullptr, &history_views_[i]) != VK_SUCCESS) {
+        DestroyHistoryImages();
+        return false;
+      }
+      history_layouts_[i] = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    history_w_ = width;
+    history_h_ = height;
+    history_write_idx_ = 0;
+    history_valid_ = false;
+    return true;
+  }
+
+  void DestroyHistoryImages() {
+    if (!device_) return;
+    const VulkanDevice::Functions& dfn = device_->functions();
+    const VkDevice vk_dev = device_->device();
+    for (uint32_t i = 0; i < 2; ++i) {
+      if (history_views_[i]) dfn.vkDestroyImageView(vk_dev, history_views_[i], nullptr);
+      if (history_images_[i]) dfn.vkDestroyImage(vk_dev, history_images_[i], nullptr);
+      if (history_mems_[i]) dfn.vkFreeMemory(vk_dev, history_mems_[i], nullptr);
+      history_views_[i] = VK_NULL_HANDLE;
+      history_images_[i] = VK_NULL_HANDLE;
+      history_mems_[i] = VK_NULL_HANDLE;
+      history_layouts_[i] = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    history_w_ = 0;
+    history_h_ = 0;
+  }
   bool EnsureComputePipelines() {
     if (pack_pipeline_ != VK_NULL_HANDLE && unpack_pipeline_ != VK_NULL_HANDLE) return true;
     if (!device_) return false;
@@ -350,16 +564,24 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
       return false;
     }
 
-    VkDescriptorSetLayoutBinding unpack_bindings[2] = {};
+    VkDescriptorSetLayoutBinding unpack_bindings[5] = {};
     unpack_bindings[0].binding = 0;
     unpack_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     unpack_bindings[0].descriptorCount = 1;
     unpack_bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    unpack_bindings[1].binding = 1;
-    unpack_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    unpack_bindings[1].descriptorCount = 1;
-    unpack_bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    dsl.bindingCount = 2;
+    for (uint32_t i = 1; i <= 2; ++i) {
+      unpack_bindings[i].binding = i;
+      unpack_bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      unpack_bindings[i].descriptorCount = 1;
+      unpack_bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    for (uint32_t i = 3; i <= 4; ++i) {
+      unpack_bindings[i].binding = i;
+      unpack_bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+      unpack_bindings[i].descriptorCount = 1;
+      unpack_bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    dsl.bindingCount = 5;
     dsl.pBindings = unpack_bindings;
     if (dfn.vkCreateDescriptorSetLayout(vk_dev, &dsl, nullptr, &unpack_dset_layout_) !=
         VK_SUCCESS) {
@@ -383,9 +605,9 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
     }
 
     VkDescriptorPoolSize pool_sizes[3] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * AhwbVkBridge::kRingSlots},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * AhwbVkBridge::kRingSlots},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * AhwbVkBridge::kRingSlots},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, AhwbVkBridge::kRingSlots},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * AhwbVkBridge::kRingSlots},
     };
     VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = 2 * AhwbVkBridge::kRingSlots;
@@ -445,6 +667,17 @@ class VulkanQnnUpscaler final : public VulkanUpscaler {
   AhwbVkBridge ahwb_out_{};
   AhwbBufferSlot* active_in_slot_ = nullptr;
   AhwbBufferSlot* active_out_slot_ = nullptr;
+  AhwbBufferSlot* prev_out_slot_ = nullptr;
+  AhwbBufferSlot* post_out_slot_ = nullptr;
+  VkImage history_images_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDeviceMemory history_mems_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkImageView history_views_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkImageLayout history_layouts_[2] = {VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED};
+  uint32_t history_w_ = 0;
+  uint32_t history_h_ = 0;
+  uint32_t history_write_idx_ = 0;
+  bool history_valid_ = false;
+  bool async_primed_ = false;
   VkSampler sampler_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout pack_dset_layout_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout unpack_dset_layout_ = VK_NULL_HANDLE;

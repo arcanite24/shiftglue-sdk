@@ -41,6 +41,7 @@ constexpr uint32_t kDataTypeUint32 = 0x0132u;
 constexpr uint32_t kDataTypeFloat16 = 0x0216u;
 constexpr uint32_t kDataTypeFloat32 = 0x0232u;
 constexpr uint32_t kDataTypeSfixedPoint8 = 0x0308u;
+constexpr uint32_t kDataTypeSfixedPoint32 = 0x0332u;
 constexpr uint32_t kDataTypeUfixedPoint8 = 0x0408u;
 constexpr uint32_t kDataTypeUfixedPoint16 = 0x0416u;
 constexpr uint32_t kDataTypeUndefined = 0x7FFFFFFFu;
@@ -48,7 +49,46 @@ constexpr uint32_t kDataTypeUndefined = 0x7FFFFFFFu;
 // Qnn_TensorType_t values.
 constexpr uint32_t kTensorTypeAppWrite = 0u;
 constexpr uint32_t kTensorTypeAppRead = 1u;
+constexpr uint32_t kTensorTypeNative = 3u;
+constexpr uint32_t kTensorTypeStatic = 4u;
 constexpr uint32_t kTensorTypeUndefined = 0x7FFFFFFFu;
+
+// Qnn_ParamType_t / Qnn_OpConfigVersion_t / QnnGraph_ConfigOption_t.
+constexpr uint32_t kParamTypeScalar = 0u;
+constexpr uint32_t kParamTypeTensor = 1u;
+constexpr uint32_t kOpConfigVersion1 = 1u;
+constexpr uint32_t kGraphConfigOptionCustom = 0u;
+
+// QnnHtpGraph custom config enums (verified against QnnHtpGraph.h).
+constexpr uint32_t kHtpGraphConfigOptionOptimization = 1u;
+constexpr uint32_t kHtpGraphConfigOptionVtcmSize = 3u;
+constexpr uint32_t kHtpGraphOptTypeFinalizeOptimizationFlag = 3u;
+
+// QnnHtpDevice / QnnHtpPerfInfrastructure enums (verified against QnnHtpPerfInfrastructure.h).
+constexpr uint32_t kHtpDeviceInfraTypePerf = 0u;
+constexpr uint32_t kHtpPowerOptDcvsV3 = 1u;
+constexpr uint32_t kHtpPowerOptRpcControlLatency = 2u;
+constexpr uint32_t kHtpPowerOptRpcPollingTime = 3u;
+constexpr uint32_t kHtpPowerOptHmxTimeoutIntervalUs = 4u;
+constexpr uint32_t kHtpPowerOptHmxV2 = 5u;
+
+constexpr uint32_t kHtpPowerModePowerSaver = 0x4u;
+constexpr uint32_t kHtpPowerModePerformance = 0x10u;
+
+constexpr uint32_t kHtpClkPerfHigh = 0u;
+constexpr uint32_t kHtpClkPerfLow = 1u;
+
+constexpr uint32_t kHtpVcornerDisable = 0x10u;
+constexpr uint32_t kHtpVcornerSvs2 = 0x30u;
+constexpr uint32_t kHtpVcornerSvs = 0x40u;
+constexpr uint32_t kHtpVcornerNom = 0x60u;
+constexpr uint32_t kHtpVcornerTurbo = 0x80u;
+
+constexpr uint32_t kHtpExpVcornerDisable = 0u;
+constexpr uint32_t kHtpExpVcornerLowSvs = 0x140u;
+constexpr uint32_t kHtpExpVcornerSvs = 0x180u;
+constexpr uint32_t kHtpExpVcornerNom = 0x200u;
+constexpr uint32_t kHtpExpVcornerTurbo = 0x280u;
 
 // Qnn_TensorDataFormat_t.
 constexpr uint32_t kTensorDataFormatFlatBuffer = 0u;
@@ -220,20 +260,157 @@ struct MemDescriptor {
 };
 static_assert(sizeof(MemDescriptor) == 48u);
 
+struct Scalar {
+  uint32_t data_type;
+  union {
+    float float_value;
+    uint32_t uint32_value;
+    int32_t int32_value;
+    uint8_t bool8_value;
+    const char* string_value;
+  };
+};
+static_assert(sizeof(Scalar) == 16u);
+
+struct Param {
+  uint32_t param_type;
+  const char* name;
+  union {
+    Scalar scalar_param;
+    Tensor tensor_param;
+  };
+};
+static_assert(offsetof(Param, name) == 8u);
+static_assert(offsetof(Param, tensor_param) == 16u);
+
+struct OpConfigV1 {
+  const char* name;
+  const char* package_name;
+  const char* type_name;
+  uint32_t num_of_params;
+  Param* params;
+  uint32_t num_of_inputs;
+  Tensor* input_tensors;
+  uint32_t num_of_outputs;
+  Tensor* output_tensors;
+};
+
+struct OpConfig {
+  uint32_t version;
+  union {
+    OpConfigV1 v1;
+  };
+};
+
+struct GraphConfig {
+  uint32_t option;
+  union {
+    void* custom_config;
+    uint32_t priority;
+  };
+};
+
+struct HtpGraphOptimizationOption {
+  uint32_t type;
+  float float_value;
+};
+
+struct HtpGraphCustomConfig {
+  uint32_t option;
+  union {
+    HtpGraphOptimizationOption optimization_option;
+    uint32_t vtcm_size_in_mb;
+    uint64_t pad_union[4];
+  };
+};
+
+struct HtpDcvsV3Config {
+  uint32_t context_id;
+  uint32_t set_dcvs_enable;
+  uint32_t dcvs_enable;
+  uint32_t power_mode;
+  uint32_t set_sleep_latency;
+  uint32_t sleep_latency;
+  uint32_t set_sleep_disable;
+  uint32_t sleep_disable;
+  uint32_t set_bus_params;
+  uint32_t bus_voltage_corner_min;
+  uint32_t bus_voltage_corner_target;
+  uint32_t bus_voltage_corner_max;
+  uint32_t set_core_params;
+  uint32_t core_voltage_corner_min;
+  uint32_t core_voltage_corner_target;
+  uint32_t core_voltage_corner_max;
+};
+static_assert(sizeof(HtpDcvsV3Config) == 64u);
+
+struct HtpHmxV2Config {
+  uint32_t hmx_pick_default;
+  uint32_t hmx_voltage_corner_min;
+  uint32_t hmx_voltage_corner_target;
+  uint32_t hmx_voltage_corner_max;
+  uint32_t hmx_perf_mode;
+};
+static_assert(sizeof(HtpHmxV2Config) == 20u);
+
+struct HtpPowerConfig {
+  uint32_t option;
+  union {
+    HtpDcvsV3Config dcvs_v3_config;
+    uint32_t rpc_control_latency_config;
+    uint32_t rpc_polling_time_config;
+    uint32_t hmx_timeout_interval_us_config;
+    HtpHmxV2Config hmx_v2_config;
+  };
+};
+static_assert(sizeof(HtpPowerConfig) == 68u);
+
+using PfnHtpCreatePowerConfigId = ErrorHandle (*)(uint32_t device_id, uint32_t core_id,
+                                                  uint32_t* power_config_id);
+using PfnHtpDestroyPowerConfigId = ErrorHandle (*)(uint32_t power_config_id);
+using PfnHtpSetPowerConfig = ErrorHandle (*)(uint32_t power_config_id,
+                                             const HtpPowerConfig** config);
+
+struct HtpDevicePerfInfrastructure {
+  PfnHtpCreatePowerConfigId create_power_config_id;
+  PfnHtpDestroyPowerConfigId destroy_power_config_id;
+  PfnHtpSetPowerConfig set_power_config;
+  void* set_memory_config;
+};
+
+struct HtpDeviceInfrastructure {
+  uint32_t infra_type;
+  union {
+    HtpDevicePerfInfrastructure perf_infra;
+  };
+};
+
 // Function pointer signatures for QNN v2.x core interface table.
 using PfnBackendCreate = ErrorHandle (*)(LogHandle logger, const void** cfg,
                                          BackendHandle* backend);
 using PfnBackendFree = ErrorHandle (*)(BackendHandle backend);
+using PfnContextCreate = ErrorHandle (*)(BackendHandle backend, DeviceHandle device,
+                                         const void** cfg, ContextHandle* context);
+using PfnContextGetBinarySize = ErrorHandle (*)(ContextHandle context, uint64_t* binary_size);
+using PfnContextGetBinary = ErrorHandle (*)(ContextHandle context, void* binary_buf,
+                                            uint64_t binary_buf_size, uint64_t* written_size);
 using PfnContextCreateFromBinary = ErrorHandle (*)(BackendHandle backend, DeviceHandle device,
                                                    const void** cfg, const void* bin_buf,
                                                    uint64_t bin_size, ContextHandle* context,
                                                    ProfileHandle profile);
 using PfnContextFree = ErrorHandle (*)(ContextHandle context, ProfileHandle profile);
+using PfnGraphCreate = ErrorHandle (*)(ContextHandle context, const char* graph_name,
+                                       const GraphConfig** cfg, GraphHandle* graph);
+using PfnGraphSetConfig = ErrorHandle (*)(GraphHandle graph, const GraphConfig** cfg);
+using PfnGraphAddNode = ErrorHandle (*)(GraphHandle graph, OpConfig op_config);
+using PfnGraphFinalize = ErrorHandle (*)(GraphHandle graph, ProfileHandle profile,
+                                         SignalHandle signal);
 using PfnGraphRetrieve = ErrorHandle (*)(ContextHandle context, const char* graph_name,
                                          GraphHandle* graph);
 using PfnGraphExecute = ErrorHandle (*)(GraphHandle graph, const Tensor* inputs,
                                         uint32_t num_inputs, Tensor* outputs, uint32_t num_outputs,
                                         ProfileHandle profile, SignalHandle signal);
+using PfnTensorCreateGraphTensor = ErrorHandle (*)(GraphHandle graph, Tensor* tensor);
 using PfnMemRegister = ErrorHandle (*)(ContextHandle context, const MemDescriptor* mem_descs,
                                        uint32_t num_descs, MemHandle* mem_handles);
 using PfnMemDeRegister = ErrorHandle (*)(const MemHandle* mem_handles, uint32_t num_handles);
@@ -254,24 +431,24 @@ struct InterfaceV2Table {
   void* backend_validate_op_config;    // 7
   PfnBackendFree backend_free;         // 8
 
-  void* context_create;                // 9
-  void* context_set_config;            // 10
-  void* context_get_binary_size;       // 11
-  void* context_get_binary;            // 12
+  PfnContextCreate context_create;                 // 9
+  void* context_set_config;                        // 10
+  PfnContextGetBinarySize context_get_binary_size; // 11
+  PfnContextGetBinary context_get_binary;          // 12
   PfnContextCreateFromBinary context_create_from_binary;  // 13
-  PfnContextFree context_free;         // 14
+  PfnContextFree context_free;                     // 14
 
-  void* graph_create;                  // 15
+  PfnGraphCreate graph_create;         // 15
   void* graph_create_subgraph;         // 16
-  void* graph_set_config;              // 17
-  void* graph_add_node;                // 18
-  void* graph_finalize;                // 19
+  PfnGraphSetConfig graph_set_config;  // 17
+  PfnGraphAddNode graph_add_node;      // 18
+  PfnGraphFinalize graph_finalize;     // 19
   PfnGraphRetrieve graph_retrieve;     // 20
   PfnGraphExecute graph_execute;       // 21
   void* graph_execute_async;           // 22
 
-  void* tensor_create_context_tensor;  // 23
-  void* tensor_create_graph_tensor;    // 24
+  void* tensor_create_context_tensor;                   // 23
+  PfnTensorCreateGraphTensor tensor_create_graph_tensor;// 24
 
   void* log_create;                    // 25
   void* log_set_log_level;             // 26

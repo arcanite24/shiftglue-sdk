@@ -191,13 +191,15 @@ NpuModelPack ValidateModelPackFile(const std::filesystem::path& path, uint32_t e
   const std::string lower_name = ToLowerAscii(pack.name);
   const bool is_qnn = lower_name.size() > 8 &&
                       lower_name.compare(lower_name.size() - 8, 8, ".qnn.bin") == 0;
+  const bool is_npuw = lower_name.size() > 5 &&
+                       lower_name.compare(lower_name.size() - 5, 5, ".npuw") == 0;
   const bool is_tflite = lower_name.size() > 7 &&
                          lower_name.compare(lower_name.size() - 7, 7, ".tflite") == 0;
-  if (!is_qnn && !is_tflite) {
-    pack.error = "unsupported model pack extension (expected .qnn.bin or .tflite)";
+  if (!is_qnn && !is_npuw && !is_tflite) {
+    pack.error = "unsupported model pack extension (expected .qnn.bin, .npuw, or .tflite)";
     return pack;
   }
-  pack.format = is_qnn ? "qnn_bin" : "tflite";
+  pack.format = is_qnn ? "qnn_bin" : (is_npuw ? "npuw" : "tflite");
 
   std::ifstream ifs(path, std::ios::binary);
   if (!ifs) {
@@ -215,6 +217,17 @@ NpuModelPack ValidateModelPackFile(const std::filesystem::path& path, uint32_t e
     // TFLite FlatBuffer file identifier "TFL3" sits at byte offset 4..7.
     if (std::memcmp(header + 4, "TFL3", 4) != 0) {
       pack.error = "corrupt .tflite header (missing TFL3 FlatBuffer magic)";
+      return pack;
+    }
+  } else if (is_npuw) {
+    // Portable W8A8 weight pack compiled on-device via libQnnHtpPrepare.so for
+    // any Hexagon architecture (V73/V75/V79/V81/V85) and resolution.
+    const bool magic_sr =
+        (std::memcmp(header, "QSR2", 4) == 0) || (std::memcmp(header, "QSRW", 4) == 0);
+    const bool magic_fg =
+        (std::memcmp(header, "QFG2", 4) == 0) || (std::memcmp(header, "FGFW", 4) == 0);
+    if (!magic_sr && !magic_fg) {
+      pack.error = "corrupt .npuw header (expected QSR2/QFG2 portable weight magic)";
       return pack;
     }
   } else {
@@ -292,6 +305,7 @@ std::vector<NpuModelPack> DiscoverNpuModelPacks(const std::filesystem::path& mod
     const std::string lower = ToLowerAscii(entry.path().filename().string());
     const bool is_model =
         (lower.size() > 8 && lower.compare(lower.size() - 8, 8, ".qnn.bin") == 0) ||
+        (lower.size() > 5 && lower.compare(lower.size() - 5, 5, ".npuw") == 0) ||
         (lower.size() > 7 && lower.compare(lower.size() - 7, 7, ".tflite") == 0);
     if (!is_model) continue;
     NpuModelPack pack = ValidateModelPackFile(entry.path());
@@ -304,8 +318,17 @@ std::vector<NpuModelPack> DiscoverNpuModelPacks(const std::filesystem::path& mod
     }
     found.push_back(std::move(pack));
   }
-  std::sort(found.begin(), found.end(),
-            [](const NpuModelPack& a, const NpuModelPack& b) { return a.name < b.name; });
+  auto fmt_rank = [](const std::string& f) -> int {
+    if (f == "qnn_bin") return 0;
+    if (f == "npuw") return 1;
+    return 2;
+  };
+  std::sort(found.begin(), found.end(), [&](const NpuModelPack& a, const NpuModelPack& b) {
+    const int ra = fmt_rank(a.format);
+    const int rb = fmt_rank(b.format);
+    if (ra != rb) return ra < rb;
+    return a.name < b.name;
+  });
   return found;
 }
 

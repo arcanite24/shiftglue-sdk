@@ -21,6 +21,13 @@ namespace rex {
 namespace ui {
 namespace vulkan {
 
+enum class QnnHtpPowerProfile : uint32_t {
+  kAsyncEco = 0,
+  kAsyncMid = 1,
+  kBalanced = 2,
+  kIdle = 3,
+};
+
 struct QnnHtpTelemetry {
   uint64_t executed_frames = 0;
   uint64_t fallback_count = 0;
@@ -29,6 +36,8 @@ struct QnnHtpTelemetry {
   double avg_npu_ms = 0.0;
   bool burst_power_active = false;
   bool using_litert = false;
+  bool perf_infra_active = false;
+  QnnHtpPowerProfile active_power_profile = QnnHtpPowerProfile::kAsyncEco;
 };
 
 struct QnnHtpExecutionRequest {
@@ -88,13 +97,32 @@ class QnnHtpBackend {
   }
   QnnHtpTelemetry GetTelemetry() const;
 
-  // Submits one inference job onto the dedicated async NPU worker thread and
-  // waits up to timeout_ms for completion (returning false on timeout/error so
-  // the caller can cleanly fall back to GPU without stalling the swapchain).
+  // Selects the Hexagon HTP DCVS + HMX power profile (async_eco, async_mid,
+  // balanced, idle). Safe to call from any thread; no-ops if perf infra is
+  // unavailable on the target driver.
+  void SetPowerProfile(QnnHtpPowerProfile profile);
+
+  // Submits one inference job onto the dedicated non-Prime async NPU worker
+  // thread and waits up to timeout_ms for completion (returning false on
+  // timeout/error so the caller can cleanly fall back to GPU).
   bool ExecuteSyncOrFallback(const QnnHtpExecutionRequest& req, uint32_t timeout_ms = 12);
+
+  // Non-blocking double-buffered async submission: enqueues frame N onto the
+  // non-Prime NPU worker thread and returns immediately (0 ms GPU stall).
+  // Pair with WaitAsync() on frame N+1 before reading the completed output.
+  bool SubmitAsync(const QnnHtpExecutionRequest& req);
+  bool WaitAsync(uint32_t timeout_ms = 20);
+  bool HasInFlightAsync() const;
 
  private:
   void WorkerMain();
+  void InitPerfInfrastructureLocked();
+  bool ApplyPowerProfileLocked(QnnHtpPowerProfile profile);
+  bool CompilePortableWeightPackLocked(const NpuCapabilities& caps,
+                                       const std::filesystem::path& weight_path,
+                                       uint32_t in_w, uint32_t in_h,
+                                       std::filesystem::path* out_cached_bin,
+                                       std::string* out_error);
   bool ExecuteOnHtpLocked(const QnnHtpExecutionRequest& req);
   qnn_abi::MemHandle GetOrRegisterDmaBufLocked(int dma_fd, void* mapped_ptr,
                                                const QnnTensorSpec& spec);
@@ -104,12 +132,20 @@ class QnnHtpBackend {
   std::atomic<bool> stop_worker_{false};
   void* qnn_lib_handle_ = nullptr;
   void* qnn_sys_lib_handle_ = nullptr;
+  void* qnn_prepare_lib_handle_ = nullptr;
   void* litert_lib_handle_ = nullptr;
   qnn_abi::InterfaceV2Table qnn_ops_{};
   qnn_abi::BackendHandle qnn_backend_handle_ = nullptr;
   qnn_abi::DeviceHandle qnn_device_handle_ = nullptr;
   qnn_abi::ContextHandle qnn_context_handle_ = nullptr;
   qnn_abi::GraphHandle qnn_graph_handle_ = nullptr;
+  qnn_abi::HtpDevicePerfInfrastructure perf_infra_{};
+  uint32_t power_config_id_ = 0;
+  bool has_power_config_id_ = false;
+  QnnHtpPowerProfile desired_power_profile_ = QnnHtpPowerProfile::kAsyncEco;
+  QnnHtpPowerProfile applied_power_profile_ = QnnHtpPowerProfile::kIdle;
+  uint32_t consecutive_slow_frames_ = 0;
+  uint32_t consecutive_fast_frames_ = 0;
   std::string graph_name_;
   std::vector<QnnTensorSpec> input_specs_;
   std::vector<QnnTensorSpec> output_specs_;
@@ -122,6 +158,7 @@ class QnnHtpBackend {
   std::condition_variable cv_work_;
   std::condition_variable cv_done_;
   bool has_pending_job_ = false;
+  bool job_in_flight_ = false;
   bool job_completed_ = false;
   bool job_succeeded_ = false;
   QnnHtpExecutionRequest pending_req_{};

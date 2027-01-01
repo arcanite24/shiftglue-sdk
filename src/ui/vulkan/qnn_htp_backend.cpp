@@ -9,6 +9,7 @@
 
 #include <rex/ui/vulkan/qnn_htp_backend.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,7 @@
 #if defined(__ANDROID__) || defined(__linux__)
 #include <dlfcn.h>
 #include <poll.h>
+#include <sched.h>
 #include <unistd.h>
 #endif
 
@@ -28,6 +30,119 @@ namespace ui {
 namespace vulkan {
 
 namespace {
+
+// Process-wide timestamp of last HTP graph execution so one idle backend
+// instance never drops the DSP voltage corner while another instance is active.
+std::atomic<int64_t> g_last_htp_exec_ns{0};
+
+int64_t MonoNowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+void PinWorkerOffPrimeCores() {
+#if defined(__ANDROID__)
+  long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+  if (ncpu <= 2 || ncpu > 64) return;
+  std::vector<long> max_khz(static_cast<size_t>(ncpu), 0);
+  long peak_khz = 0;
+  for (long i = 0; i < ncpu; ++i) {
+    std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(i) +
+                    "/cpufreq/cpuinfo_max_freq");
+    long khz = 0;
+    if (f >> khz) {
+      max_khz[static_cast<size_t>(i)] = khz;
+      if (khz > peak_khz) peak_khz = khz;
+    }
+  }
+  if (peak_khz <= 0) return;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  int added = 0;
+  for (long i = 0; i < ncpu; ++i) {
+    if (max_khz[static_cast<size_t>(i)] > 0 &&
+        max_khz[static_cast<size_t>(i)] < peak_khz - 100000) {
+      CPU_SET(static_cast<int>(i), &set);
+      ++added;
+    }
+  }
+  if (added > 0) {
+    sched_setaffinity(0, sizeof(set), &set);
+  }
+#endif
+}
+
+struct PortableLayerPack {
+  uint32_t kh = 0;
+  uint32_t kw = 0;
+  uint32_t cin = 0;
+  uint32_t cout = 0;
+  float w_scale = 0.0f;
+  int32_t w_offset = 0;
+  float b_scale = 0.0f;
+  int32_t b_offset = 0;
+  float out_scale = 0.0f;
+  int32_t out_offset = 0;
+  uint32_t has_relu = 0;
+  uint32_t has_anchor_skip = 0;
+  std::vector<int8_t> weights;
+  std::vector<int32_t> bias;
+};
+
+bool LoadPortableWeightPack(const std::filesystem::path& path, char magic_out[5],
+                            uint32_t& dts_mode, std::vector<PortableLayerPack>& layers) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) return false;
+  ifs.read(magic_out, 4);
+  magic_out[4] = '\0';
+  uint32_t num_layers = 0;
+  ifs.read(reinterpret_cast<char*>(&num_layers), 4);
+  ifs.read(reinterpret_cast<char*>(&dts_mode), 4);
+  if (!ifs || num_layers == 0 || num_layers > 64u) return false;
+  layers.resize(num_layers);
+  for (uint32_t i = 0; i < num_layers; ++i) {
+    auto& ly = layers[i];
+    ifs.read(reinterpret_cast<char*>(&ly.kh), 4);
+    ifs.read(reinterpret_cast<char*>(&ly.kw), 4);
+    ifs.read(reinterpret_cast<char*>(&ly.cin), 4);
+    ifs.read(reinterpret_cast<char*>(&ly.cout), 4);
+    ifs.read(reinterpret_cast<char*>(&ly.w_scale), 4);
+    ifs.read(reinterpret_cast<char*>(&ly.w_offset), 4);
+    ifs.read(reinterpret_cast<char*>(&ly.b_scale), 4);
+    ifs.read(reinterpret_cast<char*>(&ly.b_offset), 4);
+    ifs.read(reinterpret_cast<char*>(&ly.out_scale), 4);
+    ifs.read(reinterpret_cast<char*>(&ly.out_offset), 4);
+    ifs.read(reinterpret_cast<char*>(&ly.has_relu), 4);
+    ifs.read(reinterpret_cast<char*>(&ly.has_anchor_skip), 4);
+    if (!ifs || ly.kh == 0 || ly.kw == 0 || ly.cin == 0 || ly.cout == 0 || ly.kh > 15u ||
+        ly.kw > 15u || ly.cin > 512u || ly.cout > 512u) {
+      return false;
+    }
+    const size_t w_count = size_t(ly.kh) * size_t(ly.kw) * size_t(ly.cin) * size_t(ly.cout);
+    ly.weights.resize(w_count);
+    ly.bias.resize(ly.cout);
+    ifs.read(reinterpret_cast<char*>(ly.weights.data()), static_cast<std::streamsize>(w_count));
+    ifs.read(reinterpret_cast<char*>(ly.bias.data()),
+             static_cast<std::streamsize>(ly.bias.size() * sizeof(int32_t)));
+  }
+  return ifs.good();
+}
+
+const char* PowerProfileName(QnnHtpPowerProfile p) noexcept {
+  switch (p) {
+    case QnnHtpPowerProfile::kAsyncEco:
+      return "async_eco";
+    case QnnHtpPowerProfile::kAsyncMid:
+      return "async_mid";
+    case QnnHtpPowerProfile::kBalanced:
+      return "balanced";
+    case QnnHtpPowerProfile::kIdle:
+      return "idle";
+    default:
+      return "unknown";
+  }
+}
 
 using PfnLiteRtGetDispatchApi = int32_t (*)(void* out_api);
 
@@ -322,8 +437,25 @@ bool QnnHtpBackend::Initialize(const NpuCapabilities& caps,
   }
 
 #if defined(__ANDROID__)
+  // Portable .npuw weight pack: compile once on-device via libQnnHtpPrepare.so
+  // with O:3 + VTCM=8MB for the active Hexagon arch & resolution, and cache to
+  // <stateRoot>/npu/cache/.
+  std::filesystem::path effective_model_path = model_path;
+  if (pack.format == "npuw" && caps.has_qnn_htp) {
+    const uint32_t comp_w = expected_in_w ? expected_in_w : 960u;
+    const uint32_t comp_h = expected_in_h ? expected_in_h : 540u;
+    std::filesystem::path cached_bin;
+    std::string comp_err;
+    if (!CompilePortableWeightPackLocked(caps, model_path, comp_w, comp_h, &cached_bin,
+                                         &comp_err)) {
+      return fail(comp_err.empty() ? "on-device QNN HTP graph compilation failed" : comp_err);
+    }
+    effective_model_path = cached_bin;
+    pack.format = "qnn_bin";
+  }
+
   // Read validated model binary bytes into memory (max 256 MiB).
-  std::ifstream ifs(model_path, std::ios::binary | std::ios::ate);
+  std::ifstream ifs(effective_model_path, std::ios::binary | std::ios::ate);
   if (!ifs) {
     return fail("failed to open validated model pack binary");
   }
@@ -382,6 +514,10 @@ bool QnnHtpBackend::Initialize(const NpuCapabilities& caps,
         qnn_device_handle_ = nullptr;
       }
     }
+    InitPerfInfrastructureLocked();
+    if (has_power_config_id_) {
+      ApplyPowerProfileLocked(desired_power_profile_);
+    }
     const qnn_abi::ErrorHandle crc = qnn_ops_.context_create_from_binary(
         qnn_backend_handle_, qnn_device_handle_, nullptr, payload_ptr, payload_size,
         &qnn_context_handle_, nullptr);
@@ -439,9 +575,12 @@ bool QnnHtpBackend::Initialize(const NpuCapabilities& caps,
     }
 
     telemetry_.using_litert = false;
-    telemetry_.burst_power_active = true;
-    REXLOG_INFO("QnnHtpBackend: loaded QNN v{} graph '{}' ({} in, {} out) on Hexagon {}", api_ver,
-                graph_name_, input_specs_.size(), output_specs_.size(), caps.arch_name);
+    telemetry_.burst_power_active = has_power_config_id_;
+    telemetry_.perf_infra_active = has_power_config_id_;
+    telemetry_.active_power_profile = applied_power_profile_;
+    REXLOG_INFO("QnnHtpBackend: loaded QNN v{} graph '{}' ({} in, {} out) on Hexagon {} (perf={})",
+                api_ver, graph_name_, input_specs_.size(), output_specs_.size(), caps.arch_name,
+                has_power_config_id_ ? PowerProfileName(applied_power_profile_) : "default");
   } else if (pack.format == "tflite" && caps.has_litert_qualcomm) {
     ConfigureAdspLibraryPath(caps);
     litert_lib_handle_ =
@@ -503,6 +642,12 @@ void QnnHtpBackend::Shutdown() {
   }
 #if defined(__ANDROID__)
   DeregisterAllMemsLocked();
+  if (has_power_config_id_ && perf_infra_.destroy_power_config_id) {
+    perf_infra_.destroy_power_config_id(power_config_id_);
+  }
+  has_power_config_id_ = false;
+  power_config_id_ = 0;
+  perf_infra_ = {};
   if (qnn_lib_handle_) {
     if (qnn_context_handle_ && qnn_ops_.context_free) {
       qnn_ops_.context_free(qnn_context_handle_, nullptr);
@@ -520,6 +665,10 @@ void QnnHtpBackend::Shutdown() {
     dlclose(qnn_sys_lib_handle_);
     qnn_sys_lib_handle_ = nullptr;
   }
+  if (qnn_prepare_lib_handle_) {
+    dlclose(qnn_prepare_lib_handle_);
+    qnn_prepare_lib_handle_ = nullptr;
+  }
   if (litert_lib_handle_) {
     dlclose(litert_lib_handle_);
     litert_lib_handle_ = nullptr;
@@ -530,6 +679,13 @@ void QnnHtpBackend::Shutdown() {
   qnn_device_handle_ = nullptr;
   qnn_context_handle_ = nullptr;
   qnn_graph_handle_ = nullptr;
+  has_pending_job_ = false;
+  job_in_flight_ = false;
+  job_completed_ = false;
+  job_succeeded_ = false;
+  consecutive_slow_frames_ = 0;
+  consecutive_fast_frames_ = 0;
+  applied_power_profile_ = QnnHtpPowerProfile::kIdle;
   graph_name_.clear();
   input_specs_.clear();
   output_specs_.clear();
@@ -537,52 +693,591 @@ void QnnHtpBackend::Shutdown() {
   loaded_model_ = {};
 }
 
+void QnnHtpBackend::SetPowerProfile(QnnHtpPowerProfile profile) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  desired_power_profile_ = profile;
+  if (has_power_config_id_ && applied_power_profile_ != profile) {
+    ApplyPowerProfileLocked(profile);
+  }
+}
+
+void QnnHtpBackend::InitPerfInfrastructureLocked() {
+#if defined(__ANDROID__)
+  if (!qnn_ops_.device_get_infrastructure) return;
+  const void* raw_infra = nullptr;
+  if (qnn_ops_.device_get_infrastructure(&raw_infra) != qnn_abi::kSuccess || !raw_infra) {
+    return;
+  }
+  const auto* htp_infra = static_cast<const qnn_abi::HtpDeviceInfrastructure*>(raw_infra);
+  if (htp_infra->infra_type != qnn_abi::kHtpDeviceInfraTypePerf ||
+      !htp_infra->perf_infra.create_power_config_id || !htp_infra->perf_infra.set_power_config) {
+    return;
+  }
+  perf_infra_ = htp_infra->perf_infra;
+  uint32_t cfg_id = 0;
+  if (perf_infra_.create_power_config_id(0u, 0u, &cfg_id) == qnn_abi::kSuccess) {
+    power_config_id_ = cfg_id;
+    has_power_config_id_ = true;
+  }
+#endif
+}
+
+bool QnnHtpBackend::ApplyPowerProfileLocked(QnnHtpPowerProfile profile) {
+#if defined(__ANDROID__)
+  if (!has_power_config_id_ || !perf_infra_.set_power_config) return false;
+  if (profile == QnnHtpPowerProfile::kIdle) {
+    const int64_t since_ms = (MonoNowNs() - g_last_htp_exec_ns.load(std::memory_order_acquire)) /
+                             1000000LL;
+    if (since_ms >= 0 && since_ms < 450) {
+      return false;
+    }
+  }
+
+  qnn_abi::HtpPowerConfig dcvs{};
+  qnn_abi::HtpPowerConfig rpc_lat{};
+  qnn_abi::HtpPowerConfig rpc_poll{};
+  qnn_abi::HtpPowerConfig hmx{};
+  qnn_abi::HtpPowerConfig hmx_to{};
+
+  dcvs.option = qnn_abi::kHtpPowerOptDcvsV3;
+  dcvs.dcvs_v3_config.context_id = power_config_id_;
+  dcvs.dcvs_v3_config.set_dcvs_enable = 1u;
+  dcvs.dcvs_v3_config.dcvs_enable = 1u;
+  dcvs.dcvs_v3_config.set_sleep_latency = 1u;
+  dcvs.dcvs_v3_config.set_sleep_disable = 1u;
+  dcvs.dcvs_v3_config.sleep_disable = 0u;
+  dcvs.dcvs_v3_config.set_bus_params = 1u;
+  dcvs.dcvs_v3_config.set_core_params = 1u;
+
+  rpc_lat.option = qnn_abi::kHtpPowerOptRpcControlLatency;
+  rpc_poll.option = qnn_abi::kHtpPowerOptRpcPollingTime;
+  hmx_to.option = qnn_abi::kHtpPowerOptHmxTimeoutIntervalUs;
+  hmx.option = qnn_abi::kHtpPowerOptHmxV2;
+  hmx.hmx_v2_config.hmx_pick_default = 0u;
+
+  switch (profile) {
+    case QnnHtpPowerProfile::kAsyncEco:
+      dcvs.dcvs_v3_config.power_mode = qnn_abi::kHtpPowerModePowerSaver;
+      dcvs.dcvs_v3_config.sleep_latency = 500u;
+      dcvs.dcvs_v3_config.bus_voltage_corner_min = qnn_abi::kHtpVcornerSvs2;
+      dcvs.dcvs_v3_config.bus_voltage_corner_target = qnn_abi::kHtpVcornerSvs;
+      dcvs.dcvs_v3_config.bus_voltage_corner_max = qnn_abi::kHtpVcornerNom;
+      dcvs.dcvs_v3_config.core_voltage_corner_min = qnn_abi::kHtpVcornerSvs2;
+      dcvs.dcvs_v3_config.core_voltage_corner_target = qnn_abi::kHtpVcornerSvs;
+      dcvs.dcvs_v3_config.core_voltage_corner_max = qnn_abi::kHtpVcornerNom;
+      rpc_lat.rpc_control_latency_config = 100u;
+      rpc_poll.rpc_polling_time_config = 0u;
+      hmx_to.hmx_timeout_interval_us_config = 250u;
+      hmx.hmx_v2_config.hmx_voltage_corner_min = qnn_abi::kHtpExpVcornerLowSvs;
+      hmx.hmx_v2_config.hmx_voltage_corner_target = qnn_abi::kHtpExpVcornerSvs;
+      hmx.hmx_v2_config.hmx_voltage_corner_max = qnn_abi::kHtpExpVcornerSvs;
+      hmx.hmx_v2_config.hmx_perf_mode = qnn_abi::kHtpClkPerfLow;
+      break;
+    case QnnHtpPowerProfile::kAsyncMid:
+      dcvs.dcvs_v3_config.power_mode = qnn_abi::kHtpPowerModePowerSaver;
+      dcvs.dcvs_v3_config.sleep_latency = 200u;
+      dcvs.dcvs_v3_config.bus_voltage_corner_min = qnn_abi::kHtpVcornerSvs2;
+      dcvs.dcvs_v3_config.bus_voltage_corner_target = qnn_abi::kHtpVcornerNom;
+      dcvs.dcvs_v3_config.bus_voltage_corner_max = qnn_abi::kHtpVcornerNom;
+      dcvs.dcvs_v3_config.core_voltage_corner_min = qnn_abi::kHtpVcornerSvs2;
+      dcvs.dcvs_v3_config.core_voltage_corner_target = qnn_abi::kHtpVcornerNom;
+      dcvs.dcvs_v3_config.core_voltage_corner_max = qnn_abi::kHtpVcornerNom;
+      rpc_lat.rpc_control_latency_config = 100u;
+      rpc_poll.rpc_polling_time_config = 0u;
+      hmx_to.hmx_timeout_interval_us_config = 500u;
+      hmx.hmx_v2_config.hmx_voltage_corner_min = qnn_abi::kHtpExpVcornerLowSvs;
+      hmx.hmx_v2_config.hmx_voltage_corner_target = qnn_abi::kHtpExpVcornerNom;
+      hmx.hmx_v2_config.hmx_voltage_corner_max = qnn_abi::kHtpExpVcornerNom;
+      hmx.hmx_v2_config.hmx_perf_mode = qnn_abi::kHtpClkPerfLow;
+      break;
+    case QnnHtpPowerProfile::kBalanced:
+      dcvs.dcvs_v3_config.power_mode = qnn_abi::kHtpPowerModePerformance;
+      dcvs.dcvs_v3_config.sleep_latency = 100u;
+      dcvs.dcvs_v3_config.bus_voltage_corner_min = qnn_abi::kHtpVcornerSvs2;
+      dcvs.dcvs_v3_config.bus_voltage_corner_target = qnn_abi::kHtpVcornerNom;
+      dcvs.dcvs_v3_config.bus_voltage_corner_max = qnn_abi::kHtpVcornerTurbo;
+      dcvs.dcvs_v3_config.core_voltage_corner_min = qnn_abi::kHtpVcornerSvs2;
+      dcvs.dcvs_v3_config.core_voltage_corner_target = qnn_abi::kHtpVcornerNom;
+      dcvs.dcvs_v3_config.core_voltage_corner_max = qnn_abi::kHtpVcornerTurbo;
+      rpc_lat.rpc_control_latency_config = 100u;
+      rpc_poll.rpc_polling_time_config = 150u;
+      hmx_to.hmx_timeout_interval_us_config = 1000u;
+      hmx.hmx_v2_config.hmx_voltage_corner_min = qnn_abi::kHtpExpVcornerLowSvs;
+      hmx.hmx_v2_config.hmx_voltage_corner_target = qnn_abi::kHtpExpVcornerNom;
+      hmx.hmx_v2_config.hmx_voltage_corner_max = qnn_abi::kHtpExpVcornerTurbo;
+      hmx.hmx_v2_config.hmx_perf_mode = qnn_abi::kHtpClkPerfHigh;
+      break;
+    case QnnHtpPowerProfile::kIdle:
+    default:
+      dcvs.dcvs_v3_config.power_mode = qnn_abi::kHtpPowerModePowerSaver;
+      dcvs.dcvs_v3_config.sleep_latency = 500u;
+      dcvs.dcvs_v3_config.bus_voltage_corner_min = qnn_abi::kHtpVcornerDisable;
+      dcvs.dcvs_v3_config.bus_voltage_corner_target = qnn_abi::kHtpVcornerDisable;
+      dcvs.dcvs_v3_config.bus_voltage_corner_max = qnn_abi::kHtpVcornerDisable;
+      dcvs.dcvs_v3_config.core_voltage_corner_min = qnn_abi::kHtpVcornerDisable;
+      dcvs.dcvs_v3_config.core_voltage_corner_target = qnn_abi::kHtpVcornerDisable;
+      dcvs.dcvs_v3_config.core_voltage_corner_max = qnn_abi::kHtpVcornerDisable;
+      rpc_lat.rpc_control_latency_config = 100u;
+      rpc_poll.rpc_polling_time_config = 0u;
+      hmx_to.hmx_timeout_interval_us_config = 250u;
+      hmx.hmx_v2_config.hmx_pick_default = 1u;
+      break;
+  }
+
+  // Try full 5-option vote (including HMX timeout + HMX v2), gracefully
+  // falling back to 4 or 3 options on older QNN HTP drivers.
+  const qnn_abi::HtpPowerConfig* cfgs5[6] = {&dcvs, &rpc_lat, &rpc_poll, &hmx, &hmx_to, nullptr};
+  const qnn_abi::HtpPowerConfig* cfgs4[5] = {&dcvs, &rpc_lat, &rpc_poll, &hmx, nullptr};
+  const qnn_abi::HtpPowerConfig* cfgs3[4] = {&dcvs, &rpc_lat, &rpc_poll, nullptr};
+  if (perf_infra_.set_power_config(power_config_id_, cfgs5) == qnn_abi::kSuccess ||
+      perf_infra_.set_power_config(power_config_id_, cfgs4) == qnn_abi::kSuccess ||
+      perf_infra_.set_power_config(power_config_id_, cfgs3) == qnn_abi::kSuccess) {
+    applied_power_profile_ = profile;
+    telemetry_.active_power_profile = profile;
+    return true;
+  }
+  return false;
+#else
+  (void)profile;
+  return false;
+#endif
+}
+
+bool QnnHtpBackend::CompilePortableWeightPackLocked(const NpuCapabilities& caps,
+                                                    const std::filesystem::path& weight_path,
+                                                    uint32_t in_w, uint32_t in_h,
+                                                    std::filesystem::path* out_cached_bin,
+                                                    std::string* out_error) {
+#if defined(__ANDROID__)
+  const std::filesystem::path cache_dir = DefaultNpuRootDir() / "cache";
+  std::error_code ec;
+  std::filesystem::create_directories(cache_dir, ec);
+  const std::string cache_name = weight_path.stem().string() + "_" + caps.arch_name + "_" +
+                                 std::to_string(in_w) + "x" + std::to_string(in_h) + "_o3.qnn.bin";
+  const std::filesystem::path cache_path = cache_dir / cache_name;
+  if (std::filesystem::is_regular_file(cache_path, ec) &&
+      std::filesystem::file_size(cache_path, ec) > 1024u) {
+    if (out_cached_bin) *out_cached_bin = cache_path;
+    return true;
+  }
+
+  char magic[5] = {};
+  uint32_t dts_mode = 0;
+  std::vector<PortableLayerPack> layers;
+  if (!LoadPortableWeightPack(weight_path, magic, dts_mode, layers)) {
+    if (out_error) *out_error = "failed to parse portable .npuw weight pack";
+    return false;
+  }
+
+  ConfigureAdspLibraryPath(caps);
+  if (!qnn_prepare_lib_handle_) {
+    qnn_prepare_lib_handle_ = OpenQnnSharedLib(caps.qnn_skel_dir, "libQnnHtpPrepare.so");
+    if (!qnn_prepare_lib_handle_) {
+      qnn_prepare_lib_handle_ = OpenQnnSharedLib(caps.qnn_runtime_dir, "libQnnHtpPrepare.so");
+    }
+  }
+  void* tmp_htp = OpenQnnSharedLib(caps.qnn_runtime_dir, "libQnnHtp.so");
+  if (!tmp_htp) {
+    if (out_error) *out_error = "dlopen(libQnnHtp.so) failed during on-device prepare";
+    return false;
+  }
+  qnn_abi::InterfaceV2Table ops{};
+  std::string api_ver;
+  if (!ResolveQnnV2Interface(tmp_htp, &ops, &api_ver, out_error) || !ops.context_create ||
+      !ops.graph_create || !ops.graph_add_node || !ops.graph_finalize ||
+      !ops.tensor_create_graph_tensor || !ops.context_get_binary_size || !ops.context_get_binary) {
+    dlclose(tmp_htp);
+    if (out_error && out_error->empty()) {
+      *out_error = "QNN HTP vtable missing graph prepare/finalize symbols";
+    }
+    return false;
+  }
+
+  qnn_abi::BackendHandle be = nullptr;
+  qnn_abi::DeviceHandle dev = nullptr;
+  qnn_abi::ContextHandle ctx = nullptr;
+  qnn_abi::GraphHandle graph = nullptr;
+  auto cleanup = [&]() {
+    if (ctx && ops.context_free) ops.context_free(ctx, nullptr);
+    if (dev && ops.device_free) ops.device_free(dev);
+    if (be && ops.backend_free) ops.backend_free(be);
+    dlclose(tmp_htp);
+  };
+
+  if (ops.backend_create(nullptr, nullptr, &be) != qnn_abi::kSuccess || !be) {
+    cleanup();
+    if (out_error) *out_error = "QnnBackend_create failed during on-device compile";
+    return false;
+  }
+  if (ops.device_create) {
+    if (ops.device_create(nullptr, nullptr, &dev) != qnn_abi::kSuccess) dev = nullptr;
+  }
+  if (ops.context_create(be, dev, nullptr, &ctx) != qnn_abi::kSuccess || !ctx) {
+    cleanup();
+    if (out_error) *out_error = "QnnContext_create failed during on-device compile";
+    return false;
+  }
+
+  // Configure HTP graph with O:3 optimization + 8 MB VTCM (falling back to 4 MB / default).
+  qnn_abi::HtpGraphCustomConfig opt_cfg{};
+  opt_cfg.option = qnn_abi::kHtpGraphConfigOptionOptimization;
+  opt_cfg.optimization_option.type = qnn_abi::kHtpGraphOptTypeFinalizeOptimizationFlag;
+  opt_cfg.optimization_option.float_value = 3.0f;
+  qnn_abi::HtpGraphCustomConfig vtcm_cfg{};
+  vtcm_cfg.option = qnn_abi::kHtpGraphConfigOptionVtcmSize;
+  vtcm_cfg.vtcm_size_in_mb = (caps.arch == HexagonArch::kV73) ? 4u : 8u;
+  qnn_abi::GraphConfig gcfg0{};
+  gcfg0.option = qnn_abi::kGraphConfigOptionCustom;
+  gcfg0.custom_config = &opt_cfg;
+  qnn_abi::GraphConfig gcfg1{};
+  gcfg1.option = qnn_abi::kGraphConfigOptionCustom;
+  gcfg1.custom_config = &vtcm_cfg;
+  const qnn_abi::GraphConfig* gcfgs[3] = {&gcfg0, &gcfg1, nullptr};
+
+  if (ops.graph_create(ctx, "main", gcfgs, &graph) != qnn_abi::kSuccess || !graph) {
+    vtcm_cfg.vtcm_size_in_mb = 4u;
+    if (ops.graph_create(ctx, "main", gcfgs, &graph) != qnn_abi::kSuccess || !graph) {
+      if (ops.graph_create(ctx, "main", nullptr, &graph) != qnn_abi::kSuccess || !graph) {
+        cleanup();
+        if (out_error) *out_error = "QnnGraph_create failed during on-device compile";
+        return false;
+      }
+    }
+  }
+
+  std::vector<std::string> names;
+  std::vector<std::vector<uint32_t>> dim_store;
+  names.reserve(96);
+  dim_store.reserve(96);
+  auto alloc_name = [&](const std::string& s) -> const char* {
+    names.push_back(s);
+    return names.back().c_str();
+  };
+  auto alloc_dims = [&](std::initializer_list<uint32_t> d) -> std::vector<uint32_t>& {
+    dim_store.emplace_back(d);
+    return dim_store.back();
+  };
+  auto make_u8 = [&](const char* nm, uint32_t ttype, std::vector<uint32_t>& d, float sc,
+                     int32_t off) -> qnn_abi::Tensor {
+    qnn_abi::Tensor t{};
+    t.version = qnn_abi::kTensorVersion1;
+    t.v1.name = nm;
+    t.v1.type = ttype;
+    t.v1.data_format = qnn_abi::kTensorDataFormatFlatBuffer;
+    t.v1.data_type = qnn_abi::kDataTypeUfixedPoint8;
+    t.v1.quantize_params.encoding_definition = qnn_abi::kDefinitionDefined;
+    t.v1.quantize_params.quantization_encoding = qnn_abi::kQuantEncodingScaleOffset;
+    t.v1.quantize_params.scale_offset = {sc, off};
+    t.v1.rank = static_cast<uint32_t>(d.size());
+    t.v1.dimensions = d.data();
+    t.v1.mem_type = qnn_abi::kTensorMemTypeRaw;
+    return t;
+  };
+  auto make_static = [&](const char* nm, uint32_t dtype, std::vector<uint32_t>& d, void* ptr,
+                         uint32_t bytes, bool quant, float sc, int32_t off) -> qnn_abi::Tensor {
+    qnn_abi::Tensor t{};
+    t.version = qnn_abi::kTensorVersion1;
+    t.v1.name = nm;
+    t.v1.type = qnn_abi::kTensorTypeStatic;
+    t.v1.data_format = qnn_abi::kTensorDataFormatFlatBuffer;
+    t.v1.data_type = dtype;
+    if (quant) {
+      t.v1.quantize_params.encoding_definition = qnn_abi::kDefinitionDefined;
+      t.v1.quantize_params.quantization_encoding = qnn_abi::kQuantEncodingScaleOffset;
+      t.v1.quantize_params.scale_offset = {sc, off};
+    } else {
+      t.v1.quantize_params.encoding_definition = qnn_abi::kDefinitionUndefined;
+      t.v1.quantize_params.quantization_encoding = qnn_abi::kQuantEncodingUndefined;
+    }
+    t.v1.rank = static_cast<uint32_t>(d.size());
+    t.v1.dimensions = d.data();
+    t.v1.mem_type = qnn_abi::kTensorMemTypeRaw;
+    t.v1.client_buf = {ptr, bytes};
+    return t;
+  };
+
+  auto& in_dims = alloc_dims({1u, in_h, in_w, layers[0].cin});
+  qnn_abi::Tensor cur =
+      make_u8(alloc_name("input"), qnn_abi::kTensorTypeAppWrite, in_dims, 1.0f / 255.0f, 0);
+  if (ops.tensor_create_graph_tensor(graph, &cur) != qnn_abi::kSuccess) {
+    cleanup();
+    return false;
+  }
+
+  uint32_t stride_vals[2] = {1u, 1u};
+  uint32_t pad_vals[4] = {1u, 1u, 1u, 1u};
+  auto& stride_dims = alloc_dims({2u});
+  auto& pad_dims = alloc_dims({2u, 2u});
+
+  for (size_t i = 0; i < layers.size(); ++i) {
+    auto& ly = layers[i];
+    const bool is_last = (i + 1 == layers.size());
+    const bool is_final = is_last && (dts_mode == 0u) && (ly.has_relu == 0u);
+    auto& wd = alloc_dims({ly.kh, ly.kw, ly.cin, ly.cout});
+    qnn_abi::Tensor wt =
+        make_static(alloc_name("w_" + std::to_string(i)), qnn_abi::kDataTypeSfixedPoint8, wd,
+                    ly.weights.data(), static_cast<uint32_t>(ly.weights.size()), true, ly.w_scale,
+                    ly.w_offset);
+    auto& bd = alloc_dims({ly.cout});
+    qnn_abi::Tensor bt = make_static(
+        alloc_name("b_" + std::to_string(i)), qnn_abi::kDataTypeSfixedPoint32, bd, ly.bias.data(),
+        static_cast<uint32_t>(ly.bias.size() * sizeof(int32_t)), true, ly.b_scale, ly.b_offset);
+    auto& od = alloc_dims({1u, in_h, in_w, ly.cout});
+    qnn_abi::Tensor conv_out = make_u8(
+        alloc_name(is_final ? "output" : ("conv_out_" + std::to_string(i))),
+        is_final ? qnn_abi::kTensorTypeAppRead : qnn_abi::kTensorTypeNative, od, ly.out_scale,
+        ly.out_offset);
+    if (ops.tensor_create_graph_tensor(graph, &wt) != qnn_abi::kSuccess ||
+        ops.tensor_create_graph_tensor(graph, &bt) != qnn_abi::kSuccess ||
+        ops.tensor_create_graph_tensor(graph, &conv_out) != qnn_abi::kSuccess) {
+      cleanup();
+      return false;
+    }
+
+    qnn_abi::Param params[2] = {};
+    params[0].param_type = qnn_abi::kParamTypeTensor;
+    params[0].name = "stride";
+    params[0].tensor_param = make_static(alloc_name("stride_" + std::to_string(i)),
+                                         qnn_abi::kDataTypeUint32, stride_dims, stride_vals,
+                                         sizeof(stride_vals), false, 0.0f, 0);
+    ops.tensor_create_graph_tensor(graph, &params[0].tensor_param);
+    params[1].param_type = qnn_abi::kParamTypeTensor;
+    params[1].name = "pad_amount";
+    params[1].tensor_param = make_static(alloc_name("pad_" + std::to_string(i)),
+                                         qnn_abi::kDataTypeUint32, pad_dims, pad_vals,
+                                         sizeof(pad_vals), false, 0.0f, 0);
+    ops.tensor_create_graph_tensor(graph, &params[1].tensor_param);
+
+    qnn_abi::Tensor ins[3] = {cur, wt, bt};
+    qnn_abi::OpConfig op{};
+    op.version = qnn_abi::kOpConfigVersion1;
+    op.v1.name = alloc_name("conv_" + std::to_string(i));
+    op.v1.package_name = "qti.aisw";
+    op.v1.type_name = "Conv2d";
+    op.v1.num_of_params = 2u;
+    op.v1.params = params;
+    op.v1.num_of_inputs = 3u;
+    op.v1.input_tensors = ins;
+    op.v1.num_of_outputs = 1u;
+    op.v1.output_tensors = &conv_out;
+    if (ops.graph_add_node(graph, op) != qnn_abi::kSuccess) {
+      cleanup();
+      return false;
+    }
+    cur = conv_out;
+
+    if (ly.has_relu) {
+      const bool relu_final = is_last && (dts_mode == 0u);
+      auto& rd = alloc_dims({1u, in_h, in_w, ly.cout});
+      qnn_abi::Tensor ro = make_u8(
+          alloc_name(relu_final ? "output" : ("relu_out_" + std::to_string(i))),
+          relu_final ? qnn_abi::kTensorTypeAppRead : qnn_abi::kTensorTypeNative, rd, ly.out_scale,
+          ly.out_offset);
+      if (ops.tensor_create_graph_tensor(graph, &ro) != qnn_abi::kSuccess) {
+        cleanup();
+        return false;
+      }
+      qnn_abi::OpConfig rop{};
+      rop.version = qnn_abi::kOpConfigVersion1;
+      rop.v1.name = alloc_name("relu_" + std::to_string(i));
+      rop.v1.package_name = "qti.aisw";
+      rop.v1.type_name = "Relu";
+      rop.v1.num_of_inputs = 1u;
+      rop.v1.input_tensors = &cur;
+      rop.v1.num_of_outputs = 1u;
+      rop.v1.output_tensors = &ro;
+      if (ops.graph_add_node(graph, rop) != qnn_abi::kSuccess) {
+        cleanup();
+        return false;
+      }
+      cur = ro;
+    }
+  }
+
+  if (dts_mode >= 2u) {
+    uint32_t bs_vals[2] = {dts_mode, dts_mode};
+    auto& bs_dims = alloc_dims({2u});
+    auto& dts_od = alloc_dims(
+        {1u, in_h * dts_mode, in_w * dts_mode, layers.back().cout / (dts_mode * dts_mode)});
+    qnn_abi::Tensor dts_out =
+        make_u8(alloc_name("output"), qnn_abi::kTensorTypeAppRead, dts_od, 1.0f / 255.0f, 0);
+    if (ops.tensor_create_graph_tensor(graph, &dts_out) != qnn_abi::kSuccess) {
+      cleanup();
+      return false;
+    }
+    qnn_abi::Param dts_params[2] = {};
+    dts_params[0].param_type = qnn_abi::kParamTypeTensor;
+    dts_params[0].name = "block_size";
+    dts_params[0].tensor_param = make_static(alloc_name("dts_bs"), qnn_abi::kDataTypeUint32,
+                                             bs_dims, bs_vals, sizeof(bs_vals), false, 0.0f, 0);
+    ops.tensor_create_graph_tensor(graph, &dts_params[0].tensor_param);
+    dts_params[1].param_type = qnn_abi::kParamTypeScalar;
+    dts_params[1].name = "mode";
+    dts_params[1].scalar_param.data_type = qnn_abi::kDataTypeUint32;
+    dts_params[1].scalar_param.uint32_value = 0u;  // DCR
+
+    qnn_abi::OpConfig dop{};
+    dop.version = qnn_abi::kOpConfigVersion1;
+    dop.v1.name = alloc_name("depth_to_space");
+    dop.v1.package_name = "qti.aisw";
+    dop.v1.type_name = "DepthToSpace";
+    dop.v1.num_of_params = 2u;
+    dop.v1.params = dts_params;
+    dop.v1.num_of_inputs = 1u;
+    dop.v1.input_tensors = &cur;
+    dop.v1.num_of_outputs = 1u;
+    dop.v1.output_tensors = &dts_out;
+    if (ops.graph_add_node(graph, dop) != qnn_abi::kSuccess) {
+      cleanup();
+      return false;
+    }
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  if (ops.graph_finalize(graph, nullptr, nullptr) != qnn_abi::kSuccess) {
+    cleanup();
+    if (out_error) *out_error = "QnnGraph_finalize failed (is libQnnHtpPrepare.so installed?)";
+    return false;
+  }
+  uint64_t bin_size = 0;
+  if (ops.context_get_binary_size(ctx, &bin_size) != qnn_abi::kSuccess || bin_size == 0) {
+    cleanup();
+    return false;
+  }
+  std::vector<uint8_t> bin(static_cast<size_t>(bin_size));
+  uint64_t written = 0;
+  if (ops.context_get_binary(ctx, bin.data(), bin_size, &written) != qnn_abi::kSuccess ||
+      written == 0) {
+    cleanup();
+    return false;
+  }
+  const double compile_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  std::ofstream ofs(cache_path, std::ios::binary);
+  if (!ofs || !ofs.write(reinterpret_cast<const char*>(bin.data()),
+                         static_cast<std::streamsize>(written))) {
+    cleanup();
+    return false;
+  }
+  ofs.close();
+  cleanup();
+  REXLOG_INFO("QnnHtpBackend: compiled {} on-device for Hexagon {} ({}x{}, O:3+VTCM) in {:.1f} ms -> {}",
+              weight_path.filename().string(), caps.arch_name, in_w, in_h, compile_ms,
+              cache_path.filename().string());
+  if (out_cached_bin) *out_cached_bin = cache_path;
+  return true;
+#else
+  (void)caps;
+  (void)weight_path;
+  (void)in_w;
+  (void)in_h;
+  (void)out_cached_bin;
+  if (out_error) *out_error = "on-device QNN compile is Android-only";
+  return false;
+#endif
+}
+
 QnnHtpTelemetry QnnHtpBackend::GetTelemetry() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return telemetry_;
 }
 
-bool QnnHtpBackend::ExecuteSyncOrFallback(const QnnHtpExecutionRequest& req, uint32_t timeout_ms) {
+bool QnnHtpBackend::SubmitAsync(const QnnHtpExecutionRequest& req) {
   if (!IsReady() || !HasExecutableGraph()) {
     std::lock_guard<std::mutex> lock(mutex_);
     ++telemetry_.fallback_count;
     return false;
   }
-  std::unique_lock<std::mutex> lock(mutex_);
-  pending_req_ = req;
-  has_pending_job_ = true;
-  job_completed_ = false;
-  job_succeeded_ = false;
-  cv_work_.notify_one();
-
-  const bool finished = cv_done_.wait_for(
-      lock, std::chrono::milliseconds(timeout_ms), [this]() { return job_completed_; });
-  if (!finished || !job_succeeded_) {
-    ++telemetry_.fallback_count;
-    return false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (job_in_flight_ && !job_completed_) {
+      // Previous async job has not completed yet — do not clobber it.
+      return false;
+    }
+    pending_req_ = req;
+    has_pending_job_ = true;
+    job_in_flight_ = true;
+    job_completed_ = false;
+    job_succeeded_ = false;
   }
+  cv_work_.notify_one();
   return true;
 }
 
+bool QnnHtpBackend::WaitAsync(uint32_t timeout_ms) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (!job_in_flight_) {
+    return true;
+  }
+  const bool finished = cv_done_.wait_for(
+      lock, std::chrono::milliseconds(timeout_ms), [this]() { return job_completed_; });
+  if (!finished) {
+    ++telemetry_.fallback_count;
+    return false;
+  }
+  const bool ok = job_succeeded_;
+  job_in_flight_ = false;
+  if (!ok) {
+    ++telemetry_.fallback_count;
+  }
+  return ok;
+}
+
+bool QnnHtpBackend::HasInFlightAsync() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return job_in_flight_;
+}
+
+bool QnnHtpBackend::ExecuteSyncOrFallback(const QnnHtpExecutionRequest& req, uint32_t timeout_ms) {
+  if (!SubmitAsync(req)) {
+    return false;
+  }
+  return WaitAsync(timeout_ms);
+}
+
 void QnnHtpBackend::WorkerMain() {
+  PinWorkerOffPrimeCores();
   while (true) {
     QnnHtpExecutionRequest req{};
+    bool woke_idle = false;
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      cv_work_.wait(lock, [this]() {
+      const bool got_work = cv_work_.wait_for(lock, std::chrono::milliseconds(500), [this]() {
         return stop_worker_.load(std::memory_order_acquire) || has_pending_job_;
       });
       if (stop_worker_.load(std::memory_order_acquire)) {
         break;
       }
-      req = pending_req_;
-      has_pending_job_ = false;
+      if (!got_work) {
+        woke_idle = true;
+      } else {
+        req = pending_req_;
+        has_pending_job_ = false;
+      }
+    }
+
+    if (woke_idle) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (has_power_config_id_ && applied_power_profile_ != QnnHtpPowerProfile::kIdle) {
+        ApplyPowerProfileLocked(QnnHtpPowerProfile::kIdle);
+      }
+      continue;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (has_power_config_id_ && applied_power_profile_ != desired_power_profile_) {
+        ApplyPowerProfileLocked(desired_power_profile_);
+      }
     }
 
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = ExecuteOnHtpLocked(req);
     const double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ok) {
+      g_last_htp_exec_ns.store(MonoNowNs(), std::memory_order_release);
+    }
 
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -591,6 +1286,34 @@ void QnnHtpBackend::WorkerMain() {
         telemetry_.last_npu_ms = ms;
         telemetry_.avg_npu_ms =
             (telemetry_.executed_frames == 1) ? ms : (telemetry_.avg_npu_ms * 0.9 + ms * 0.1);
+        // Adaptive gear-shifting for async_eco: upshift if HTP exceeds 10.5 ms
+        // for 10 consecutive frames; downshift if comfortably under 5.5 ms.
+        if (has_power_config_id_ && desired_power_profile_ != QnnHtpPowerProfile::kBalanced) {
+          if (ms > 10.5) {
+            ++consecutive_slow_frames_;
+            consecutive_fast_frames_ = 0;
+            if (consecutive_slow_frames_ >= 10u) {
+              consecutive_slow_frames_ = 0;
+              const auto next = (applied_power_profile_ == QnnHtpPowerProfile::kAsyncEco)
+                                    ? QnnHtpPowerProfile::kAsyncMid
+                                    : QnnHtpPowerProfile::kBalanced;
+              if (next != applied_power_profile_) {
+                ApplyPowerProfileLocked(next);
+              }
+            }
+          } else if (ms < 5.5) {
+            ++consecutive_fast_frames_;
+            consecutive_slow_frames_ = 0;
+            if (consecutive_fast_frames_ >= 60u &&
+                applied_power_profile_ != QnnHtpPowerProfile::kAsyncEco) {
+              consecutive_fast_frames_ = 0;
+              ApplyPowerProfileLocked(QnnHtpPowerProfile::kAsyncEco);
+            }
+          } else {
+            consecutive_slow_frames_ = 0;
+            consecutive_fast_frames_ = 0;
+          }
+        }
       }
       job_succeeded_ = ok;
       job_completed_ = true;
@@ -649,11 +1372,13 @@ bool QnnHtpBackend::ExecuteOnHtpLocked(const QnnHtpExecutionRequest& req) {
   }
 #if defined(__ANDROID__)
   // Wait on GPU->NPU sync_fd via poll() before closing (zero vkQueueWaitIdle).
+  // Allow up to 20 ms so heavy world-streaming GPU frames do not spuriously
+  // trip a fallback before the pre-pass compute shader retires.
   if (req.wait_sync_fd >= 0) {
     struct pollfd pfd {};
     pfd.fd = req.wait_sync_fd;
     pfd.events = POLLIN;
-    const int prc = poll(&pfd, 1, 8);
+    const int prc = poll(&pfd, 1, 20);
     close(req.wait_sync_fd);
     if (prc <= 0 || (pfd.revents & (POLLERR | POLLNVAL)) != 0) {
       return false;

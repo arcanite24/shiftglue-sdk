@@ -83,21 +83,28 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
       }
       return;
     }
-    selected_model_ = models.front();
-    std::string init_err;
-    if (!backend_.Initialize(caps_, selected_model_.path, 0, 0, 0, &init_err)) {
+    bool loaded_any = false;
+    std::string last_err;
+    // Latency-critical 2x frame generation uses kBalanced (PERF + HMX TURBO +
+    // 1000 us HMX timeout) so Hexagon completes well within an 8.3 ms 120 Hz slot.
+    backend_.SetPowerProfile(QnnHtpPowerProfile::kBalanced);
+    for (const NpuModelPack& cand : models) {
+      std::string init_err;
+      if (backend_.Initialize(caps_, cand.path, 0, 0, 0, &init_err) &&
+          backend_.HasExecutableGraph()) {
+        selected_model_ = cand;
+        loaded_any = true;
+        break;
+      }
+      last_err = init_err;
+      backend_.Shutdown();
+    }
+    if (!loaded_any) {
       info_.unavailable_reason =
-          init_err.empty() ? "Failed to initialize Qualcomm QNN HTP FG backend" : init_err;
+          last_err.empty() ? "Failed to initialize Qualcomm QNN HTP FG backend" : last_err;
       return;
     }
     info_.version = std::string(caps_.arch_name) + " (" + selected_model_.name + ")";
-    if (!backend_.HasExecutableGraph()) {
-      info_.unavailable_reason =
-          "Detected Hexagon " + caps_.arch_name + " + " + selected_model_.name +
-          "; no executable HTP graph materialized (falling back to MVFG)";
-      backend_.Shutdown();
-      return;
-    }
     info_.available = (device_ != nullptr);
   }
 
@@ -261,13 +268,21 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
     req.width = half_width_;
     req.height = half_height_;
     const bool ok = backend_.ExecuteSyncOrFallback(req, 20);
-    if (ok && !logged_first_exec_) {
-      logged_first_exec_ = true;
+    if (ok) {
       const auto t = backend_.GetTelemetry();
-      REXLOG_INFO(
-          "VulkanQnnFrameGenerator: first live Hexagon {} 2x FG frame executed ({:.2f} ms, "
-          "dma_buf_regs={})",
-          caps_.arch_name, t.last_npu_ms, t.dma_buf_registrations);
+      if (!logged_first_exec_) {
+        logged_first_exec_ = true;
+        REXLOG_INFO(
+            "VulkanQnnFrameGenerator: first live Hexagon {} 2x FG frame executed ({:.2f} ms, "
+            "dma_buf_regs={}, perf_infra={})",
+            caps_.arch_name, t.last_npu_ms, t.dma_buf_registrations, t.perf_infra_active ? 1 : 0);
+      } else if (t.executed_frames > 0 && (t.executed_frames % 300u) == 0u) {
+        REXLOG_INFO(
+            "VulkanQnnFrameGenerator: Hexagon {} FG stats ({}f): avg_npu={:.2f} ms last={:.2f} ms "
+            "profile={} fallbacks={}",
+            caps_.arch_name, t.executed_frames, t.avg_npu_ms, t.last_npu_ms,
+            uint32_t(t.active_power_profile), t.fallback_count);
+      }
     }
     return ok;
   }
