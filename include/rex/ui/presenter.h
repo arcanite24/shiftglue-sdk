@@ -243,6 +243,8 @@ class Presenter {
       kQnnSr,
       // Qualcomm Adreno Neural Fusion temporal SR (falls back to SGSR 2 if unavailable).
       kAnfSr,
+      // Lossless Scaling 1 (LS1) spatial CNN upscaler from the player's Lossless.dll.
+      kLs1,
 #endif
       // Snapdragon Game Super Resolution 1 (one spatial pass) where the
       // presenter has it (SupportsGsr), bilinear elsewhere.
@@ -254,7 +256,8 @@ class Presenter {
     static constexpr bool IsTemporalEffect(Effect effect) {
       return effect == Effect::kFsr2 || effect == Effect::kFsr3 || effect == Effect::kFsr4 ||
              effect == Effect::kDlss || effect == Effect::kXess || effect == Effect::kTaa ||
-             effect == Effect::kSgsr2 || effect == Effect::kQnnSr || effect == Effect::kAnfSr;
+             effect == Effect::kSgsr2 || effect == Effect::kQnnSr || effect == Effect::kAnfSr ||
+             effect == Effect::kLs1;
     }
 #endif
 
@@ -1138,6 +1141,7 @@ class Presenter {
   // connection as the next successful reconnection should be followed by a
   // repaint request anyway.
   std::atomic<bool> ui_thread_paint_requested_{false};
+  std::atomic<int64_t> ui_thread_paint_requested_since_ns_{0};
 
   std::mutex guest_output_paint_config_mutex_;
   // UI thread: writable, guest output thread: read-only.

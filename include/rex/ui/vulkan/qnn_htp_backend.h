@@ -123,7 +123,7 @@ class QnnHtpBackend {
                                        uint32_t in_w, uint32_t in_h,
                                        std::filesystem::path* out_cached_bin,
                                        std::string* out_error);
-  bool ExecuteOnHtpLocked(const QnnHtpExecutionRequest& req);
+  bool ExecuteOnHtpLocked(const QnnHtpExecutionRequest& req, double* out_npu_ms);
   qnn_abi::MemHandle GetOrRegisterDmaBufLocked(int dma_fd, void* mapped_ptr,
                                                const QnnTensorSpec& spec);
   void DeregisterAllMemsLocked();

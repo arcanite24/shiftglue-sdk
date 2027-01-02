@@ -44,14 +44,14 @@
 #endif
 
 REXCVAR_DEFINE_STRING(present_lsfg_dll, "", "UI/Presenter",
-                      "Path to the player's own Lossless.dll for LSFG frame generation (empty: "
-                      "the Lossless Scaling install in the Steam library folders)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+                      "Path to the player's own Lossless.dll for LSFG frame generation and LS1 "
+                      "upscaling (empty: local state/lsfg/Lossless.dll or Steam library folders)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(present_lsfg_experimental, true, "UI/Presenter",
                     "Auto-detect Lossless.dll in Steam library folders when "
                     "present_lsfg_dll is empty")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(present_lsfg_performance, false, "UI/Presenter",
                     "LSFG performance mode: lighter passes, softer generated frames")
@@ -66,6 +66,8 @@ REXCVAR_DEFINE_BOOL(present_lsfg_fp16, true, "UI/Presenter",
                     "Lossless.dll (2x-3x faster on AMD RDNA 3.5 and modern GPUs)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+#include "vulkan_lsfg_common.h"
+
 namespace rex {
 namespace ui {
 namespace vulkan {
@@ -74,137 +76,6 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::string GetEnvironment(const char* name) {
-  const char* value = std::getenv(name);
-  return value ? std::string(value) : std::string();
-}
-
-#if defined(_WIN32)
-void AddRegistrySteamRoot(std::vector<fs::path>& roots, HKEY hive, const wchar_t* subkey,
-                          const wchar_t* value_name) {
-  HKEY key = nullptr;
-  if (RegOpenKeyExW(hive, subkey, 0, KEY_READ, &key) != ERROR_SUCCESS) {
-    return;
-  }
-  wchar_t buf[MAX_PATH * 2]{};
-  DWORD type = 0;
-  DWORD size = sizeof(buf) - sizeof(wchar_t);
-  if (RegQueryValueExW(key, value_name, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size) ==
-          ERROR_SUCCESS &&
-      (type == REG_SZ || type == REG_EXPAND_SZ) && buf[0] != L'\0') {
-    roots.emplace_back(fs::path(buf));
-  }
-  RegCloseKey(key);
-}
-#endif
-
-// The Steam library folders: each install's own folder, then the paths its
-// libraryfolders.vdf lists.
-std::vector<fs::path> GetSteamLibraries() {
-  std::vector<fs::path> roots;
-#if defined(_WIN32)
-  AddRegistrySteamRoot(roots, HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
-  AddRegistrySteamRoot(roots, HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam",
-                       L"InstallPath");
-  AddRegistrySteamRoot(roots, HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath");
-  for (const char* variable : {"ProgramFiles(x86)", "ProgramFiles"}) {
-    const std::string base = GetEnvironment(variable);
-    if (!base.empty()) {
-      roots.push_back(fs::path(base) / "Steam");
-    }
-  }
-#else
-  const std::string home = GetEnvironment("HOME");
-  if (!home.empty()) {
-    roots.push_back(fs::path(home) / ".local/share/Steam");
-    roots.push_back(fs::path(home) / ".steam/steam");
-    roots.push_back(fs::path(home) / ".var/app/com.valvesoftware.Steam/.local/share/Steam");
-  }
-#endif
-  std::vector<fs::path> libraries;
-  auto add = [&libraries](const fs::path& path) {
-    std::error_code error;
-    if (!fs::is_directory(path / "steamapps", error)) {
-      return;
-    }
-    fs::path key = fs::weakly_canonical(path, error);
-    if (error) {
-      key = path;
-    }
-    if (std::find(libraries.begin(), libraries.end(), key) == libraries.end()) {
-      libraries.push_back(key);
-    }
-  };
-  for (const fs::path& root : roots) {
-    add(root);
-    // Lines like: "path"  "D:\\SteamLibrary" (backslashes escaped).
-    std::ifstream vdf(root / "steamapps" / "libraryfolders.vdf");
-    std::string line;
-    while (std::getline(vdf, line)) {
-      const size_t key = line.find("\"path\"");
-      if (key == std::string::npos) {
-        continue;
-      }
-      const size_t open = line.find('"', key + 6);
-      const size_t close = open == std::string::npos ? open : line.find('"', open + 1);
-      if (close == std::string::npos) {
-        continue;
-      }
-      std::string value;
-      for (size_t i = open + 1; i < close; ++i) {
-        if (line[i] == '\\' && i + 1 < close) {
-          ++i;
-        }
-        value.push_back(line[i]);
-      }
-      add(fs::path(value));
-    }
-  }
-  return libraries;
-}
-
-fs::path FindLosslessDll() {
-  std::error_code error;
-  const std::string configured = REXCVAR_GET(present_lsfg_dll);
-  if (!configured.empty()) {
-    if (fs::is_regular_file(configured, error)) {
-      return fs::path(configured);
-    }
-    REXLOG_WARN("LSFG: present_lsfg_dll \"{}\" is not a file", configured);
-    return {};
-  }
-  for (const fs::path& library : GetSteamLibraries()) {
-    const fs::path dll = library / "steamapps" / "common" / "Lossless Scaling" / "Lossless.dll";
-    if (fs::is_regular_file(dll, error)) {
-      return dll;
-    }
-  }
-  return {};
-}
-
-#if REX_HAS_LSFG
-// What the translated shaders need: SPIR-V 1.6 (Vulkan 1.3) with the Vulkan
-// memory model, typeless storage images, and null descriptors for the inputs
-// a pass leaves unbound.
-std::string MissingFeature(const VulkanDevice& device) {
-  const VulkanDevice::Properties& properties = device.properties();
-  if (properties.apiVersion < VK_MAKE_API_VERSION(0, 1, 3, 0)) {
-    return "needs Vulkan 1.3";
-  }
-  if (!properties.vulkanMemoryModel) {
-    return "needs the Vulkan memory model";
-  }
-  if (!properties.shaderStorageImageReadWithoutFormat ||
-      !properties.shaderStorageImageWriteWithoutFormat) {
-    return "needs storage images without a format";
-  }
-  if (!properties.nullDescriptor) {
-    return "needs null descriptors";
-  }
-  return {};
-}
-#endif
-
 class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
  public:
   explicit VulkanLsfgFrameGenerator(const VulkanDevice* device) : device_(device) {
@@ -212,64 +83,17 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
     info_.name = "Lossless Scaling frame generation";
     info_.version = "3.1";
     info_.max_generated = 3;
-    const fs::path dll = FindLosslessDll();
-    if (dll.empty()) {
-      info_.unavailable_reason = "no Lossless.dll found";
-      return;
-    }
-#if REX_HAS_LSFG
-    if (const std::string missing = MissingFeature(*device); !missing.empty()) {
-      info_.unavailable_reason = missing;
-      return;
-    }
-    resources_ = lsfg::ReadRcdataResources(dll);
-    has_quality_shaders_ = true;
-    has_perf_shaders_ = true;
-    const bool gpu_fp16 =
-        device->properties().shaderFloat16 && device->properties().storageBuffer16BitAccess;
-    has_fp16_quality_shaders_ = gpu_fp16;
-    has_fp16_perf_shaders_ = gpu_fp16;
-    for (const std::string& name : lsfg::ShaderNames()) {
-      const bool is_perf = (name.rfind("p_", 0) == 0);
-      if (!resources_.count(lsfg::ShaderResourceId(name))) {
-        if (is_perf) {
-          has_perf_shaders_ = false;
-        } else {
-          has_quality_shaders_ = false;
-        }
-      }
-      if (gpu_fp16) {
-        const auto fp16_it = resources_.find(lsfg::SpirvFp16ShaderResourceId(name));
-        if (fp16_it == resources_.end() || !lsfg::IsSpirvBlob(fp16_it->second)) {
-          if (is_perf) {
-            has_fp16_perf_shaders_ = false;
-          } else {
-            has_fp16_quality_shaders_ = false;
-          }
-        }
-      }
-    }
-    if (!has_quality_shaders_ && !has_perf_shaders_ && !has_fp16_quality_shaders_ &&
-        !has_fp16_perf_shaders_) {
-      REXLOG_WARN("LSFG: {} lacks required LSFG 3.1 shader resources", dll.string());
-      info_.unavailable_reason = "Lossless.dll is a version this build cannot read";
-      resources_.clear();
-      return;
-    }
-    REXLOG_INFO("LSFG: shaders from {} ({} resources, quality={} perf={} fp16_q={} fp16_p={})",
-                dll.string(), resources_.size(), has_quality_shaders_, has_perf_shaders_,
-                has_fp16_quality_shaders_, has_fp16_perf_shaders_);
-    info_.available = true;
-#else
-    info_.unavailable_reason = "this build has no LSFG support";
-#endif
+    ProbeDll(true);
   }
 
   const FrameGeneratorInfo& info() const override { return info_; }
 
+  void RefreshAvailability() override { ProbeDll(false); }
+
   bool Prepare(uint32_t display_width, uint32_t display_height, uint32_t,
                uint32_t) override {
 #if REX_HAS_LSFG
+    ProbeDll(false);
     if (!info_.available) {
       return false;
     }
@@ -386,8 +210,79 @@ class VulkanLsfgFrameGenerator final : public VulkanFrameGenerator {
   }
 
  private:
+  void ProbeDll(bool force) {
+    const fs::path dll = lossless_detail::FindLosslessDll();
+    const std::string dll_str = dll.string();
+    if (!force && dll_str == loaded_dll_path_) {
+      return;
+    }
+    loaded_dll_path_ = dll_str;
+    info_.available = false;
+#if REX_HAS_LSFG
+    Release();
+    resources_.clear();
+    has_quality_shaders_ = false;
+    has_perf_shaders_ = false;
+    has_fp16_quality_shaders_ = false;
+    has_fp16_perf_shaders_ = false;
+#endif
+    if (dll.empty()) {
+      info_.unavailable_reason = "no Lossless.dll selected (choose it in Settings or Launcher)";
+      return;
+    }
+#if REX_HAS_LSFG
+    if (const std::string missing = lossless_detail::MissingLsfgFeature(*device_);
+        !missing.empty()) {
+      info_.unavailable_reason = missing;
+      return;
+    }
+    resources_ = lsfg::ReadRcdataResources(dll);
+    has_quality_shaders_ = true;
+    has_perf_shaders_ = true;
+    const bool gpu_fp16 =
+        device_->properties().shaderFloat16 && device_->properties().storageBuffer16BitAccess;
+    has_fp16_quality_shaders_ = gpu_fp16;
+    has_fp16_perf_shaders_ = gpu_fp16;
+    for (const std::string& name : lsfg::ShaderNames()) {
+      const bool is_perf = (name.rfind("p_", 0) == 0);
+      if (!resources_.count(lsfg::ShaderResourceId(name))) {
+        if (is_perf) {
+          has_perf_shaders_ = false;
+        } else {
+          has_quality_shaders_ = false;
+        }
+      }
+      if (gpu_fp16) {
+        const auto fp16_it = resources_.find(lsfg::SpirvFp16ShaderResourceId(name));
+        if (fp16_it == resources_.end() || !lsfg::IsSpirvBlob(fp16_it->second)) {
+          if (is_perf) {
+            has_fp16_perf_shaders_ = false;
+          } else {
+            has_fp16_quality_shaders_ = false;
+          }
+        }
+      }
+    }
+    if (!has_quality_shaders_ && !has_perf_shaders_ && !has_fp16_quality_shaders_ &&
+        !has_fp16_perf_shaders_) {
+      REXLOG_WARN("LSFG: {} lacks required LSFG 3.1 shader resources", dll_str);
+      info_.unavailable_reason = "Lossless.dll is a version this build cannot read";
+      resources_.clear();
+      return;
+    }
+    REXLOG_INFO("LSFG: shaders from {} ({} resources, quality={} perf={} fp16_q={} fp16_p={})",
+                dll_str, resources_.size(), has_quality_shaders_, has_perf_shaders_,
+                has_fp16_quality_shaders_, has_fp16_perf_shaders_);
+    info_.available = true;
+    info_.unavailable_reason.clear();
+#else
+    info_.unavailable_reason = "this build has no LSFG support";
+#endif
+  }
+
   const VulkanDevice* device_;
   FrameGeneratorInfo info_;
+  std::string loaded_dll_path_;
   uint32_t generated_count_ = 1;
 #if REX_HAS_LSFG
   std::map<uint32_t, std::vector<uint8_t>> resources_;

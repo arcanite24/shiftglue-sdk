@@ -63,6 +63,11 @@
 #include <rex/ui/upscaler.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
+#if REX_PLATFORM_ANDROID
+#include <sched.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 // Legacy backend compatibility aliases for shared readback controls.
 REXCVAR_DEFINE_INT32(vulkan_async_pipeline_wait_ms, REX_PLATFORM_ANDROID ? 0 : 250, "GPU/Vulkan",
@@ -10762,6 +10767,21 @@ void VulkanCommandProcessor::StopSubmissionWorker() {
 
 void VulkanCommandProcessor::SubmissionWorkerMain() {
   rex::thread::set_current_thread_name("GPU Submission");
+#if REX_PLATFORM_ANDROID
+  // Keep GPU command recording/submission off LITTLE cores and match the
+  // presenter thread's priority (-8) so guest threads (-4) and Android WALT
+  // never preempt ForzaTech frame recording for 20-40 ms.
+  const long cpu_count = sysconf(_SC_NPROCESSORS_CONF);
+  if (cpu_count >= 8) {
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    for (int cpu = 3; cpu < int(cpu_count); ++cpu) {
+      CPU_SET(cpu, &cpuset);
+    }
+    sched_setaffinity(0, sizeof(cpuset), &cpuset);
+  }
+  setpriority(PRIO_PROCESS, 0, -8);
+#endif
   std::unique_lock<std::mutex> lock(submission_worker_mutex_);
   while (true) {
     submission_worker_wake_.wait(

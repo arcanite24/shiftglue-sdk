@@ -72,10 +72,11 @@ REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
                       "taa (built-in Karis-weighted TAA / TAA-U), "
                       "sgsr2 (Qualcomm SGSR 2 mobile-tuned temporal AA / upscaler), "
                       "qnn_sr (Qualcomm Hexagon HTP NPU SR, falls back to sgsr2), "
-                      "anf_sr (Adreno Neural Fusion SR on 8 Elite+, falls back to sgsr2); "
+                      "anf_sr (Adreno Neural Fusion SR on 8 Elite+, falls back to sgsr2), "
+                      "ls1 (Lossless Scaling 1 spatial CNN from player's Lossless.dll); "
                       "FSR 1 when the temporal upscaler is unavailable")
     .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3", "fsr4", "dlss", "xess", "gsr", "taa",
-              "sgsr2", "qnn_sr", "anf_sr"});
+              "sgsr2", "qnn_sr", "anf_sr", "ls1"});
 
 REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
                       rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessDefault,
@@ -156,6 +157,9 @@ GuestOutputPaintConfig::Effect ParsePresentEffect(const std::string& effect_name
   }
   if (lowered == "anf_sr") {
     return GuestOutputPaintConfig::Effect::kAnfSr;
+  }
+  if (lowered == "ls1") {
+    return GuestOutputPaintConfig::Effect::kLs1;
   }
 #endif
   if (lowered == "gsr") {
@@ -411,6 +415,12 @@ void Presenter::OnSurfaceResizeFromUIThread() {
 }
 
 void Presenter::PaintFromUIThread(bool force_paint) {
+  // Always clear ui_thread_paint_requested_ before any early return so a
+  // transient surface/monitor unavailability can never wedge future requests.
+  const bool had_paint_request =
+      ui_thread_paint_requested_.exchange(false, std::memory_order_acq_rel);
+  ui_thread_paint_requested_since_ns_.store(0, std::memory_order_relaxed);
+
   // If there is no surface, this will be a no-op, nothing outdated, nothing to
   // paint. However, an explicit monitor check is needed because UI framerate
   // limiting may be tied to signals from the OS for the monitor - but painting
@@ -437,13 +447,7 @@ void Presenter::PaintFromUIThread(bool force_paint) {
   // connection has become outdated and has requested the UI thread to
   // reconnect).
   bool draw_ui = !ui_drawers_.empty();
-  bool do_paint = force_paint || draw_ui;
-  // Reset ui_thread_paint_requested_ unconditionally also, regardless of
-  // whether the UI needs to be drawn - the flag may be set to try reconnecting,
-  // for example.
-  if (ui_thread_paint_requested_.exchange(false, std::memory_order_relaxed)) {
-    do_paint = true;
-  }
+  bool do_paint = force_paint || draw_ui || had_paint_request;
   PaintResult paint_result = PaintResult::kNotPresented;
   bool request_repaint_at_tick = false;
   bool request_repaint_immediately = false;
@@ -1153,6 +1157,7 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
           config.GetEffect() == GuestOutputPaintConfig::Effect::kSgsr2 ||
           config.GetEffect() == GuestOutputPaintConfig::Effect::kQnnSr ||
           config.GetEffect() == GuestOutputPaintConfig::Effect::kAnfSr ||
+          config.GetEffect() == GuestOutputPaintConfig::Effect::kLs1 ||
           config.GetEffect() == GuestOutputPaintConfig::Effect::kTaa;
       flow.effects[flow.effect_count++] =
           built_in_sharpen ? GuestOutputPaintEffect::kBilinear : GuestOutputPaintEffect::kFsrRcas;
@@ -1467,10 +1472,20 @@ bool Presenter::RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_p
   // theoretically. For safety, check whether the window exists unconditionally.
   assert_not_null(window_);
   assert_not_null(surface_);
-  if (ui_thread_paint_requested_.exchange(true, std::memory_order_relaxed)) {
-    // Invalidation pending already, no need to do it twice.
-    return false;
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+  if (ui_thread_paint_requested_.exchange(true, std::memory_order_acq_rel)) {
+    const int64_t since_ns = ui_thread_paint_requested_since_ns_.load(std::memory_order_relaxed);
+    if (since_ns > 0 && now_ns - since_ns < INT64_C(250000000)) {
+      // Invalidation pending already, no need to do it twice.
+      return false;
+    }
+    REXLOG_WARN(
+        "Presenter: ui_thread_paint_requested_ stale for {:.1f} ms; re-requesting window paint",
+        double(now_ns - since_ns) / 1e6);
   }
+  ui_thread_paint_requested_since_ns_.store(now_ns, std::memory_order_relaxed);
   if (force_ui_thread_paint_tick) {
     ForceUIThreadPaintTick();
   }

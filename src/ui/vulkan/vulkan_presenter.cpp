@@ -377,8 +377,8 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
   command_buffer_allocate_info.pNext = nullptr;
   command_buffer_allocate_info.commandPool = draw_command_pool_;
   command_buffer_allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  command_buffer_allocate_info.commandBufferCount = 2;
-  VkCommandBuffer allocated_cmds[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  command_buffer_allocate_info.commandBufferCount = 3;
+  VkCommandBuffer allocated_cmds[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
   if (dfn.vkAllocateCommandBuffers(device, &command_buffer_allocate_info, allocated_cmds) !=
       VK_SUCCESS) {
     REXLOG_ERROR(
@@ -388,6 +388,7 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
   }
   draw_command_buffer_ = allocated_cmds[0];
   split_pre_command_buffer_ = allocated_cmds[1];
+  split_pre_fg_command_buffer_ = allocated_cmds[2];
 
   return true;
 }
@@ -770,6 +771,7 @@ std::vector<UpscalerInfo> VulkanPresenter::GetFrameGenerators() const {
   EnsureUpscalersProbed();
   std::vector<UpscalerInfo> infos;
   for (const std::unique_ptr<VulkanFrameGenerator>& generator : frame_generators_) {
+    generator->RefreshAvailability();
     const FrameGeneratorInfo& source = generator->info();
     UpscalerInfo& info = infos.emplace_back();
     info.id = source.id;
@@ -797,6 +799,7 @@ std::vector<UpscalerInfo> VulkanPresenter::GetUpscalers() const {
     gsr.unavailable_reason = "Its shader did not load";
   }
   for (const std::unique_ptr<VulkanUpscaler>& upscaler : upscalers_) {
+    upscaler->RefreshAvailability();
     infos.push_back(upscaler->info());
   }
   return infos;
@@ -832,12 +835,16 @@ VulkanUpscaler* VulkanPresenter::GetTemporalUpscaler(const GuestOutputPaintConfi
     case GuestOutputPaintConfig::Effect::kAnfSr:
       id = "anf_sr";
       break;
+    case GuestOutputPaintConfig::Effect::kLs1:
+      id = "ls1";
+      break;
     default:
       return nullptr;
   }
   EnsureUpscalersProbed();
   for (const std::unique_ptr<VulkanUpscaler>& upscaler : upscalers_) {
     if (upscaler->info().id == id) {
+      upscaler->RefreshAvailability();
       if (upscaler->info().available) {
         return upscaler.get();
       }
@@ -1142,8 +1149,12 @@ VulkanFrameGenerator* VulkanPresenter::GetFrameGenerator() const {
   }
   EnsureUpscalersProbed();
   for (const std::unique_ptr<VulkanFrameGenerator>& candidate : frame_generators_) {
-    if (candidate->info().id == id && candidate->info().available) {
-      return candidate.get();
+    if (candidate->info().id == id) {
+      candidate->RefreshAvailability();
+      if (candidate->info().available) {
+        return candidate.get();
+      }
+      break;
     }
   }
   const std::string_view fallback_id = ResolveFrameGenFallbackId(id, false);
@@ -1515,11 +1526,43 @@ bool VulkanPresenter::RecordFrameGeneration(
   }
   // Generated frames per real one: the multiplier less one, as far as the
   // provider and the swapchain's images go.
-  const uint32_t wanted_count = std::clamp<uint32_t>(
+  uint32_t wanted_count = std::clamp<uint32_t>(
       std::min(uint32_t(std::max(REXCVAR_GET(present_frame_generation_multiplier), 2)),
                std::max(paint_context_.swapchain_frame_generation_multiplier, 2u)) -
           1,
       1, std::min(generator->info().max_generated, kMaxGeneratedFrames));
+  if (paint_context_.swapchain_is_fifo && paint_context_.display_refresh_hz > 1.0) {
+    const double guest_fps = 1000.0 / std::clamp<double>(state.interval_ms, 8.0, 60.0);
+    const double live_hz = paint_context_.display_refresh_hz;
+    if (live_hz >= guest_fps * 1.80) {
+      state.fifo_refresh_capped = false;
+      state.consecutive_no_image = 0;
+    }
+    double capable_hz = live_hz;
+#if REX_PLATFORM_ANDROID
+    if (const char* env_hz = std::getenv("REX_ANDROID_DISPLAY_REFRESH_HZ"); env_hz && *env_hz) {
+      const double parsed = std::strtod(env_hz, nullptr);
+      if (parsed >= 24.0 && parsed <= 360.0) {
+        capable_hz = std::max(capable_hz, parsed);
+      }
+    }
+#endif
+    const uint32_t max_capable = uint32_t(std::floor((capable_hz * 1.08) / guest_fps));
+    const uint32_t max_live = uint32_t(std::floor((live_hz * 1.08) / guest_fps));
+    if (max_capable < 2u || (state.fifo_refresh_capped && max_live < 2u)) {
+      // A FIFO swapchain locked to <=60 Hz cannot scan out 2x FG for a 60 fps
+      // title without saturating all swapchain images and stalling
+      // vkAcquireNextImageKHR for 35-45 ms every frame. On LTPO 120+ Hz panels
+      // idling at 60 Hz, allow FG to attempt startup first and only latch this
+      // cap if SurfaceFlinger actually refuses to switch up (consecutive_no_image>=2).
+      frame_generating_.store(false, std::memory_order_relaxed);
+      state.reset = true;
+      state.waiting = "display " + std::to_string(int(std::lround(live_hz))) + "Hz (needs " +
+                      std::to_string(int(std::lround(guest_fps * 2.0))) + "Hz)";
+      return false;
+    }
+    wanted_count = std::min<uint32_t>(wanted_count, std::max<uint32_t>(max_capable, max_live) - 1u);
+  }
   if (wanted_count != state.generated_count || state.generator != generator) {
     if (wanted_count != state.generated_count && state.generator == generator) {
       paint_context_.submission_tracker.AwaitSubmissionCompletion(state.last_image_submission);
@@ -1552,17 +1595,37 @@ bool VulkanPresenter::RecordFrameGeneration(
   std::array<VkImage, kMaxGeneratedFrames> generated_targets = {};
   for (uint32_t k = 0; k < count; ++k) {
     const VkResult acquired =
-        dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_C(10000000),
+        dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_C(18000000),
                                   acquire_semaphores[k], VK_NULL_HANDLE, &generated_indices[k]);
     if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
       if (!k) {
         ++state.skipped_no_image;
+        if (paint_context_.swapchain_is_fifo && paint_context_.display_refresh_hz > 1.0) {
+          const double guest_fps = 1000.0 / std::clamp<double>(state.interval_ms, 8.0, 60.0);
+          if (paint_context_.display_refresh_hz < guest_fps * 1.80) {
+            ++state.consecutive_no_image;
+            if (state.consecutive_no_image >= 3u) {
+              state.fifo_refresh_capped = true;
+            }
+          }
+        }
         state.reset = true;
-        state.waiting = "no swapchain image";
+        state.waiting = state.fifo_refresh_capped
+                            ? ("display " +
+                               std::to_string(int(std::lround(paint_context_.display_refresh_hz))) +
+                               "Hz (needs " +
+                               std::to_string(int(std::lround(
+                                   (1000.0 / std::clamp<double>(state.interval_ms, 8.0, 60.0)) *
+                                   2.0))) +
+                               "Hz)")
+                            : std::string("no swapchain image");
         return false;
       }
       count = k;
       break;
+    }
+    if (state.consecutive_no_image > 0 && (state.total_generated_presents % 30u) == 0u) {
+      --state.consecutive_no_image;
     }
     generated_targets[k] = GetPaintTargetImage(generated_indices[k]);
   }
@@ -1704,18 +1767,18 @@ bool VulkanPresenter::RecordFrameGeneration(
     }
   }
   bool generated = false;
-  if (generator->RequiresSplitSubmit() && active_split_pre_cmd_ != VK_NULL_HANDLE) {
+  if (generator->RequiresSplitSubmit() && active_split_pre_fg_cmd_ != VK_NULL_HANDLE) {
     VkCommandBufferBeginInfo pre_bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     pre_bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (dfn.vkBeginCommandBuffer(active_split_pre_cmd_, &pre_bi) == VK_SUCCESS) {
+    if (dfn.vkBeginCommandBuffer(active_split_pre_fg_cmd_, &pre_bi) == VK_SUCCESS) {
       int unused_fd = -1;
-      const bool pre_ok = generator->RecordPrePass(active_split_pre_cmd_, inputs, &unused_fd);
-      const VkResult end_res = dfn.vkEndCommandBuffer(active_split_pre_cmd_);
+      const bool pre_ok = generator->RecordPrePass(active_split_pre_fg_cmd_, inputs, &unused_fd);
+      const VkResult end_res = dfn.vkEndCommandBuffer(active_split_pre_fg_cmd_);
       if (pre_ok && end_res == VK_SUCCESS) {
         VkSemaphore pre_sig_sem = generator->GetPrePassSignalSemaphore();
         VkSubmitInfo pre_submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
         pre_submit.commandBufferCount = 1;
-        pre_submit.pCommandBuffers = &active_split_pre_cmd_;
+        pre_submit.pCommandBuffers = &active_split_pre_fg_cmd_;
         if (pre_sig_sem != VK_NULL_HANDLE) {
           pre_submit.signalSemaphoreCount = 1;
           pre_submit.pSignalSemaphores = &pre_sig_sem;
@@ -2794,6 +2857,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     paint_context_.swapchain_last_present_id = 0;
     paint_context_.display_timing_present_id = 0;
     paint_context_.display_timing_refresh_ns = 0;
+    paint_context_.display_timing_measured_refresh_ns = 0;
+    paint_context_.display_timing_refresh_samples_ns.clear();
     paint_context_.display_timing_last_actual_ns = 0;
     paint_context_.display_timing_next_target_ns = 0;
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
@@ -2910,6 +2975,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     paint_context_.swapchain_last_present_id = 0;
     paint_context_.display_timing_present_id = 0;
     paint_context_.display_timing_refresh_ns = 0;
+    paint_context_.display_timing_measured_refresh_ns = 0;
+    paint_context_.display_timing_refresh_samples_ns.clear();
     paint_context_.display_timing_last_actual_ns = 0;
     paint_context_.display_timing_next_target_ns = 0;
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
@@ -3671,7 +3738,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
       (surface_capabilities.supportedUsageFlags & frame_generation_usage) ==
           frame_generation_usage;
   uint32_t requested_images =
-      kSubmissionCount + (frame_generation ? frame_generation_multiplier : 0u);
+      kSubmissionCount + (frame_generation ? frame_generation_multiplier * 2u : 0u);
 #if REX_PLATFORM_ANDROID
   requested_images = std::max(requested_images, REXCVAR_GET(vulkan_android_swapchain_images));
 #endif
@@ -3917,6 +3984,8 @@ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
   display_timing_prev_actual_ns = 0;
   display_timing_last_actual_ns = 0;
   display_timing_next_target_ns = 0;
+  display_timing_measured_refresh_ns = 0;
+  display_timing_refresh_samples_ns.clear();
   display_timing_present_id = 0;
   display_timing_cached_target_fps = 0;
   {
@@ -4354,9 +4423,6 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   if (REXCVAR_GET(present_vsync_mode) != swapchain_vsync_mode_) {
     return PaintResult::kNotPresentedConnectionOutdated;
   }
-  if (REXCVAR_GET(present_vsync_mode) != swapchain_vsync_mode_) {
-    return PaintResult::kNotPresentedConnectionOutdated;
-  }
   // Begin the submission in place of the one not currently potentially used on
   // the GPU.
   uint64_t current_paint_submission_index =
@@ -4382,6 +4448,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
 
   VkCommandBuffer draw_command_buffer = paint_submission.draw_command_buffer();
   active_split_pre_cmd_ = paint_submission.split_pre_command_buffer();
+  active_split_pre_fg_cmd_ = paint_submission.split_pre_fg_command_buffer();
   active_split_wait_semaphores_.clear();
   VkCommandBufferBeginInfo command_buffer_begin_info;
   command_buffer_begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -5529,7 +5596,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   auto refresh_display_timing_state = [&]() -> uint64_t {
     if (!hw_display_timing_ready) return 0u;
     if (paint_context_.display_timing_refresh_ns == 0 ||
-        (paint_context_.display_timing_present_id % 60u) == 0u) {
+        (paint_context_.display_timing_present_id % 30u) == 0u) {
       VkRefreshCycleDurationGOOGLE cycle{};
       if (dfn.vkGetRefreshCycleDurationGOOGLE(vulkan_device_->device(), paint_context_.swapchain,
                                               &cycle) == VK_SUCCESS &&
@@ -5537,8 +5604,18 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
         paint_context_.display_timing_refresh_ns = cycle.refreshDuration;
         const double hz = 1e9 / double(cycle.refreshDuration);
         if (hz >= 24.0 && hz <= 360.0) {
-          paint_context_.display_refresh_hz = hz;
-          display_refresh_hz_atomic_.store(hz, std::memory_order_relaxed);
+          const double prev_hz = paint_context_.display_refresh_hz;
+          if (paint_context_.display_timing_measured_refresh_ns == 0u ||
+              (prev_hz > 1.0 && std::fabs(hz - prev_hz) >= 5.0)) {
+            if (prev_hz > 1.0 && std::fabs(hz - prev_hz) >= 5.0) {
+              paint_context_.display_timing_measured_refresh_ns = 0u;
+              paint_context_.display_timing_refresh_samples_ns.clear();
+              REXLOG_INFO("VulkanPresenter: display refresh changed {:.2f} Hz -> {:.2f} Hz",
+                          prev_hz, hz);
+            }
+            paint_context_.display_refresh_hz = hz;
+            display_refresh_hz_atomic_.store(hz, std::memory_order_relaxed);
+          }
         }
       }
     }
@@ -5555,20 +5632,68 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
                      const VkPastPresentationTimingGOOGLE& b) {
                     return a.actualPresentTime < b.actualPresentTime;
                   });
+        const uint64_t reported_ns = paint_context_.display_timing_refresh_ns;
+        bool saw_late = false;
         for (uint32_t pi = 0; pi < fetch; ++pi) {
           const auto& pt = past_buf[pi];
           if (pt.actualPresentTime > paint_context_.display_timing_last_actual_ns) {
             if (paint_context_.display_timing_prev_actual_ns > 0u &&
                 pt.actualPresentTime > paint_context_.display_timing_prev_actual_ns) {
-              const double dt_ms =
-                  double(pt.actualPresentTime - paint_context_.display_timing_prev_actual_ns) * 1e-6;
+              const uint64_t dt_ns =
+                  pt.actualPresentTime - paint_context_.display_timing_prev_actual_ns;
+              const double dt_ms = double(dt_ns) * 1e-6;
               if (dt_ms >= 2.0 && dt_ms <= 250.0) {
                 paint_context_.display_timing_hw_deltas_ms.push_back(dt_ms);
-                paint_context_.display_timing_margins_ms.push_back(double(pt.presentMargin) * 1e-6);
-                if (pt.desiredPresentTime > 0u && paint_context_.display_timing_refresh_ns > 0u &&
-                    pt.actualPresentTime >
-                        pt.desiredPresentTime + paint_context_.display_timing_refresh_ns) {
+                const double margin_ms =
+                    double(static_cast<int64_t>(pt.presentMargin)) * 1e-6;
+                paint_context_.display_timing_margins_ms.push_back(margin_ms);
+                // Measure true panel VSync period from actualPresentTime deltas:
+                // some Android panels (e.g. AYN Thor 118.08 Hz OLED) report 120.00 Hz
+                // (8.333 ms) via vkGetRefreshCycleDurationGOOGLE while scanning out at
+                // 8.469 ms, which otherwise drifts desiredPresentTime -0.27 ms/frame.
+                if (reported_ns > 0u) {
+                  const uint64_t k = (dt_ns + reported_ns / 2u) / reported_ns;
+                  if (k >= 1u && k <= 4u) {
+                    const uint64_t sample_ns = dt_ns / k;
+                    const uint64_t diff_ns = sample_ns > reported_ns ? (sample_ns - reported_ns)
+                                                                     : (reported_ns - sample_ns);
+                    if (diff_ns * 25u <= reported_ns) {
+                      auto& samples = paint_context_.display_timing_refresh_samples_ns;
+                      if (samples.size() >= 32u) {
+                        samples.erase(samples.begin());
+                      }
+                      samples.push_back(sample_ns);
+                      if (samples.size() >= 12u) {
+                        std::vector<uint64_t> sorted = samples;
+                        std::sort(sorted.begin(), sorted.end());
+                        const uint64_t med_ns = sorted[sorted.size() / 2u];
+                        const uint64_t med_diff = med_ns > reported_ns ? (med_ns - reported_ns)
+                                                                       : (reported_ns - med_ns);
+                        if (med_diff * 300u > reported_ns) {
+                          const uint64_t prev_m = paint_context_.display_timing_measured_refresh_ns;
+                          paint_context_.display_timing_measured_refresh_ns = med_ns;
+                          const double mhz = 1e9 / double(med_ns);
+                          paint_context_.display_refresh_hz = mhz;
+                          display_refresh_hz_atomic_.store(mhz, std::memory_order_relaxed);
+                          if (prev_m == 0u ||
+                              (med_ns > prev_m ? (med_ns - prev_m) : (prev_m - med_ns)) > 30000u) {
+                            REXLOG_INFO(
+                                "VulkanPresenter: calibrated display refresh from hw VSync "
+                                "{:.2f} Hz ({:.3f} ms; reported {:.2f} Hz)",
+                                mhz, double(med_ns) * 1e-6, 1e9 / double(reported_ns));
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                const uint64_t eff_ns = paint_context_.display_timing_measured_refresh_ns
+                                            ? paint_context_.display_timing_measured_refresh_ns
+                                            : reported_ns;
+                if (pt.desiredPresentTime > 0u && eff_ns > 0u &&
+                    pt.actualPresentTime > pt.desiredPresentTime + eff_ns) {
                   ++paint_context_.display_timing_late_count;
+                  saw_late = true;
                 }
                 ++paint_context_.display_timing_total_samples;
               }
@@ -5577,12 +5702,19 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
             paint_context_.display_timing_last_actual_ns = pt.actualPresentTime;
           }
         }
+        if (saw_late) {
+          // Immediately re-anchor pacing phase to actual hardware scanout so a
+          // transient spike or VSync beat never cascades into negative presentMargin.
+          paint_context_.display_timing_next_target_ns = 0u;
+        }
         if (paint_context_.display_timing_hw_deltas_ms.size() >= 300u) {
           paint_context_.LogAndResetDisplayTimingStats("300f");
         }
       }
     }
-    return paint_context_.display_timing_refresh_ns;
+    return paint_context_.display_timing_measured_refresh_ns
+               ? paint_context_.display_timing_measured_refresh_ns
+               : paint_context_.display_timing_refresh_ns;
   };
 
   auto monotonic_now_ns = []() -> uint64_t {
@@ -5604,22 +5736,25 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     const uint64_t diff_ns =
         snapped_ns > target_interval_ns ? (snapped_ns - target_interval_ns)
                                         : (target_interval_ns - snapped_ns);
-    // Snap to exact integer multiple when within 1.5% (e.g. 2 x 8.296 ms = 16.592 ms
-    // on Astra's 120.54 Hz OLED -> 0.45%, preventing slow beat-drift jumps every ~110
-    // frames while NEVER snapping 165 Hz 3 x 6.06 ms = 18.18 ms which is 9.1% off).
-    return (diff_ns * 200u <= target_interval_ns * 3u) ? snapped_ns : target_interval_ns;
+    // Snap to exact integer multiple when within 2.5% (e.g. 2 x 8.296 ms = 16.592 ms
+    // on Astra's 120.54 Hz OLED -> 0.45%, and 2 x 8.466 ms = 16.932 ms on AYN Thor's
+    // 118.12 Hz OLED -> 1.59%, preventing beat-drift FIFO saturation and 34 ms
+    // vkQueuePresentKHR stalls, while NEVER snapping 165 Hz 3 x 6.06 ms = 9.1% off).
+    return (diff_ns * 40u <= target_interval_ns) ? snapped_ns : target_interval_ns;
   };
 
   auto advance_display_timing_target_ns = [](uint64_t& next_ns, uint64_t actual_ns,
                                              uint64_t now_ns, uint64_t step_ns,
-                                             uint64_t refresh_ns) -> uint64_t {
+                                             uint64_t refresh_ns,
+                                             uint64_t max_ahead_ns = 0u) -> uint64_t {
     if (step_ns == 0u || refresh_ns == 0u) return 0u;
     // Keep target_ns at least (step_ns + refresh_ns) ahead of now_ns so after
     // subtracting refresh_ns/2 for desiredPresentTime, the GPU + SurfaceFlinger
     // pipeline always has >= step_ns + refresh_ns/2 (~20.7 ms on 120 Hz / 60 fps,
     // ~12.4 ms on 120 Hz / MVFG 2x) of scanout margin even at warm Q4 GPU loads.
     const uint64_t min_future = now_ns + step_ns + refresh_ns;
-    const uint64_t max_future = now_ns + step_ns * 3u + refresh_ns;
+    const uint64_t max_future =
+        max_ahead_ns > 0u ? (now_ns + max_ahead_ns) : (now_ns + step_ns * 3u + refresh_ns);
     if (next_ns > 0u) {
       next_ns += step_ns;
     }
@@ -5666,6 +5801,28 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       present_id_info.pPresentIds = &present_id;
       present_info.pNext = &present_id_info;
       reflex_marked = reflex && wanted_id && present_id == reflex_present_id;
+    }
+    // On single-queue mobile devices (e.g. Adreno 7xx/8xx queueCount=1) using
+    // FIFO / VK_GOOGLE_display_timing, wait for the current paint submission
+    // (`cur_sub - 1`) to retire OUTSIDE the global queue mutex AND BEFORE
+    // computing desiredPresentTime:
+    // 1. present_semaphore is already signaled before AcquireQueue(0,0), so
+    //    Turnip/Qualcomm WSI never stalls 15-35 ms inside vkQueuePresentKHR
+    //    while blocking EXECUTE_SUBMISSION on the submission worker thread.
+    // 2. Sampling monotonic_now_ns() AFTER the GPU fence retires guarantees
+    //    desiredPresentTime has full SurfaceFlinger presDeadline margin
+    //    (~16-21 ms) instead of arriving after the target VSync edge.
+    // Skip this wait under MAILBOX/IMMEDIATE (`!hw_display_timing_ready &&
+    // !swapchain_is_fifo`), where vkQueuePresentKHR does not wait on VSync and
+    // waiting on `cur_sub - 1` on the UI thread stalls behind 2-3 queued scene
+    // submissions (38-52 ms / 20 fps during Pause/Settings).
+    if (!frame_generated &&
+        (hw_display_timing_ready || paint_context_.swapchain_is_fifo) &&
+        vulkan_device_->queue_families()[paint_context_.present_queue_family].queues.size() <= 1u) {
+      const uint64_t cur_sub = paint_context_.submission_tracker.GetCurrentSubmission();
+      if (cur_sub >= 1u) {
+        paint_context_.submission_tracker.AwaitSubmissionCompletion(cur_sub - 1u);
+      }
     }
     // VK_GOOGLE_display_timing pacing (Android Adreno/Mali lack VK_KHR_present_wait):
     // advance by exact target_interval_ns (never snapping to a non-integer
@@ -5714,17 +5871,6 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       display_timing_info.swapchainCount = 1;
       display_timing_info.pTimes = &display_timing_entry;
       present_info.pNext = &display_timing_info;
-    }
-    // On single-queue mobile devices (e.g. Adreno 830 queueCount=1), ensure the
-    // prior paint submission has retired BEFORE acquiring the global queue lock
-    // so Qualcomm WSI backpressure in vkQueuePresentKHR never freezes
-    // EXECUTE_SUBMISSION on the submission worker thread.
-    if (!frame_generated &&
-        vulkan_device_->queue_families()[paint_context_.present_queue_family].queues.size() <= 1u) {
-      const uint64_t cur_sub = paint_context_.submission_tracker.GetCurrentSubmission();
-      if (cur_sub >= 2u) {
-        paint_context_.submission_tracker.AwaitSubmissionCompletion(cur_sub - 2u);
-      }
     }
     if (reflex_marked) {
       ReflexMark(VK_LATENCY_MARKER_PRESENT_START_NV, guest_output_reflex_frame);
@@ -5778,9 +5924,13 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     if (use_hw_fg_timing) {
       const uint64_t total_interval_ns = fg_step_ns * uint64_t(generated_count + 1u);
       const uint64_t now_ns = monotonic_now_ns();
+      // Cap FG queue lookahead to total_interval + 2 refreshes so SurfaceFlinger
+      // never hoards all swapchain images and starves vkAcquireNextImageKHR.
+      const uint64_t fg_max_ahead_ns = total_interval_ns + fg_refresh_ns * 2u;
       const uint64_t end_ns = advance_display_timing_target_ns(
           paint_context_.display_timing_next_target_ns,
-          paint_context_.display_timing_last_actual_ns, now_ns, total_interval_ns, fg_refresh_ns);
+          paint_context_.display_timing_last_actual_ns, now_ns, total_interval_ns, fg_refresh_ns,
+          fg_max_ahead_ns);
       if (end_ns > total_interval_ns) {
         fg_base_ns = end_ns - total_interval_ns;
       }
@@ -6256,7 +6406,8 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
   const bool need_upscaler_at_boot =
       (active_effect == "dlss" || active_effect == "fsr2" || active_effect == "fsr3" ||
        active_effect == "fsr4" || active_effect == "xess" || active_effect == "taa" ||
-       active_effect == "sgsr2" || active_effect == "qnn_sr" || active_effect == "anf_sr") ||
+       active_effect == "sgsr2" || active_effect == "qnn_sr" || active_effect == "anf_sr" ||
+       active_effect == "ls1") ||
       (!active_fg.empty() && active_fg != "off");
   if (need_upscaler_at_boot) {
     ProbeUpscalersAndFrameGenerators();

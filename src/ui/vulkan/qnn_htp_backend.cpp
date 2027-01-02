@@ -1271,10 +1271,8 @@ void QnnHtpBackend::WorkerMain() {
       }
     }
 
-    const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = ExecuteOnHtpLocked(req);
-    const double ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    double ms = 0.0;
+    const bool ok = ExecuteOnHtpLocked(req, &ms);
     if (ok) {
       g_last_htp_exec_ns.store(MonoNowNs(), std::memory_order_release);
     }
@@ -1365,20 +1363,21 @@ qnn_abi::MemHandle QnnHtpBackend::GetOrRegisterDmaBufLocked(int dma_fd, void* ma
 #endif
 }
 
-bool QnnHtpBackend::ExecuteOnHtpLocked(const QnnHtpExecutionRequest& req) {
+bool QnnHtpBackend::ExecuteOnHtpLocked(const QnnHtpExecutionRequest& req, double* out_npu_ms) {
+  if (out_npu_ms) *out_npu_ms = 0.0;
   if (!qnn_graph_handle_ || !qnn_ops_.graph_execute || req.input_bytes == 0 ||
       req.output_bytes == 0 || input_specs_.empty() || output_specs_.empty()) {
     return false;
   }
 #if defined(__ANDROID__)
   // Wait on GPU->NPU sync_fd via poll() before closing (zero vkQueueWaitIdle).
-  // Allow up to 20 ms so heavy world-streaming GPU frames do not spuriously
-  // trip a fallback before the pre-pass compute shader retires.
+  // Allow up to 25 ms so heavy MSAA 2x / streaming GPU frames do not
+  // spuriously trip a fallback before the pre-pass compute shader retires.
   if (req.wait_sync_fd >= 0) {
     struct pollfd pfd {};
     pfd.fd = req.wait_sync_fd;
     pfd.events = POLLIN;
-    const int prc = poll(&pfd, 1, 20);
+    const int prc = poll(&pfd, 1, 25);
     close(req.wait_sync_fd);
     if (prc <= 0 || (pfd.revents & (POLLERR | POLLNVAL)) != 0) {
       return false;
@@ -1419,8 +1418,18 @@ bool QnnHtpBackend::ExecuteOnHtpLocked(const QnnHtpExecutionRequest& req) {
     return false;
   }
 
-  return qnn_ops_.graph_execute(qnn_graph_handle_, &in_tensor, 1u, &out_tensor, 1u, nullptr,
-                                nullptr) == qnn_abi::kSuccess;
+  // Time only the actual Hexagon HTP graph_execute() call, excluding upstream
+  // GPU scene render time waited on wait_sync_fd.
+  const auto t_exec = std::chrono::steady_clock::now();
+  const bool exec_ok =
+      qnn_ops_.graph_execute(qnn_graph_handle_, &in_tensor, 1u, &out_tensor, 1u, nullptr,
+                             nullptr) == qnn_abi::kSuccess;
+  if (out_npu_ms) {
+    *out_npu_ms = std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t_exec)
+                      .count();
+  }
+  return exec_ok;
 #else
   return false;
 #endif

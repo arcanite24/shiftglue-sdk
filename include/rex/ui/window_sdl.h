@@ -106,6 +106,7 @@ class WindowSDL final : public Window {
   SDL_Window* sdl_window_ = nullptr;
   SDL_WindowID sdl_window_id_ = 0;
   std::atomic<bool> paint_pending_{false};
+  std::atomic<int64_t> paint_pending_since_ns_{0};
   // Auto-hide cursor bookkeeping (CursorVisibility::kAutoHidden).
   SDL_TimerID cursor_hide_timer_ = 0;
 };

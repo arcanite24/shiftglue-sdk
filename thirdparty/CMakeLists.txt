@@ -356,9 +356,9 @@ if(REXGLUE_USE_VULKAN)
     endif()
     add_subdirectory(spirv-tools EXCLUDE_FROM_ALL)
 
-    # LSFG frame generation (UP-5.2): DXVK's DXBC compiler and lsfg-vk's
-    # passes, for the player's own Lossless.dll. Windows and desktop Linux.
-    if((WIN32 OR (UNIX AND NOT APPLE AND NOT ANDROID)) AND NOT REXGLUE_DISABLE_LSFG)
+    # LSFG frame generation & LS1 upscaler: DXVK's DXBC compiler and lsfg-vk's
+    # passes, for the player's own Lossless.dll. Windows, Linux, and Android.
+    if((WIN32 OR (UNIX AND NOT APPLE)) AND NOT REXGLUE_DISABLE_LSFG)
         set(LSFG_SPIRV_HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/spirv-headers/include")
         add_subdirectory(lsfg)
     endif()

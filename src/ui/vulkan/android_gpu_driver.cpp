@@ -364,18 +364,23 @@ void* OpenAndroidCustomVulkanDriver(const std::filesystem::path& drivers_root) {
     return nullptr;
   }
   // Settings the driver reads from the environment when it loads.
-  // TU_DEBUG=sysmem and IR3_SHADER_DEBUG=nopreamble are Xenos PM4 workarounds
-  // (many tiny passes/draws); Native ForzaTech relies on Adreno GMEM transient
-  // MSAA and uniform preambles, so only apply them when running the Xenos
-  // renderer unless the user explicitly sets them in android_gpu_driver_env.
+  // TU_DEBUG=sysmem is a Xenos PM4 workaround (Native ForzaTech relies on
+  // Adreno GMEM transient MSAA). IR3_SHADER_DEBUG=nopreamble cuts Adreno 7xx
+  // (a740/a750) Native ForzaTech GPU time by ~24% (16.05 -> 12.16 ms measured
+  // A/B on AYN Thor) because ForzaTech issues ~2,000 small chunk/prop draws
+  // per frame where a7xx ir3 preambles stall wave launch; keep Gen8 (a8xx)
+  // preambles enabled where hardware preamble dispatch is fast.
   const std::string native_renderer = rex::cvar::GetFlagByName("pinyon_shift_native_renderer");
   const bool xenos_renderer = (native_renderer == "xenos");
+  const char* adreno_model = getenv("PINYON_SHIFT_ADRENO_MODEL");
+  const bool is_gen8 = name.find("gen8") != std::string::npos ||
+                       (adreno_model != nullptr && adreno_model[0] == '8');
   const std::string driver_env = REXCVAR_GET(android_gpu_driver_env);
-  if (xenos_renderer && REXCVAR_GET(android_gpu_driver_no_preamble) &&
+  if ((xenos_renderer || !is_gen8) && REXCVAR_GET(android_gpu_driver_no_preamble) &&
       !getenv("IR3_SHADER_DEBUG") &&
       driver_env.find("IR3_SHADER_DEBUG=") == std::string::npos) {
     setenv("IR3_SHADER_DEBUG", "nopreamble", 0);
-    REXLOG_INFO("Custom GPU driver {}: IR3_SHADER_DEBUG=nopreamble (xenos)", name);
+    REXLOG_INFO("Custom GPU driver {}: IR3_SHADER_DEBUG=nopreamble", name);
   }
   const bool is_turnip = name.find("turnip") != std::string::npos ||
                          library.find("freedreno") != std::string::npos;

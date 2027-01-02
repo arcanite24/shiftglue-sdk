@@ -46,6 +46,8 @@ class VulkanUpscaler {
   virtual ~VulkanUpscaler() = default;
 
   virtual const UpscalerInfo& info() const = 0;
+  // Re-probes dynamic/user-supplied providers (e.g. Lossless.dll imported at runtime).
+  virtual void RefreshAvailability() {}
   // Creates the provider's resources for frames up to these sizes, or keeps
   // them if they already fit. The previous resources must be out of use by
   // the GPU. False if the provider cannot run.
@@ -109,6 +111,9 @@ std::unique_ptr<VulkanUpscaler> CreateVulkanQnnUpscaler(const VulkanDevice* devi
 
 // Qualcomm Adreno Neural Fusion (dynamic libanf.so on Snapdragon 8 Elite+).
 std::unique_ptr<VulkanUpscaler> CreateVulkanAnfUpscaler(const VulkanDevice* device);
+
+// Lossless Scaling 1 (LS1) spatial CNN upscaler from the player's Lossless.dll.
+std::unique_ptr<VulkanUpscaler> CreateVulkanLs1Upscaler(const VulkanDevice* device);
 
 // Extensions the providers need on the instance, and on a device of this
 // vendor (NGX for DLSS). Instance and device creation enable those that are

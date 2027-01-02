@@ -72,6 +72,8 @@ class VulkanFrameGenerator {
   virtual ~VulkanFrameGenerator() = default;
 
   virtual const FrameGeneratorInfo& info() const = 0;
+  // Re-probes dynamic/user-supplied providers (e.g. Lossless.dll imported at runtime).
+  virtual void RefreshAvailability() {}
   // Resources for this display size and frames rendered up to the maximum
   // render size; kept if they already fit. The previous resources must be
   // out of use by the GPU. False if the provider cannot run.

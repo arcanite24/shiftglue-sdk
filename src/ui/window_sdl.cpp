@@ -14,6 +14,7 @@
 #include <rex/ui/window_sdl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -673,18 +674,33 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
 
 void WindowSDL::RequestPaintImpl() {
   // Coalesce: at most one queued paint event at a time. Callable from non-UI
-  // threads; SDL_PushEvent is thread-safe.
+  // threads; SDL_PushEvent is thread-safe. If a previously pushed paint event
+  // was lost or dropped for >= 250 ms without HandlePaintEvent clearing
+  // paint_pending_, re-push so presentation can never permanently wedge.
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
   if (paint_pending_.exchange(true, std::memory_order_acq_rel)) {
-    return;
+    const int64_t since_ns = paint_pending_since_ns_.load(std::memory_order_relaxed);
+    if (since_ns > 0 && now_ns - since_ns < INT64_C(250000000)) {
+      return;
+    }
+    REXLOG_WARN("WindowSDL: paint_pending_ stale for {:.1f} ms; re-pushing paint event",
+                double(now_ns - since_ns) / 1e6);
   }
+  paint_pending_since_ns_.store(now_ns, std::memory_order_relaxed);
   SDL_Event event{};
   event.type = sdl_app_context().paint_event_type();
   event.user.windowID = sdl_window_id_;
-  SDL_PushEvent(&event);
+  if (!SDL_PushEvent(&event)) {
+    paint_pending_.store(false, std::memory_order_release);
+    REXLOG_WARN("WindowSDL: SDL_PushEvent(paint) failed: {}", SDL_GetError());
+  }
 }
 
 void WindowSDL::HandlePaintEvent() {
   paint_pending_.store(false, std::memory_order_release);
+  paint_pending_since_ns_.store(0, std::memory_order_relaxed);
   OnPaint();
 }
 

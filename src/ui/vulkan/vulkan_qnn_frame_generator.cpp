@@ -164,9 +164,13 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
       return false;
     }
     prepared_ = true;
-    REXLOG_INFO("VulkanQnnFrameGenerator: prepared {} ({}x{}x{} -> {}x{}x{}, ahwb_mode={})",
-                selected_model_.name, half_width_, half_height_, in_channels_, out_width_,
-                out_height_, out_channels_, int(ahwb_in_.GetTelemetry().active_mode));
+    async_primed_ = false;
+    prev_out_slot_ = nullptr;
+    post_out_slot_ = nullptr;
+    REXLOG_INFO(
+        "VulkanQnnFrameGenerator: prepared {} ({}x{}x{} -> {}x{}x{}, ahwb_mode={}, async=1)",
+        selected_model_.name, half_width_, half_height_, in_channels_, out_width_, out_height_,
+        out_channels_, int(ahwb_in_.GetTelemetry().active_mode));
     return true;
   }
 
@@ -252,7 +256,6 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
 
   bool ExecuteExternal(const VulkanFrameGeneratorInputs& inputs, int wait_sync_fd,
                        int* out_signal_sync_fd) override {
-    (void)inputs;
     if (out_signal_sync_fd) *out_signal_sync_fd = -1;
     if (!prepared_ || !active_in_slot_ || !active_out_slot_) {
       return false;
@@ -267,13 +270,43 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
     req.wait_sync_fd = wait_sync_fd;
     req.width = half_width_;
     req.height = half_height_;
-    const bool ok = backend_.ExecuteSyncOrFallback(req, 20);
+
+    // Double-buffered async Hexagon FG pipeline:
+    // - Frame 0 / reset: execute synchronously to prime prev_out_slot_.
+    // - Frame N >= 1: await already-finished frame N-1 job (~0.01 ms), submit
+    //   frame N asynchronously onto the non-Prime worker (0 ms CPU/GPU stall),
+    //   and blend prev_out_slot_'s half-res NPU confidence/fill with exact
+    //   current-frame full-res MV warp in RecordPostPass().
+    bool ok = false;
+    if (!async_primed_ || inputs.frame.reset || !prev_out_slot_) {
+      if (backend_.HasInFlightAsync()) {
+        backend_.WaitAsync(35);
+      }
+      ok = backend_.ExecuteSyncOrFallback(req, 35);
+      if (ok) {
+        post_out_slot_ = active_out_slot_;
+        prev_out_slot_ = active_out_slot_;
+        async_primed_ = true;
+      }
+    } else {
+      const bool prev_ok = backend_.WaitAsync(35);
+      post_out_slot_ = prev_out_slot_;
+      const bool sub_ok = backend_.SubmitAsync(req);
+      if (sub_ok) {
+        prev_out_slot_ = active_out_slot_;
+      }
+      ok = prev_ok && sub_ok;
+      if (!ok) {
+        async_primed_ = false;
+      }
+    }
+
     if (ok) {
       const auto t = backend_.GetTelemetry();
       if (!logged_first_exec_) {
         logged_first_exec_ = true;
         REXLOG_INFO(
-            "VulkanQnnFrameGenerator: first live Hexagon {} 2x FG frame executed ({:.2f} ms, "
+            "VulkanQnnFrameGenerator: first live Hexagon {} async 2x FG frame executed ({:.2f} ms, "
             "dma_buf_regs={}, perf_infra={})",
             caps_.arch_name, t.last_npu_ms, t.dma_buf_registrations, t.perf_infra_active ? 1 : 0);
       } else if (t.executed_frames > 0 && (t.executed_frames % 300u) == 0u) {
@@ -289,8 +322,9 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
 
   bool RecordPostPass(VkCommandBuffer command_buffer,
                       const VulkanFrameGeneratorInputs& inputs) override {
-    if (!prepared_ || !device_ || unpack_pipeline_ == VK_NULL_HANDLE || !active_out_slot_ ||
-        active_out_slot_->vk_buffer == VK_NULL_HANDLE || !inputs.output.view ||
+    AhwbBufferSlot* read_slot = post_out_slot_ ? post_out_slot_ : active_out_slot_;
+    if (!prepared_ || !device_ || unpack_pipeline_ == VK_NULL_HANDLE || !read_slot ||
+        read_slot->vk_buffer == VK_NULL_HANDLE || !inputs.output.view ||
         inputs.output.width == 0 || inputs.output.height == 0) {
       return false;
     }
@@ -301,8 +335,7 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
     const bool has_cam = inputs.motion_vectors.view != VK_NULL_HANDLE;
     const bool has_prev = inputs.prev_present_color.view != VK_NULL_HANDLE && !inputs.frame.reset;
 
-    VkDescriptorBufferInfo buf_info = {active_out_slot_->vk_buffer, 0,
-                                       active_out_slot_->size_bytes};
+    VkDescriptorBufferInfo buf_info = {read_slot->vk_buffer, 0, read_slot->size_bytes};
     VkDescriptorImageInfo img_infos[3] = {
         {sampler_, has_prev ? inputs.prev_present_color.view : inputs.present_color.view,
          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -373,12 +406,15 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
 
   void Release() override {
     prepared_ = false;
+    async_primed_ = false;
     active_in_slot_ = nullptr;
     active_out_slot_ = nullptr;
+    prev_out_slot_ = nullptr;
+    post_out_slot_ = nullptr;
+    backend_.Shutdown();
     DestroyComputePipelines();
     ahwb_in_.Release();
     ahwb_out_.Release();
-    backend_.Shutdown();
   }
 
  private:
@@ -516,6 +552,9 @@ class VulkanQnnFrameGenerator final : public VulkanFrameGenerator {
   AhwbVkBridge ahwb_out_{};
   AhwbBufferSlot* active_in_slot_ = nullptr;
   AhwbBufferSlot* active_out_slot_ = nullptr;
+  AhwbBufferSlot* prev_out_slot_ = nullptr;
+  AhwbBufferSlot* post_out_slot_ = nullptr;
+  bool async_primed_ = false;
   VkSampler sampler_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout pack_dset_layout_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout unpack_dset_layout_ = VK_NULL_HANDLE;

@@ -477,6 +477,7 @@ class VulkanPresenter final : public Presenter {
       VkCommandPool draw_command_pool() const { return draw_command_pool_; }
       VkCommandBuffer draw_command_buffer() const { return draw_command_buffer_; }
       VkCommandBuffer split_pre_command_buffer() const { return split_pre_command_buffer_; }
+      VkCommandBuffer split_pre_fg_command_buffer() const { return split_pre_fg_command_buffer_; }
 
      private:
       explicit Submission(const VulkanDevice* const vulkan_device)
@@ -489,6 +490,7 @@ class VulkanPresenter final : public Presenter {
       VkCommandPool draw_command_pool_ = VK_NULL_HANDLE;
       VkCommandBuffer draw_command_buffer_ = VK_NULL_HANDLE;
       VkCommandBuffer split_pre_command_buffer_ = VK_NULL_HANDLE;
+      VkCommandBuffer split_pre_fg_command_buffer_ = VK_NULL_HANDLE;
     };
 
     static constexpr uint32_t kSubmissionCount = 3;
@@ -663,12 +665,14 @@ class VulkanPresenter final : public Presenter {
     // high-refresh panels such as 144/165 Hz OLEDs).
     uint32_t display_timing_present_id = 0;
     uint64_t display_timing_refresh_ns = 0;
+    uint64_t display_timing_measured_refresh_ns = 0;
     uint64_t display_timing_last_actual_ns = 0;
     uint64_t display_timing_prev_actual_ns = 0;
     uint64_t display_timing_next_target_ns = 0;
     uint32_t display_timing_cached_target_fps = 0;
     uint32_t display_timing_late_count = 0;
     uint64_t display_timing_total_samples = 0;
+    std::vector<uint64_t> display_timing_refresh_samples_ns;
     std::vector<double> display_timing_hw_deltas_ms;
     std::vector<double> display_timing_margins_ms;
     void LogAndResetDisplayTimingStats(const char* reason);
@@ -847,7 +851,10 @@ class VulkanPresenter final : public Presenter {
   // DisconnectPaintingFromSurfaceFromUIThreadImpl) by the thread doing it, as
   // well as by presenter initialization and shutdown.
   // Split-submit state for external co-processors (e.g. Qualcomm Hexagon HTP).
+  // Separate pre-pass command buffers allow SR + FG to run simultaneously in
+  // the same paint submission without reusing an in-flight command buffer.
   VkCommandBuffer active_split_pre_cmd_ = VK_NULL_HANDLE;
+  VkCommandBuffer active_split_pre_fg_cmd_ = VK_NULL_HANDLE;
   std::vector<VkSemaphore> active_split_wait_semaphores_;
 
   PaintContext paint_context_;
@@ -945,6 +952,8 @@ class VulkanPresenter final : public Presenter {
     uint64_t total_real_presents = 0;
     uint64_t total_generated_presents = 0;
     uint64_t total_failed = 0;
+    uint32_t consecutive_no_image = 0;
+    bool fifo_refresh_capped = false;
     std::string waiting;
     uint32_t render_width = 0;
     uint32_t render_height = 0;
